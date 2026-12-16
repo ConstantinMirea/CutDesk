@@ -11,6 +11,7 @@ cutdesk-work/
 
 # local secret config — never committed (bearer tokens, keys, credentials)
 config.local.toml
+config.local.json
 .env
 .env.*
 *.token

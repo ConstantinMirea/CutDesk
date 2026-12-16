@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 
-DEFAULT_MANIFEST_PATH = Path("//CMSTORAGE/HotData/CodingAgents/brand-kits/pc-flipper/brand.json")
 PUBLIC_PLACEHOLDER_STYLE: dict[str, Any] = {
     "font": "fonts/Anton-Regular.ttf",
     "uppercase": True,
@@ -20,9 +19,25 @@ PUBLIC_PLACEHOLDER_STYLE: dict[str, Any] = {
 }
 
 
-def load_caption_style(manifest_path: str | Path = DEFAULT_MANIFEST_PATH) -> dict[str, Any]:
+def resolve_manifest_path(repo_root: Path | None = None) -> Path:
+    """Resolve the brand manifest path from an optional local config file."""
+    root = repo_root if repo_root is not None else Path(__file__).resolve().parents[1]
+    placeholder = Path("brand-kits") / "pc-flipper" / "brand.json"
+    config_path = root / "config.local.json"
+    try:
+        with config_path.open(encoding="utf-8") as config_file:
+            manifest_path = json.load(config_file).get("manifest_path")
+        if not isinstance(manifest_path, str) or not manifest_path:
+            return placeholder
+        value = Path(manifest_path)
+        return value if value.is_absolute() else root / value
+    except (OSError, ValueError, TypeError):
+        return placeholder
+
+
+def load_caption_style(manifest_path: str | Path | None = None) -> dict[str, Any]:
     """Load ``captions.suggestion`` without copying private brand assets locally."""
-    path = Path(manifest_path)
+    path = resolve_manifest_path() if manifest_path is None else Path(manifest_path)
     try:
         with path.open(encoding="utf-8") as manifest_file:
             style = json.load(manifest_file)["captions"]["suggestion"]
