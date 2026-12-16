@@ -1,0 +1,150 @@
+"""A1686: FastAPI MCP server exposing the CutDesk Phase 1 tools over HTTP.
+
+Auth: the bearer token is read from the environment variable
+CUTDESK_MCP_TOKEN or the ``[auth] token`` value in the gitignored
+config.local.toml; it is never read from config.toml and never committed.
+With no token configured the server refuses to start with a clear error
+naming both sources. ``POST /tools/{name}`` requires
+``Authorization: Bearer <token>`` (401 on missing or wrong token) and takes
+the tool arguments as a JSON body; ``GET /health`` needs no token.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict, Tuple
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+
+from mcp import tools as tools_module
+
+# Allow ``python mcp/server.py`` to find the sibling mcp.tools module.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+REPO_ROOT = _REPO_ROOT
+CONFIG_LOCAL = REPO_ROOT / "config.local.toml"
+CONFIG_TOML = REPO_ROOT / "config.toml"
+
+_AUTH_ENV_VAR = "CUTDESK_MCP_TOKEN"
+_NO_TOKEN_ERROR = (
+    "No MCP bearer token is configured: set the environment variable "
+    "CUTDESK_MCP_TOKEN or add an [auth] token to the gitignored "
+    "config.local.toml; the token is never read from config.toml."
+)
+
+
+def _read_local_token() -> str | None:
+    """Return the [auth] token from the gitignored config.local.toml, if any."""
+    if not CONFIG_LOCAL.is_file():
+        return None
+    try:
+        import tomllib
+    except ImportError:  # Python < 3.11 fallback
+        import toml as tomllib  # type: ignore[no-redef]
+    with CONFIG_LOCAL.open("rb") as config_file:
+        auth = tomllib.load(config_file).get("auth", {})
+    token = auth.get("token")
+    return str(token) if token else None
+
+
+def load_token() -> str:
+    """Resolve the bearer token from the two approved sources or refuse."""
+    token = os.environ.get(_AUTH_ENV_VAR)
+    if not token:
+        token = _read_local_token()
+    if not token:
+        raise RuntimeError(_NO_TOKEN_ERROR)
+    return str(token)
+
+
+def _read_server_config() -> Tuple[str, int]:
+    """Return (host, port) for [server] in config.toml."""
+    import tomllib
+
+    host = "127.0.0.1"
+    port = 8003
+    if CONFIG_TOML.is_file():
+        with CONFIG_TOML.open("rb") as config_file:
+            server = tomllib.load(config_file).get("server", {})
+        port = int(server.get("port", port))
+        bind = str(server.get("bind", "localhost"))
+        if bind == "lan":
+            host = "0.0.0.0"
+        elif bind in ("localhost", "127.0.0.1"):
+            host = "127.0.0.1"
+        else:
+            host = bind
+    return host, port
+
+
+def create_app() -> FastAPI:
+    """Build the authenticated MCP app; raises if no token is configured."""
+    token = load_token()
+    app = FastAPI(title="CutDesk MCP server", version="1.0")
+
+    def require_auth(request: Request) -> None:
+        header = request.headers.get("authorization", "")
+        scheme, _, provided = header.partition(" ")
+        if scheme.lower() != "bearer" or provided.strip() != token:
+            raise HTTPException(
+                status_code=401,
+                detail="Missing or wrong bearer token: send Authorization: Bearer <token> "
+                       "with the CUTDESK_MCP_TOKEN (or config.local.toml [auth] token).",
+            )
+
+    @app.post("/tools/{name}")
+    async def run_tool(name: str, request: Request) -> JSONResponse:
+        require_auth(request)
+        try:
+            args = await request.json()
+        except Exception:
+            args = {}
+        if not isinstance(args, dict):
+            args = {}
+        entry = tools_module.TOOLS.get(name)
+        if entry is None:
+            available = sorted(tools_module.TOOLS)
+            return JSONResponse(
+                status_code=400,
+                content={"error": "Unknown tool '{}'; known tools are {}".format(name, available)},
+            )
+        schema, handler = entry
+        is_write = "dry_run" in schema.get("properties", {})
+        if is_write and "dry_run" not in args:
+            args = dict(args)
+            args["dry_run"] = False
+        try:
+            return JSONResponse(status_code=200, content=handler(args))
+        except ValueError as error:
+            return JSONResponse(status_code=400, content={"error": str(error)})
+        except Exception as error:  # core-layer failure: say what to fix
+            return JSONResponse(
+                status_code=500,
+                content={"error": "Tool '{}' failed: {}; check the arguments and retry".format(name, error)},
+            )
+
+    @app.get("/health")
+    def health() -> Dict[str, str]:
+        return {"status": "ok"}
+
+    return app
+
+
+app = create_app()
+
+
+def main() -> None:
+    """Run uvicorn on the configured port and bind."""
+    import uvicorn
+
+    host, port = _read_server_config()
+    uvicorn.run(app, host=host, port=port)
+
+
+if __name__ == "__main__":
+    main()
