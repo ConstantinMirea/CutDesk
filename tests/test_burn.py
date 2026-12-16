@@ -3,7 +3,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from captions.burn import PUBLIC_PLACEHOLDER_STYLE, build_burn_filter_graph, load_caption_style
+from captions.burn import (
+    PUBLIC_PLACEHOLDER_STYLE,
+    build_burn_filter_graph,
+    load_caption_style,
+    resolve_manifest_path,
+)
 
 
 def test_load_caption_style_from_manifest(tmp_path):
@@ -20,6 +25,16 @@ def test_load_caption_style_from_manifest(tmp_path):
 
 def test_load_caption_style_placeholder_fallback(tmp_path):
     assert load_caption_style(tmp_path / "missing.json") is PUBLIC_PLACEHOLDER_STYLE
+
+
+def test_resolve_manifest_path_uses_config_local(tmp_path):
+    config = tmp_path / "config.local.json"
+    config.write_text('{"manifest_path": "brand/brand.json"}', encoding="utf-8")
+    assert resolve_manifest_path(tmp_path) == tmp_path / "brand" / "brand.json"
+    config.unlink()
+    placeholder = resolve_manifest_path(tmp_path)
+    assert placeholder.parts == ("brand-kits", "pc-flipper", "brand.json")
+    assert ":" not in str(placeholder) and "//" not in str(placeholder)
 
 
 def test_build_burn_filter_graph_safe_zone(tmp_path):
