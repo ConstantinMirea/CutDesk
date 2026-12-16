@@ -15,3 +15,9 @@ Phase 1 jobs). No AGPL code is copied.
 
 Design references only (no code copied): MakeMyClip editor (MIT) for plan/apply;
 OpenChatCut (AGPL) — ideas only.
+
+## A1684 FFmpeg layer
+
+mcp-video licence did not check out (unverified: this job prohibits network access);
+this job uses a thin direct ffmpeg/ffprobe subprocess wrapper instead. No mcp-video
+code is imported or copied.
