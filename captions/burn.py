@@ -1,0 +1,71 @@
+"""Generate ffmpeg drawtext filters for branded, vertical-video captions."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+
+DEFAULT_MANIFEST_PATH = Path("//CMSTORAGE/HotData/CodingAgents/brand-kits/pc-flipper/brand.json")
+PUBLIC_PLACEHOLDER_STYLE: dict[str, Any] = {
+    "font": "fonts/Anton-Regular.ttf",
+    "uppercase": True,
+    "fill": "#ffffff",
+    "outline_width": 7,
+    "outline_color": "#000000",
+    "highlight": "#ffd400",
+    "backdrop": {"color": "#000000", "opacity": 0.60},
+    "text": "CAPTION",
+}
+
+
+def load_caption_style(manifest_path: str | Path = DEFAULT_MANIFEST_PATH) -> dict[str, Any]:
+    """Load ``captions.suggestion`` without copying private brand assets locally."""
+    path = Path(manifest_path)
+    try:
+        with path.open(encoding="utf-8") as manifest_file:
+            style = json.load(manifest_file)["captions"]["suggestion"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return PUBLIC_PLACEHOLDER_STYLE
+
+    result = dict(style)
+    font = result.get("font", PUBLIC_PLACEHOLDER_STYLE["font"])
+    font_path = Path(str(font))
+    result["font"] = str(font_path if font_path.is_absolute() else path.parent / font_path)
+    return result
+
+
+def _escape_drawtext(value: str) -> str:
+    return value.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+
+
+def build_burn_filter_graph(style: dict[str, Any], width: int = 1080, height: int = 1920) -> str:
+    """Build a two-line-max, lower-middle caption graph outside platform UI space."""
+    fontfile = _escape_drawtext(str(style.get("font", PUBLIC_PLACEHOLDER_STYLE["font"])))
+    fill = style.get("fill", PUBLIC_PLACEHOLDER_STYLE["fill"])
+    outline_width = int(style.get("outline_width", 7))
+    outline_color = style.get("outline_color", "#000000")
+    text = str(style.get("text", PUBLIC_PLACEHOLDER_STYLE["text"]))
+    if style.get("uppercase", True):
+        text = text.upper()
+    escaped_text = _escape_drawtext(text)
+    # h*0.72 remains safely above the start of the lower 20% UI exclusion zone.
+    y = "h*0.72"
+    drawtext = (
+        f"drawtext=fontfile='{fontfile}':text='{escaped_text}':fontcolor={fill}:"
+        f"bordercolor={outline_color}:borderw={outline_width}:fontsize={max(32, width // 18)}:"
+        f"x=(w-text_w)/2:y={y}:line_spacing=8"
+    )
+    backdrop = style.get("backdrop")
+    filters: list[str] = []
+    if isinstance(backdrop, dict):
+        color = backdrop.get("color", "#000000")
+        opacity = float(backdrop.get("opacity", 0.60))
+        filters.append(f"drawbox=x=0:y=h*0.66:w=w:h=h*0.14:color={color}@{opacity:.2f}:t=fill")
+    if style.get("highlight"):
+        # A transparent highlight-colour box preserves the colour in the graph
+        # for word-level karaoke overlays without changing the white base cue.
+        drawtext += f":box=1:boxcolor={style['highlight']}@0.0"
+    filters.append(drawtext)
+    return ",".join(filters)
