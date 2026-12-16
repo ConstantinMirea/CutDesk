@@ -1,0 +1,104 @@
+"""Brand-logo overlay filter construction."""
+
+import json
+import subprocess
+import tomllib
+from pathlib import Path
+
+from audio.duck import DEFAULT_DUCK, build_duck_filter
+from audio.loudness import loudnorm_filter
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WIDTH_FRACTION = 0.278
+SIDE_MARGIN_FRACTION = 0.026
+TOP_MARGIN_FRACTION = 0.125
+
+
+def load_brand_manifest(manifest_path=None) -> dict | None:
+    """Load the operator-selected brand manifest, if one has been configured."""
+    if manifest_path is None:
+        config_path = REPO_ROOT / "config.local.toml"
+        if not config_path.exists():
+            return None
+        with config_path.open("rb") as config_file:
+            manifest_path = tomllib.load(config_file).get("brand_manifest")
+    if not manifest_path:
+        return None
+    with Path(manifest_path).open("r", encoding="utf-8") as manifest_file:
+        return json.load(manifest_file)
+
+
+def resolve_logo_path(manifest: dict | None, key: str) -> str:
+    """Resolve a permitted logo entry, or use the repository placeholder."""
+    if manifest is None:
+        return str(REPO_ROOT / "tests" / "fixtures" / "placeholder-logo.png")
+    logos = manifest.get("logos", {})
+    relative_path = logos.get(key)
+    if relative_path is None and key.startswith("logos."):
+        relative_path = logos.get(key.split(".", 1)[1])
+    if relative_path is None:
+        raise KeyError(key)
+    return str(Path(manifest["kit_path"]) / relative_path)
+
+
+def overlay_geometry(frame_width: int, frame_height: int, position: str = "top-right") -> dict:
+    """Return proportional logo dimensions and safe-zone placement."""
+    width = round(WIDTH_FRACTION * frame_width)
+    side_margin = round(SIDE_MARGIN_FRACTION * frame_width)
+    top_margin = round(TOP_MARGIN_FRACTION * frame_height)
+    positions = {
+        "top-right": (frame_width - width - side_margin, top_margin),
+        "top-left": (side_margin, top_margin),
+        "bottom-right": (frame_width - width - side_margin, frame_height - width - side_margin),
+        "bottom-left": (side_margin, frame_height - width - side_margin),
+    }
+    if position not in positions:
+        raise ValueError(f"unsupported overlay position: {position}")
+    x, y = positions[position]
+    return {"width": width, "x": x, "y": y}
+
+
+def build_overlay_filter(
+    frame_width: int,
+    frame_height: int,
+    logo_path: str,
+    position: str = "top-right",
+    opacity: float = 1.0,
+) -> str:
+    """Build a proportional, alpha-adjusted FFmpeg logo overlay fragment."""
+    if not 0 <= opacity <= 1:
+        raise ValueError("opacity must be between 0 and 1")
+    geometry = overlay_geometry(frame_width, frame_height, position)
+    return (
+        f"movie={logo_path},scale=w={geometry['width']}:-1,"
+        f"colorchannelmixer=aa={opacity:g}[logo];[0:v][logo]overlay="
+        f"x={geometry['x']}:y={geometry['y']}"
+    )
+
+
+def build_render_filtergraph(
+    video_label,
+    audio_labels,
+    frame_width,
+    frame_height,
+    logo_path,
+    position="top-right",
+    opacity=1.0,
+    duck_params=None,
+    loudnorm_params=None,
+    runner=None,
+) -> str:
+    """Compose video branding, music ducking, and audio normalisation filters."""
+    del runner  # Kept injectable for callers that share an FFmpeg runner interface.
+    duck_params = DEFAULT_DUCK if duck_params is None else duck_params
+    loudnorm_params = {} if loudnorm_params is None else loudnorm_params
+    voice_label, music_label = audio_labels
+    geometry = overlay_geometry(frame_width, frame_height, position)
+    overlay = (
+        f"movie={logo_path},scale=w={geometry['width']}:-1,"
+        f"colorchannelmixer=aa={opacity:g}[logo];{video_label}[logo]overlay="
+        f"x={geometry['x']}:y={geometry['y']}[video]"
+    )
+    ducked = build_duck_filter(voice_label, music_label, **duck_params)
+    return f"{overlay};{ducked};[ducked]{loudnorm_filter(**loudnorm_params)}[audio]"
