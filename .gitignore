@@ -1,0 +1,21 @@
+.venv/
+.venv.*/
+venv/
+node_modules/
+__pycache__/
+.pytest_cache/
+*.pyc
+dist/
+.vite/
+cutdesk-work/
+
+# local secret config — never committed (bearer tokens, keys, credentials)
+config.local.toml
+.env
+.env.*
+*.token
+*.key
+*.pem
+secrets/
+
+.venv.*
