@@ -20,4 +20,65 @@ Needed tools are installed and recorded here as they are added (Phase 1 adds the
 
 ## Run
 
-Phase 1 documents start/stop, the port and the bind options (localhost by default, with a LAN switch) here.
+### Bearer token
+
+The MCP server requires a bearer token. Supply it via either of these sources (the token is **never** read from `config.toml` and **never** committed):
+
+- **Environment variable**: `CUTDESK_MCP_TOKEN=***
+- **Gitignored file**: create `config.local.toml` in the repo root with an `[auth]` table whose `token` key holds your secret, e.g. a line reading `token` followed by your value. `config.local.toml` is in `.gitignore` and must never be committed.
+
+### Start the MCP server
+
+```powershell
+# Activate the virtual environment (or use the repo venv Python directly)
+.venv\Scripts\Activate.ps1
+
+# Start the server (port 8003, bind localhost by default)
+python mcp/server.py
+```
+
+The server reads `[server]` from `config.toml`:
+- `port = 8003` (ports 8000-8002 are **forbidden**)
+- `bind = "localhost"` → listens on `127.0.0.1:8003`
+- Set `bind = "lan"` in `config.toml` to listen on `0.0.0.0:8003` (for LAN access)
+
+Verify health:
+```powershell
+curl http://127.0.0.1:8003/health
+# → {"status":"ok"}
+```
+
+### Run the smoke test
+
+The smoke test is self-contained: it generates all assets at runtime (no downloads, no network), starts/stops its own server instance if needed, drives the full MCP tool chain, and writes outputs to `D:\Dev\cutdesk-work\a1689-smoke\`.
+
+```powershell
+# From the repo root
+pwsh -NoProfile -File scripts/smoke.ps1
+```
+
+Expected: prints `PASS` and exits 0. On failure it prints the failing step name and exits 1.
+
+### Run the Pester gate (CI / gate-3)
+
+```powershell
+Invoke-Pester -Path 'tests/smoke.Tests.ps1' -Output Detailed
+```
+
+The Pester test runs `scripts/smoke.ps1` as a child process and asserts on the exit code, output file, ffprobe report, and loudness report.
+
+### Where outputs land
+
+All artifacts are written under `D:\Dev\cutdesk-work\a1689-smoke\`:
+
+| File | Description |
+|------|-------------|
+| `output.mp4` | Final 1080×1920 H.264/AAC 30 s reel |
+| `ffprobe-report.json` | ffprobe summary: width, height, codec, duration |
+| `loudness-report.json` | EBU R128 integrated loudness and true peak |
+
+## Revert / uninstall
+
+Placeholder — full uninstall instructions land in Phase 8.
+
+This job (1h) commits only the three allowed files (`scripts/smoke.ps1`, `tests/smoke.Tests.ps1`, `README.md`) and creates no new dependencies, config switches, or folders. To revert: remove these three files from the working tree. The smoke outputs under `D:\Dev\cutdesk-work\a1689-smoke\` are scratch and safe to delete.
