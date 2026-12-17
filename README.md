@@ -20,4 +20,67 @@ Needed tools are installed and recorded here as they are added (Phase 1 adds the
 
 ## Run
 
-Phase 1 documents start/stop, the port and the bind options (localhost by default, with a LAN switch) here.
+### Bearer token
+
+The MCP server requires a bearer token. Supply it via either of these sources (the token is **never** read from `config.toml` and **never** committed):
+
+- **Environment variable**: `CUTDESK_MCP_TOKEN=***
+- **Gitignored file**: create `config.local.toml` in the repo root with an `[auth]` table whose `token` key holds your secret, e.g. a line reading `token` followed by your value. `config.local.toml` is in `.gitignore` and must never be committed.
+
+### Start the MCP server
+
+```powershell
+# Activate the virtual environment (or use the repo venv Python directly)
+.venv\Scripts\Activate.ps1
+
+# Start the server (port 8003, bind localhost by default)
+python mcp/server.py
+```
+
+The server reads `[server]` from `config.toml`:
+- `port = 8003` (ports 8000-8002 are **forbidden**)
+- `bind = "localhost"` → listens on `127.0.0.1:8003`
+- Set `bind = "lan"` in `config.toml` to listen on `0.0.0.0:8003` (for LAN access)
+
+Verify health:
+```powershell
+curl http://127.0.0.1:8003/health
+# → {"status":"ok"}
+```
+
+### Run the smoke test
+
+The smoke test is self-contained on assets: it generates all test assets at runtime (no downloads, no network) and drives the full MCP tool chain, writing outputs to `D:\Dev\cutdesk-work\a1689-smoke\`.
+
+It connects to the MCP server already listening on `http://127.0.0.1:8003` using the bearer token from `CUTDESK_MCP_TOKEN***` or `config.local.toml` — it never generates a token itself and never starts a server without one, so with no token set and the server stopped it fails the `config-auth` step and exits 1. Start the server first (see above).
+
+```powershell
+# From the repo root
+pwsh -NoProfile -File scripts/smoke.ps1
+```
+
+Expected: prints `PASS` and exits 0. On failure it prints the failing step name and exits 1.
+
+### Run the Pester gate (CI / gate-3)
+
+```powershell
+Invoke-Pester -Path 'tests/smoke.Tests.ps1' -Output Detailed
+```
+
+The Pester test runs `scripts/smoke.ps1` as a child process and asserts on the exit code, output file, ffprobe report, and loudness report.
+
+### Where outputs land
+
+All artifacts are written under `D:\Dev\cutdesk-work\a1689-smoke\`:
+
+| File | Description |
+|------|-------------|
+| `output.mp4` | Final 1080×1920 H.264/AAC 30 s reel |
+| `ffprobe-report.json` | ffprobe summary: width, height, codec, duration |
+| `loudness-report.json` | EBU R128 integrated loudness and true peak |
+
+## Revert / uninstall
+
+Placeholder — full uninstall instructions land in Phase 8.
+
+This job (1h) commits only the three allowed files (`scripts/smoke.ps1`, `tests/smoke.Tests.ps1`, `README.md`) and creates no new dependencies, config switches, or folders. To revert: remove these three files from the working tree. The smoke outputs under `D:\Dev\cutdesk-work\a1689-smoke\` are scratch and safe to delete.
