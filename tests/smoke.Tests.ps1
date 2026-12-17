@@ -72,4 +72,42 @@ Describe 'smoke' {
         $truePeak = [double]$loud.true_peak_dbtp
         $truePeak | Should -BeLessOrEqual -1.0
     }
+
+    It 'exits 1 and prints the failing step name when no bearer token is set and the server is stopped' {
+        # This path only holds when no token is configured: env CUTDESK_MCP_TOKEN
+        # unset and no gitignored config.local.toml [auth] token. With the MCP
+        # server stopped (nothing listening on 127.0.0.1:8003) the smoke must
+        # fail the 'config-auth' step, print it, and exit 1.
+        $env:CUTDESK_MCP_TOKEN = $null
+        $localConfig = Join-Path $script:repoRoot 'config.local.toml'
+        if (Test-Path -LiteralPath $localConfig) {
+            Set-ItResult -Skipped -Because 'config.local.toml supplies a bearer token, so the no-token failure path does not apply on this machine'
+            return
+        }
+        $serverUp = $false
+        try {
+            $health = Invoke-RestMethod -Uri 'http://127.0.0.1:8003/health' -TimeoutSec 3 -ErrorAction SilentlyContinue
+            if ($health.status -eq 'ok') {
+                $serverUp = $true
+            }
+        } catch {
+            # not listening - the expected state for this test
+        }
+        if ($serverUp) {
+            Set-ItResult -Skipped -Because 'the MCP server is already running on port 8003, so the stopped-server failure path does not apply'
+            return
+        }
+        $childOutput = @()
+        $childExit = 1
+        Push-Location $script:repoRoot
+        try {
+            $childOutput = @(pwsh -NoProfile -File (Join-Path $script:repoRoot 'scripts' 'smoke.ps1') 2>&1)
+            $childExit = $LASTEXITCODE
+        } finally {
+            Pop-Location
+        }
+        $childText = ($childOutput | ForEach-Object { $_.ToString() }) -join "`n"
+        $childExit | Should -Be 1
+        $childText | Should -Match 'config-auth'
+    }
 }
