@@ -291,11 +291,20 @@ function New-TestAsset {
         Add-Type -AssemblyName System.Speech
         $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
         $rawWav = Join-Path $smokeDir 'voice-raw.wav'
+        if (Test-Path $rawWav) {
+            Remove-Item -LiteralPath $rawWav -Force
+        }
         $utterance = 'CutDesk smoke test. The quick brown fox jumps over the lazy dog. Zero one two three four five six seven eight nine. This speech is generated offline so the caption step has real words.'
-        $synth.SpeakToFile($utterance, $rawWav, [System.Speech.Synthesis.SpeechAudioFormat]::IEC111012WavFormat)
-        $synth.Dispose()
-        if (-not (Test-Path $rawWav)) {
-            throw 'Windows offline speech (System.Speech) did not produce voice-raw.wav'
+        # The real offline-speech API: route the synthesizer output to a WAV
+        # file, speak, then dispose. (There is no SpeakToFile method.)
+        try {
+            $synth.SetOutputToWaveFile($rawWav)
+            $synth.Speak($utterance)
+        } finally {
+            $synth.Dispose()
+        }
+        if (-not (Test-Path $rawWav) -or (Get-Item -LiteralPath $rawWav).Length -lt 1024) {
+            throw 'Windows offline speech (System.Speech) did not produce a usable voice-raw.wav'
         }
         $args = @(
             '-y', '-loglevel', 'error',
