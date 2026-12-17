@@ -10,7 +10,8 @@
 #      1080x1920, aac 440 Hz tone), a spoken track from Windows offline speech
 #      (System.Speech.Synthesis.SpeechSynthesizer to WAV, then ffmpeg into a
 #      30 s track with real words so Whisper has content), a synthetic music bed
-#      (ffmpeg sine sources), and a placeholder logo PNG generated at runtime.
+#      (ffmpeg sine sources), and a placeholder logo PNG generated in-repo
+#      (tests/fixtures/placeholder-logo.png).
 #   3. drives the MCP server tools in order; every write tool is called once
 #      with dry_run=true (1g contract) and only then for real:
 #      create_project -> import_asset (video + voice + music) -> add_clip + trim
@@ -28,7 +29,8 @@
 # on the rendered output with ffmpeg loudnorm/ebur128.
 #
 # Exit code 0 only when every check passes; otherwise the failing step name is
-# printed and the script exits 1.
+# printed and the script exits 1. Only a server this script started itself is
+# ever stopped, and only by exact PID.
 #
 # Contract (ACCEPTANCE): the smoke never fabricates a bearer token. The token
 # comes ONLY from env CUTDESK_MCP_TOKEN*** or the gitignored config.local.toml
