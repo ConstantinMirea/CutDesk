@@ -20,4 +20,50 @@ Needed tools are installed and recorded here as they are added (Phase 1 adds the
 
 ## Run
 
-Phase 1 documents start/stop, the port and the bind options (localhost by default, with a LAN switch) here.
+The MCP server runs on **port 8003** (`[server]` in `config.toml`; ports 8000-8002 are forbidden). By default it binds `localhost`; switch to LAN by setting `bind = "lan"` (and/or `lan = true`) in `config.toml` `[server]`.
+
+### Bearer token
+
+The server requires a bearer token. Supply it one of two ways (it is **never** read from `config.toml`, never printed, and never committed):
+
+- environment variable `CUTDESK_MCP_TOKEN`, or
+- the gitignored `config.local.toml` under `[auth]` → `token`.
+
+```toml
+# config.local.toml (gitignored) — provide a `token` key under [auth] holding your bearer token
+[auth]
+```
+
+### Start the MCP server
+
+From the repo root, with the token in the environment:
+
+```powershell
+# export the bearer token first (see "Bearer token" above), e.g. set CUTDESK_MCP_TOKEN in the environment
+python -m uvicorn mcp.server:app --host 127.0.0.1 --port 8003
+```
+
+(Stop it with `Ctrl-C`. `GET http://127.0.0.1:8003/health` returns `{"status": "ok"}` when it is up.)
+
+### Run the smoke test
+
+```powershell
+pwsh -NoProfile -File scripts/smoke.ps1
+```
+
+The smoke generates every asset at runtime (no downloads) under `D:\Dev\cutdesk-work\a1689-smoke\`, drives the MCP tools end-to-end, renders the reel, and writes the outputs there:
+
+- `D:\Dev\cutdesk-work\a1689-smoke\output.mp4` — the 30 s 9:16 (1080x1920) H.264 + AAC reel,
+- `D:\Dev\cutdesk-work\a1689-smoke\loudness-report.json` — integrated loudness (`-14 LUFS` +/- `1 LU`) and true peak (`<= -1 dBTP`).
+
+It prints `PASS` and exits `0` only when every check passes; otherwise it prints the failing step name and exits `1`.
+
+### Run the test suite
+
+```powershell
+Invoke-Pester -Path 'tests/smoke.Tests.ps1' -Output Detailed
+```
+
+## Revert / uninstall
+
+Placeholder until Phase 8. This job (A1689, job 1h) ships only the smoke test and run docs; it commits nothing outside the three allowed files (`scripts/smoke.ps1`, `tests/smoke.Tests.ps1`, `README.md`) and adds no new dependencies, config switches, or generated artefacts to the repo.
