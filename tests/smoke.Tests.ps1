@@ -1,8 +1,9 @@
 # A1689: Pester tests for scripts/smoke.ps1.
 #
 # Runs the real product end to end (smoke.ps1 as a child process from the repo
-# root) and asserts on the exit code plus the artifacts it produces under
-# D:\Dev\cutdesk-work\a1689-smoke\. Real assertions only - no source greps, no
+# root) and asserts on the exit code plus the artifacts it produces under the
+# resolved work dir (a fresh test-owned temp dir containing a space, supplied
+# via the CUTDESK_WORK_DIR env var). Real assertions only - no source greps, no
 # helper functions, no new files.
 #
 # Pester 5 scoping note: file-scope functions are NOT visible inside
@@ -22,10 +23,23 @@
 BeforeAll {
     # Resolve the repo root (this file lives in <repo>/tests).
     $script:repoRoot = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
-    $script:smokeDir = 'D:\Dev\cutdesk-work\a1689-smoke'
+    # Test-owned work dir with a space in the path (A1740): the smoke resolves
+    # it via CUTDESK_WORK_DIR, so every path it builds with Join-Path must
+    # survive a space. The dir is fresh per run and removed before the run, so
+    # the artifact assertions can never pass on files from an earlier run.
+    $script:workDir = Join-Path ([System.IO.Path]::GetTempPath()) ('cutdesk smoke ' + [guid]::NewGuid().ToString('N'))
+    if (Test-Path -LiteralPath $script:workDir) {
+        Remove-Item -LiteralPath $script:workDir -Recurse -Force
+    }
+    $script:smokeDir = Join-Path $script:workDir 'a1689-smoke'
     $script:outputMp4 = Join-Path $script:smokeDir 'output.mp4'
     $script:ffprobeReport = Join-Path $script:smokeDir 'ffprobe-report.json'
     $script:loudnessReport = Join-Path $script:smokeDir 'loudness-report.json'
+
+    # Test-scoped work dir: the smoke reads it from env (CUTDESK_WORK_DIR is the
+    # first source in its resolution order) before config.local.toml/config.toml.
+    $script:previousWorkDir = $env:CUTDESK_WORK_DIR
+    $env:CUTDESK_WORK_DIR = $script:workDir
 
     # Test-scoped bearer token: the smoke reads it from env and the MCP server
     # it starts reads the same env var, so the pair authenticate against each
@@ -34,12 +48,27 @@ BeforeAll {
     $script:previousToken = $env:CUTDESK_MCP_TOKEN
     $env:CUTDESK_MCP_TOKEN = $script:smokeToken
 
-    # Clear stale artifacts so the assertions below are about THIS run only.
-    foreach ($stalePath in @($script:outputMp4, $script:ffprobeReport, $script:loudnessReport)) {
-        if (Test-Path -LiteralPath $stalePath) {
-            Remove-Item -LiteralPath $stalePath -Force
-        }
+    # FIX_FORWARD r2 (gate-3 review): the smoke reuses any MCP server already
+    # listening on 8003. A stale server from an earlier run resolves the work
+    # dir from its own start-time environment/config (e.g. the tracked
+    # config.toml [paths] work_dir), so a render queued through it lands in
+    # that work dir, not in this test's fresh temp dir; stage-output then
+    # fails with 'no rendered mp4 found' (A1740 r1 gate log). Stop exactly
+    # that stale listener by its PID so the smoke starts its own server with
+    # the test-scoped CUTDESK_WORK_DIR and the artifacts land in the fresh
+    # work dir. Stop-Process targets the observed PID only.
+    $staleListeners = @(Get-NetTCPConnection -LocalPort 8003 -State Listen -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty OwningProcess -Unique)
+    foreach ($stalePid in $staleListeners) {
+        Stop-Process -Id $stalePid -Force -ErrorAction SilentlyContinue
     }
+    if ($staleListeners.Count -gt 0) {
+        Start-Sleep -Milliseconds 500
+    }
+
+    # Clear stale artifacts so the assertions below are about THIS run only.
+    # (The fresh work dir is already removed above; this keeps the intent
+    # explicit and covers the staged input in the repo root.)
     $stagedInput = Join-Path $script:repoRoot 'input.mp4'
     if (Test-Path -LiteralPath $stagedInput) {
         Remove-Item -LiteralPath $stagedInput -Force
@@ -62,6 +91,14 @@ BeforeAll {
     }
     finally {
         Pop-Location
+        # Restore the ambient work dir so the test process leaves no trace of it.
+        # ($env:X = $null removes the variable; Remove-Item has no -EnvName param.)
+        if ($null -eq $script:previousWorkDir) {
+            $env:CUTDESK_WORK_DIR = $null
+        }
+        else {
+            $env:CUTDESK_WORK_DIR = $script:previousWorkDir
+        }
         # Restore the ambient token so the test process leaves no trace of it.
         # ($env:X = $null removes the variable; Remove-Item has no -EnvName param.)
         if ($null -eq $script:previousToken) {
@@ -139,5 +176,47 @@ Describe 'smoke' {
         $loud.PSObject.Properties['true_peak_dbtp'] | Should -Not -BeNullOrEmpty
         $truePeak = [double]$loud.true_peak_dbtp
         $truePeak | Should -BeLessOrEqual -1.0
+    }
+
+    It 'fails clearly when no work dir is configured' {
+        # A1740: with no CUTDESK_WORK_DIR and no [paths] work_dir in either
+        # config file, the smoke must exit 1 and name all three sources.
+        # Run it from a throwaway repo copy so the gate worktree's own
+        # config.local.toml (if any) cannot leak in as a work-dir source.
+        $prevWorkDir = $env:CUTDESK_WORK_DIR
+        try {
+            $env:CUTDESK_WORK_DIR = $null
+            $tempRepo = Join-Path ([System.IO.Path]::GetTempPath()) ('cutdesk smoke nwd ' + [guid]::NewGuid().ToString('N'))
+            $tempScripts = Join-Path $tempRepo 'scripts'
+            New-Item -ItemType Directory -Path $tempScripts -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $script:repoRoot 'scripts' 'smoke.ps1') -Destination (Join-Path $tempScripts 'smoke.ps1') -Force
+            # [paths] has no work_dir on purpose (only [server], as Read-ServerConfig checks);
+            # no config.local.toml is created in this throwaway repo.
+            @'
+[server]
+port = 8003
+bind = "localhost"
+lan = false
+
+[paths]
+'@ | Set-Content -LiteralPath (Join-Path $tempRepo 'config.toml') -Encoding utf8
+            $out = @()
+            & pwsh -NoProfile -File (Join-Path $tempScripts 'smoke.ps1') 2>&1 | ForEach-Object { $out += $_.ToString() }
+            $exit = $LASTEXITCODE
+            Remove-Item -LiteralPath $tempRepo -Recurse -Force -ErrorAction SilentlyContinue
+            $exit | Should -Be 1
+            $text = ($out -join "`n")
+            $text | Should -Match 'CUTDESK_WORK_DIR'
+            $text | Should -Match 'config\.local\.toml'
+            $text | Should -Match 'config\.toml'
+        }
+        finally {
+            if ($null -eq $prevWorkDir) {
+                $env:CUTDESK_WORK_DIR = $null
+            }
+            else {
+                $env:CUTDESK_WORK_DIR = $prevWorkDir
+            }
+        }
     }
 }
