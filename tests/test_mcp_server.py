@@ -281,4 +281,7 @@ def test_health():
     client = _client()
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    body = response.json()
+    assert body["status"] == "ok"
+    assert isinstance(body.get("version"), str) and body["version"]
+    assert isinstance(body.get("tool_count"), int) and body["tool_count"] > 0
