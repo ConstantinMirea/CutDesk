@@ -7,9 +7,10 @@ import os
 from pathlib import Path
 import shutil
 
+from engine import config
 from project import model
 
-DEFAULT_WORK_DIR = "D:/Dev/cutdesk-work"
+DEFAULT_WORK_DIR = str(config.work_dir())
 
 
 def _work_dir(work_dir: str | os.PathLike | None) -> Path:
