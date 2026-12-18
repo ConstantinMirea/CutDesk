@@ -4,12 +4,28 @@ from pathlib import Path
 import sys
 import time
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import engine.config as engine_config
 from engine import render as render_module
 from presets.platforms import get_preset
+
+
+@pytest.fixture
+def nvenc_preferred_config(monkeypatch, tmp_path):
+    """Config whose preferred encoder is h264_nvenc (encoder().vcodec == h264_nvenc)."""
+    (tmp_path / "config.toml").write_text('[encoder]\nprefer = "h264_nvenc"\n', encoding="utf-8")
+    monkeypatch.setattr(engine_config, "CONFIG_PATH", tmp_path / "config.toml")
+    monkeypatch.setattr(engine_config, "LOCAL_CONFIG_PATH", tmp_path / "config.local.toml")
+    monkeypatch.delenv("CUTDESK_WORK_DIR", raising=False)
+    monkeypatch.delenv("CUTDESK_MCP_TOKEN", raising=False)
+    engine_config.reload()
+    yield
+    engine_config.reload()
 
 
 def test_render_returns_job_id_and_records_output_metadata(monkeypatch, tmp_path):
@@ -51,7 +67,7 @@ def _wait_for_terminal(job_id):
     raise AssertionError("render did not finish")
 
 
-def test_nvenc_failure_falls_back_to_libx264_with_error_logged(monkeypatch, tmp_path):
+def test_nvenc_failure_falls_back_to_libx264_with_error_logged(monkeypatch, tmp_path, nvenc_preferred_config):
     commands = []
 
     def fake_ffmpeg(command, progress_callback, cancel_callback):
@@ -82,7 +98,7 @@ def test_nvenc_failure_falls_back_to_libx264_with_error_logged(monkeypatch, tmp_
     assert job.output["requested_video_codec"] == "h264_nvenc"
 
 
-def test_nvenc_success_never_falls_back(monkeypatch, tmp_path):
+def test_nvenc_success_never_falls_back(monkeypatch, tmp_path, nvenc_preferred_config):
     commands = []
 
     def fake_ffmpeg(command, progress_callback, cancel_callback):
@@ -105,7 +121,7 @@ def test_nvenc_success_never_falls_back(monkeypatch, tmp_path):
     assert "requested_video_codec" not in job.output
 
 
-def test_both_encoders_failing_marks_job_failed_with_both_errors(monkeypatch, tmp_path):
+def test_both_encoders_failing_marks_job_failed_with_both_errors(monkeypatch, tmp_path, nvenc_preferred_config):
     nvenc_error = "ffmpeg failed: h264_nvenc: Failed to open encoder"
     x264_error = "ffmpeg failed: libx264: No such encoder"
 
