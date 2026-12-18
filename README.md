@@ -43,8 +43,12 @@ Run the smoke as a Pester test (gate-3 command):
 Invoke-Pester -Path 'tests/smoke.Tests.ps1' -Output Detailed
 ```
 
-Outputs land in `D:\Dev\cutdesk-work\a1689-smoke\`: `output.mp4` (1080x1920, H.264 + AAC, 29-31 s), `ffprobe-report.json` and `loudness-report.json` (integrated -14 LUFS +/- 1 LU, true peak <= -1 dBTP).
+Outputs land in `<work_dir>\a1689-smoke\`: `output.mp4` (1080x1920, H.264 + AAC, 29-31 s), `ffprobe-report.json` and `loudness-report.json` (integrated -14 LUFS +/- 1 LU, true peak <= -1 dBTP).
+
+The work dir `<work_dir>` is resolved in this order: the `CUTDESK_WORK_DIR` environment variable (when set and non-empty), then `[paths] work_dir` in the gitignored `config.local.toml`, then `[paths] work_dir` in `config.toml`. If none of those three sources supplies a value, the smoke fails with a message naming them. Real paths live only in the gitignored `config.local.toml` - the repo itself carries no machine-specific work dir.
+
+> Status note: the current smoke (v1, A1689) proves the MCP chain and the NVENC render only. Branding, captions and product loudness are verified by smoke v2 (P1-14); its loudness check re-normalises the output (loudnorm to -14 LUFS / -1 dBTP, then ebur128 verification) rather than asserting on the server's own loudness handler.
 
 ## Revert / uninstall
 
-Stub until Phase 8: the uninstall path (removing the server, the work dir `D:\Dev\cutdesk-work` and the generated assets) is documented when Phase 8 lands. This job (A1689) commits nothing outside the five allowed files: `scripts/smoke.ps1`, `tests/smoke.Tests.ps1`, `README.md`, `engine/render.py`, `tests/test_render.py`.
+Stub until Phase 8: the uninstall path (removing the server, the work dir `<work_dir>` and the generated assets) is documented when Phase 8 lands. This job (A1689) commits nothing outside the five allowed files: `scripts/smoke.ps1`, `tests/smoke.Tests.ps1`, `README.md`, `engine/render.py`, `tests/test_render.py`.

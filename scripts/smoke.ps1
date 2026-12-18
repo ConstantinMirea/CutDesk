@@ -5,7 +5,7 @@
 #      or the gitignored config.local.toml [auth] token (never from config.toml,
 #      never printed, never committed); the server listens on
 #      http://127.0.0.1:8003 per config.toml [server] (8000-8002 are forbidden).
-#   2. every test asset is generated at runtime under D:\Dev\cutdesk-work
+#   2. every test asset is generated at runtime under the resolved work dir
 #      (no downloads, no network): a 30 s test-pattern video clip (testsrc2,
 #      1080x1920, aac 440 Hz tone), a spoken track from Windows offline speech
 #      (System.Speech.Synthesis.SpeechSynthesizer to WAV, then ffmpeg into a
@@ -17,7 +17,7 @@
 #      -> overlay_logo -> transcribe_caption -> duck_music -> loudness
 #      -> render (preset 'shorts': 1080x1920, 30 fps, h264_nvenc, aac, mp4)
 #      -> poll get_job to 'done' (timeout 1800 s).
-#   4. stages D:\Dev\cutdesk-work\a1689-smoke\output.mp4, writes loudness-report.json
+#   4. stages <work_dir>\a1689-smoke\output.mp4, writes loudness-report.json
 #      and ffprobe-report.json, and asserts 1080x1920 / h264 / aac / 29-31 s and
 #      -14 LUFS +/- 1 LU integrated loudness with true peak <= -1 dBTP.
 #
@@ -41,8 +41,44 @@ param()
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$workDir = 'D:\Dev\cutdesk-work'
-$smokeDir = 'D:\Dev\cutdesk-work\a1689-smoke'
+
+function Resolve-WorkDir {
+    # Resolve the work dir in a fixed order; no machine-specific default:
+    #   (a) env CUTDESK_WORK_DIR when set and non-empty;
+    #   (b) [paths] work_dir from config.local.toml (gitignored, when present);
+    #   (c) [paths] work_dir from config.toml;
+    #   (d) otherwise a hard error naming those three sources.
+    # Real paths live only in the gitignored config.local.toml; the repo
+    # itself carries no machine-specific work dir.
+    $envWorkDir = $env:CUTDESK_WORK_DIR
+    if ($envWorkDir) {
+        return $envWorkDir
+    }
+    function Get-WorkDirFromConfig {
+        param([string]$ConfigPath)
+        if (-not (Test-Path $ConfigPath)) {
+            return $null
+        }
+        $text = Get-Content -Raw -Path $ConfigPath
+        if ($text -match '(?im)^\s*work_dir\s*=\s*"([^"]+)"') {
+            return $Matches[1]
+        }
+        return $null
+    }
+    $localWorkDir = Get-WorkDirFromConfig -ConfigPath (Join-Path $repoRoot 'config.local.toml')
+    if ($localWorkDir) {
+        return $localWorkDir
+    }
+    $sharedWorkDir = Get-WorkDirFromConfig -ConfigPath (Join-Path $repoRoot 'config.toml')
+    if ($sharedWorkDir) {
+        return $sharedWorkDir
+    }
+    Write-Host '[smoke] FAIL step=config-workdir :: work_dir not set: set CUTDESK_WORK_DIR, or [paths] work_dir in config.local.toml or config.toml'
+    exit 1
+}
+
+$workDir = Resolve-WorkDir
+$smokeDir = Join-Path $workDir 'a1689-smoke'
 $serverUrl = 'http://127.0.0.1:8003'
 $projectName = 'smoke-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
 $token = $null
@@ -105,8 +141,7 @@ function Get-ServerPython {
     # encoder fallback: it only resolves the interpreter, not the codec.
     $candidates = @(
         (Join-Path $repoRoot '.venv\Scripts\python.exe'),
-        (Join-Path $repoRoot '.venv\bin\python'),
-        'D:\Dev\cutdesk\.venv\Scripts\python.exe'
+        (Join-Path $repoRoot '.venv\bin\python')
     )
     foreach ($candidate in $candidates) {
         if ($candidate -and (Test-Path -LiteralPath $candidate)) {
@@ -363,13 +398,15 @@ function Get-LatestRender {
         return $null
     }
     $cutoff = (Get-Date).AddMinutes(-20)
-    $match = Get-ChildItem -Path $rendersDir -File -ErrorAction SilentlyContinue |
+    # -LiteralPath: the resolved work dir can contain spaces (A1740 test-owned
+    # temp dir); the path is a literal directory, not a wildcard pattern.
+    $match = Get-ChildItem -LiteralPath $rendersDir -File -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -like ($projectName + '-*.mp4') -and $_.LastWriteTime -ge $cutoff } |
         Sort-Object -Property LastWriteTime -Descending | Select-Object -First 1
     if ($null -ne $match) {
         return $match.FullName
     }
-    $any = Get-ChildItem -Path $rendersDir -File -Filter '*.mp4' -ErrorAction SilentlyContinue |
+    $any = Get-ChildItem -LiteralPath $rendersDir -File -Filter '*.mp4' -ErrorAction SilentlyContinue |
         Sort-Object -Property LastWriteTime -Descending | Select-Object -First 1
     if ($null -eq $any) {
         return $null
@@ -565,7 +602,7 @@ Write-Step 'stage-output'
 Run-Step -Step 'stage-output' {
     $rendered = Get-LatestRender
     if (-not $rendered -or -not (Test-Path $rendered)) {
-        throw 'no rendered mp4 found in D:\Dev\cutdesk-work\renders after a done job'
+        throw "no rendered mp4 found in $(Join-Path $workDir 'renders') after a done job"
     }
     $target = Join-Path $smokeDir 'output.mp4'
     if (Test-Path $target) {
