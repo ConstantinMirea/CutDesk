@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import warnings
 from pathlib import Path
 from typing import Any
+
+from engine import config as engine_config
 
 
 PUBLIC_PLACEHOLDER_STYLE: dict[str, Any] = {
@@ -20,15 +23,30 @@ PUBLIC_PLACEHOLDER_STYLE: dict[str, Any] = {
 
 
 def resolve_manifest_path(repo_root: Path | None = None) -> Path:
-    """Resolve the brand manifest path from an optional local config file."""
+    """Resolve the brand manifest path from the config source.
+
+    Priority: engine.config.brand_manifest_path() (top-level ``brand_manifest``
+    in config.toml, relative values resolved against ``root``); the deprecated
+    ``config.local.json`` ``manifest_path`` fallback; otherwise the public
+    placeholder ``brand-kits/pc-flipper/brand.json``.
+    """
     root = repo_root if repo_root is not None else Path(__file__).resolve().parents[1]
     placeholder = Path("brand-kits") / "pc-flipper" / "brand.json"
+    toml_manifest = engine_config.brand_manifest_path()
+    if toml_manifest is not None:
+        return toml_manifest if toml_manifest.is_absolute() else root / toml_manifest
     config_path = root / "config.local.json"
     try:
         with config_path.open(encoding="utf-8") as config_file:
             manifest_path = json.load(config_file).get("manifest_path")
         if not isinstance(manifest_path, str) or not manifest_path:
             return placeholder
+        warnings.warn(
+            "config.local.json manifest_path is deprecated; set top-level "
+            "brand_manifest in config.toml instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         value = Path(manifest_path)
         return value if value.is_absolute() else root / value
     except (OSError, ValueError, TypeError):

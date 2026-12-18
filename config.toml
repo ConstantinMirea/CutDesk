@@ -4,7 +4,6 @@ bind = "localhost"
 lan = false
 
 [paths]
-work_dir = "D:/Dev/cutdesk-work"
 
 [whisper]
 model = "base"

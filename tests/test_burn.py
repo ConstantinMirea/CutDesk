@@ -1,5 +1,8 @@
 import sys
+import warnings
 from pathlib import Path
+
+import engine.config as engine_config
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -35,6 +38,43 @@ def test_resolve_manifest_path_uses_config_local(tmp_path):
     placeholder = resolve_manifest_path(tmp_path)
     assert placeholder.parts == ("brand-kits", "pc-flipper", "brand.json")
     assert ":" not in str(placeholder) and "//" not in str(placeholder)
+
+
+def _brand_manifest_config(monkeypatch, tmp_path, manifest_value):
+    """Point engine.config at a tmp_path config.toml holding brand_manifest."""
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(
+        f'brand_manifest = "{manifest_value}"\n', encoding="utf-8"
+    )
+    monkeypatch.setattr(engine_config, "CONFIG_PATH", config_file)
+    monkeypatch.setattr(
+        engine_config, "LOCAL_CONFIG_PATH", tmp_path / "config.local.toml"
+    )
+    monkeypatch.delenv("CUTDESK_WORK_DIR", raising=False)
+    engine_config.reload()
+
+
+def test_resolve_manifest_path_prefers_toml_brand_manifest(monkeypatch, tmp_path):
+    _brand_manifest_config(monkeypatch, tmp_path, "brand/brand.json")
+    assert resolve_manifest_path(tmp_path) == tmp_path / "brand" / "brand.json"
+
+
+def test_resolve_manifest_path_local_json_fallback_warns(tmp_path):
+    config = tmp_path / "config.local.json"
+    config.write_text('{"manifest_path": "brand/brand.json"}', encoding="utf-8")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert resolve_manifest_path(tmp_path) == tmp_path / "brand" / "brand.json"
+    assert any(
+        issubclass(entry.category, DeprecationWarning)
+        and "deprecated" in str(entry.message).lower()
+        for entry in caught
+    )
+
+
+def test_resolve_manifest_path_placeholder_without_any_config(tmp_path):
+    placeholder = resolve_manifest_path(tmp_path)
+    assert placeholder.parts == ("brand-kits", "pc-flipper", "brand.json")
 
 
 def test_build_burn_filter_graph_safe_zone(tmp_path):
