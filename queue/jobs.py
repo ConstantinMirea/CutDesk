@@ -10,6 +10,8 @@ import time
 from typing import Any, Callable
 from uuid import uuid4
 
+from engine import gpu_lock
+
 
 class JobCancelled(Exception):
     """Raised inside a worker when its job was cancelled."""
@@ -27,6 +29,7 @@ class Job:
     _args: tuple[Any, ...] = field(default_factory=tuple, repr=False, compare=False)
     _kwargs: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
     _cancel_requested: bool = field(default=False, repr=False, compare=False)
+    needs_gpu: bool = field(default=False, repr=False, compare=False)
     _started_at: float | None = field(default=None, repr=False, compare=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
 
@@ -54,6 +57,20 @@ _pending: deque[str] = deque()
 _condition = threading.Condition()
 _worker: threading.Thread | None = None
 _local = threading.local()
+_gpu_backend = None
+
+
+def set_gpu_backend(backend) -> None:
+    """Override the GPU lock backend used by needs_gpu jobs (None restores default)."""
+    global _gpu_backend
+    _gpu_backend = backend
+
+
+def _backend():
+    """Return the configured GPU backend, else the default one."""
+    if _gpu_backend is not None:
+        return _gpu_backend
+    return gpu_lock.default_backend()
 
 
 def _snapshot(job: Job) -> Job:
@@ -65,6 +82,7 @@ def _snapshot(job: Job) -> Job:
             eta_seconds=job.eta_seconds,
             logs=deepcopy(job.logs),
             output=deepcopy(job.output),
+            needs_gpu=job.needs_gpu,
         )
 
 
@@ -99,11 +117,19 @@ def _worker_loop() -> None:
                 job.status = "cancelled"
                 job.log("cancelled")
                 continue
-            job.status = "running"
+            job.status = "waiting_gpu" if job.needs_gpu else "running"
             job._started_at = time.monotonic()
-            job.log("running")
+            job.log(job.status)
         _local.job = job
+        lease = None
         try:
+            if job.needs_gpu:
+                lease = gpu_lock.GpuLease(
+                    _backend(),
+                    cancel_check=lambda: job._cancel_requested,
+                    log=lambda message, target=job: target.log(message),
+                )
+                lease.acquire()
             assert job._fn is not None
             result = job._fn(*job._args, **job._kwargs)
             with job._lock:
@@ -117,6 +143,10 @@ def _worker_loop() -> None:
                     job.eta_seconds = 0.0
                     job.status = "done"
                     job.log("done")
+        except gpu_lock.LeaseCancelled:
+            with job._lock:
+                job.status = "cancelled"
+                job.log("cancelled while waiting for GPU")
         except JobCancelled as error:
             with job._lock:
                 job.status = "cancelled"
@@ -126,6 +156,8 @@ def _worker_loop() -> None:
                 job.status = "failed"
                 job.log(str(error))
         finally:
+            if lease is not None:
+                lease.release()
             _local.job = None
 
 
@@ -137,9 +169,9 @@ def _ensure_worker() -> None:
             _worker.start()
 
 
-def submit(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> str:
+def submit(fn: Callable[..., Any], *args: Any, needs_gpu: bool = False, **kwargs: Any) -> str:
     """Queue ``fn`` and return its id without waiting for it to run."""
-    job = Job(job_id=uuid4().hex, _fn=fn, _args=args, _kwargs=dict(kwargs))
+    job = Job(job_id=uuid4().hex, _fn=fn, _args=args, _kwargs=dict(kwargs), needs_gpu=needs_gpu)
     with _condition:
         _jobs[job.job_id] = job
         _pending.append(job.job_id)
