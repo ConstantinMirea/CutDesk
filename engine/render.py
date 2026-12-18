@@ -12,10 +12,11 @@ import time
 from typing import Callable
 from uuid import uuid4
 
+from engine import config
 from presets.platforms import Preset
 
 
-DEFAULT_WORK_DIR = Path("D:/Dev/cutdesk-work")
+DEFAULT_WORK_DIR = config.work_dir()
 
 
 def _load_jobs_module():
@@ -93,7 +94,7 @@ def render(project: dict, preset: Preset) -> str:
     def _build_command(video_codec: str) -> list[str]:
         return [
             "ffmpeg", "-y", "-i", input_path, "-vf", f"scale={preset.width}:{preset.height}",
-            "-r", str(preset.fps), "-c:v", video_codec, "-c:a", preset.audio_codec,
+            "-r", str(preset.fps), "-c:v", config.encoder()["vcodec"], "-c:a", preset.audio_codec,
             "-f", preset.container, str(output_path),
         ]
 

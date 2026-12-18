@@ -4,12 +4,22 @@ from pathlib import Path
 import sys
 import time
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from engine import config
 from engine import render as render_module
 from presets.platforms import get_preset
+
+
+@pytest.fixture(autouse=True)
+def _pin_nvenc_prefer(monkeypatch):
+    """The NVENC fallback tests assert the primary -c:v is h264_nvenc; render() now
+    takes that codec from config.encoder()["vcodec"], so pin it for these tests."""
+    monkeypatch.setattr(config, "encoder", lambda: {"prefer": "h264_nvenc", "vcodec": "h264_nvenc"})
 
 
 def test_render_returns_job_id_and_records_output_metadata(monkeypatch, tmp_path):
