@@ -4,7 +4,7 @@ bind = "localhost"
 lan = false
 
 [paths]
-work_dir = "D:/Dev/cutdesk-work"
+# work_dir = "set in config.local.toml or CUTDESK_WORK_DIR"
 
 [whisper]
 model = "base"
