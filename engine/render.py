@@ -14,8 +14,10 @@ from uuid import uuid4
 
 from presets.platforms import Preset
 
+from engine import config
 
-DEFAULT_WORK_DIR = Path("D:/Dev/cutdesk-work")
+
+DEFAULT_WORK_DIR = config.work_dir()
 
 
 def _load_jobs_module():
@@ -97,7 +99,7 @@ def render(project: dict, preset: Preset) -> str:
             "-f", preset.container, str(output_path),
         ]
 
-    command = _build_command(preset.video_codec)
+    command = _build_command(config.encoder()["vcodec"])
     fallback_command = _build_command(fallback_codec) if fallback_codec else None
 
     def work() -> dict:
