@@ -158,6 +158,56 @@ def test_tool_schemas():
         assert name in tools_module.TOOLS, "write tool '{}' is missing from TOOLS".format(name)
 
 
+def test_tool_descriptions_and_names():
+    import mcp.tools as tools_module
+
+    expected = {
+        "create_project", "open_project", "list_projects", "import_asset",
+        "add_clip", "trim", "split", "move", "get_timeline", "render",
+        "get_job", "cancel_job", "list_jobs", "overlay_logo", "duck_music",
+        "loudness", "transcribe_caption",
+    }
+    assert set(tools_module.TOOLS) == expected
+    assert len(tools_module.TOOLS) == 17
+    for name, entry in tools_module.TOOLS.items():
+        schema, handler = entry
+        description = schema.get("description")
+        assert isinstance(description, str) and description, \
+            "tool '{}' must carry a non-empty description".format(name)
+        assert callable(handler), "tool '{}' has no handler".format(name)
+        assert schema.get("type") == "object"
+        assert isinstance(schema.get("properties"), dict)
+    # WRITE_TOOLS still holds the 11 write names; each exposes dry_run.
+    assert tools_module.WRITE_TOOLS == WRITE_TOOL_NAMES
+    assert len(tools_module.WRITE_TOOLS) == 11
+    for name in WRITE_TOOL_NAMES:
+        schema = tools_module.TOOLS[name][0]
+        assert schema["properties"].get("dry_run", {}).get("type") == "boolean"
+
+
+def test_domain_modules_own_handlers():
+    import mcp.tools as tools_module
+    import mcp.tools_core as tools_core
+    import mcp.tools_media as tools_media
+
+    assert tools_module.TOOLS["trim"][1] is tools_core._trim
+    assert tools_module.TOOLS["duck_music"][1] is tools_media._duck_music
+    # One shared timeline cache: clearing either view clears the same dict.
+    assert tools_module._TIMELINES is tools_core._TIMELINES
+
+
+def test_duplicate_tool_name_raises():
+    import mcp.tools as tools_module
+    import mcp.tools_core as tools_core
+
+    registry = tools_module._ToolRegistry()
+    registry.add("trim", "Trim a clip.", {"type": "object", "properties": {}},
+                 lambda args: args)
+    with pytest.raises(ValueError) as excinfo:
+        tools_core.register(registry)
+    assert "trim" in str(excinfo.value)
+
+
 def test_auth_accept_and_reject():
     client = _client()
     response = client.post("/tools/list_projects", json={}, headers=AUTH_HEADER)
