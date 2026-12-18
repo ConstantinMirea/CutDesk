@@ -20,4 +20,31 @@ Needed tools are installed and recorded here as they are added (Phase 1 adds the
 
 ## Run
 
-Phase 1 documents start/stop, the port and the bind options (localhost by default, with a LAN switch) here.
+The MCP server is bearer-token protected. The token is supplied one of two ways (never from `config.toml`, never printed, never committed):
+
+- the environment variable `CUTDESK_MCP_TOKEN`, or
+- the `[auth] token` value in the gitignored `config.local.toml`.
+
+Start the MCP server on port 8003 (per `config.toml` `[server]`; localhost bind by default, `lan = true` switches the bind to the LAN). First make sure the token source above is set (the `CUTDESK_MCP_TOKEN` env var or the `config.local.toml` `[auth]` token), then:
+
+```powershell
+python mcp/server.py   # listens on http://127.0.0.1:8003
+```
+
+Run the Phase 1 smoke (generates all assets offline, drives the MCP tools end to end, and asserts the rendered output):
+
+```powershell
+pwsh -NoProfile -File scripts/smoke.ps1
+```
+
+Run the smoke as a Pester test (gate-3 command):
+
+```powershell
+Invoke-Pester -Path 'tests/smoke.Tests.ps1' -Output Detailed
+```
+
+Outputs land in `D:\Dev\cutdesk-work\a1689-smoke\`: `output.mp4` (1080x1920, H.264 + AAC, 29-31 s), `ffprobe-report.json` and `loudness-report.json` (integrated -14 LUFS +/- 1 LU, true peak <= -1 dBTP).
+
+## Revert / uninstall
+
+Stub until Phase 8: the uninstall path (removing the server, the work dir `D:\Dev\cutdesk-work` and the generated assets) is documented when Phase 8 lands. This job (A1689) commits nothing outside the three allowed files: `scripts/smoke.ps1`, `tests/smoke.Tests.ps1`, `README.md`.
