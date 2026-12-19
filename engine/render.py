@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 from pathlib import Path
 import queue as queue_module
 import re
 import subprocess
-import sys
 import threading
 import time
 from typing import Callable
@@ -22,22 +20,7 @@ from engine import config
 DEFAULT_WORK_DIR = config.work_dir()
 
 
-def _load_jobs_module():
-    """Load the scoped queue module without shadowing Python's stdlib queue package."""
-    existing = sys.modules.get("queue.jobs")
-    if existing is not None:
-        return existing
-    path = Path(__file__).resolve().parents[1] / "queue" / "jobs.py"
-    spec = importlib.util.spec_from_file_location("queue.jobs", path)
-    if spec is None or spec.loader is None:
-        raise ImportError("Unable to load CutDesk queue jobs module")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-jobs = _load_jobs_module()
+from jobqueue import jobs
 
 
 def _duration_seconds(project: dict) -> float:

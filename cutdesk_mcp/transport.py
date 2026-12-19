@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
-from mcp import tools as tools_module
+from cutdesk_mcp import tools as tools_module
 
 #: Protocol version this transport negotiates; anything else is downgraded to.
 PROTOCOL_VERSION = "2025-06-18"

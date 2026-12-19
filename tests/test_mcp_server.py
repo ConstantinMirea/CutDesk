@@ -1,7 +1,7 @@
-"""A1686: hermetic tests for the CutDesk MCP server (mcp/server.py, mcp/tools.py).
+"""A1686: hermetic tests for the CutDesk MCP server (cutdesk_mcp/server.py, cutdesk_mcp/tools.py).
 
 Self-contained: inserts the repo root into sys.path and patches the cutdesk
-core modules in sys.modules BEFORE importing mcp.server and mcp.tools, so the
+core modules in sys.modules BEFORE importing cutdesk_mcp.server and cutdesk_mcp.tools, so the
 suite never touches real project data, ffmpeg, the GPU or the queue worker.
 """
 
@@ -27,7 +27,7 @@ CORE_MODULES = [
     "project", "project.store", "project.model", "project.assets",
     "timeline", "timeline.edits",
     "engine", "engine.probe", "engine.ffmpeg", "engine.render",
-    "queue", "queue.jobs",
+    "jobqueue", "jobqueue.jobs",
     "presets", "presets.platforms",
     "visual", "visual.overlay",
     "audio", "audio.duck", "audio.loudness",
@@ -53,7 +53,7 @@ def _install_mocks() -> dict:
     mocks["engine"].probe = mocks["engine.probe"]
     mocks["engine"].ffmpeg = mocks["engine.ffmpeg"]
     mocks["engine"].render = mocks["engine.render"]
-    mocks["queue"].jobs = mocks["queue.jobs"]
+    mocks["jobqueue"].jobs = mocks["jobqueue.jobs"]
     mocks["presets"].platforms = mocks["presets.platforms"]
     mocks["visual"].overlay = mocks["visual.overlay"]
     mocks["audio"].duck = mocks["audio.duck"]
@@ -109,7 +109,7 @@ def setup_module() -> None:
 
     sys.modules["engine.render"].render.return_value = "job-abc123"
 
-    jobs = sys.modules["queue.jobs"]
+    jobs = sys.modules["jobqueue.jobs"]
     jobs.get_job.return_value = types.SimpleNamespace(
         job_id="job-abc123", status="queued", progress=0.0, eta_seconds=None, output={})
     jobs.cancel_job.return_value = True
@@ -146,9 +146,9 @@ def setup_module() -> None:
     # The server refuses to build without a token; provide one before import.
     os.environ['CUTDESK_MCP_TOKEN'] = TEST_BEARER
     # Import the server first: it restores the base _TIMELINES export that
-    # mcp.tools imports from mcp.tools_core (A1739 removed it).
-    import mcp.server as server_module  # noqa: F401  (imported for its app)
-    import mcp.tools as tools_module
+    # cutdesk_mcp.tools imports from cutdesk_mcp.tools_core (A1739 removed it).
+    import cutdesk_mcp.server as server_module  # noqa: F401  (imported for its app)
+    import cutdesk_mcp.tools as tools_module
     tools_module._TIMELINES.clear()
 
 
@@ -159,12 +159,12 @@ def teardown_module() -> None:
 
 
 def _client() -> TestClient:
-    import mcp.server as server_module
+    import cutdesk_mcp.server as server_module
     return TestClient(server_module.app)
 
 
 def test_tool_schemas():
-    import mcp.tools as tools_module
+    import cutdesk_mcp.tools as tools_module
 
     assert tools_module.TOOLS, "the tool registry must not be empty"
     for name, entry in tools_module.TOOLS.items():
@@ -183,7 +183,7 @@ def test_tool_schemas():
 
 
 def test_tool_descriptions_and_names():
-    import mcp.tools as tools_module
+    import cutdesk_mcp.tools as tools_module
 
     expected = {
         "create_project", "open_project", "list_projects", "import_asset",
@@ -211,9 +211,9 @@ def test_tool_descriptions_and_names():
 
 
 def test_domain_modules_own_handlers():
-    import mcp.tools as tools_module
-    import mcp.tools_core as tools_core
-    import mcp.tools_media as tools_media
+    import cutdesk_mcp.tools as tools_module
+    import cutdesk_mcp.tools_core as tools_core
+    import cutdesk_mcp.tools_media as tools_media
 
     assert tools_module.TOOLS["trim"][1] is tools_core._trim
     assert tools_module.TOOLS["duck_music"][1] is tools_media._duck_music
@@ -222,8 +222,8 @@ def test_domain_modules_own_handlers():
 
 
 def test_duplicate_tool_name_raises():
-    import mcp.tools as tools_module
-    import mcp.tools_core as tools_core
+    import cutdesk_mcp.tools as tools_module
+    import cutdesk_mcp.tools_core as tools_core
 
     registry = tools_module._ToolRegistry()
     registry.add("trim", "Trim a clip.", {"type": "object", "properties": {}},
@@ -251,7 +251,7 @@ def test_auth_accept_and_reject():
 
 
 def test_no_token_refuses_startup():
-    import mcp.server as server_module
+    import cutdesk_mcp.server as server_module
 
     with mock.patch.dict(server_module.os.environ, {}, clear=True), \
             mock.patch.object(server_module, "_read_local_token", return_value=None):
@@ -263,7 +263,7 @@ def test_no_token_refuses_startup():
 
 
 def test_dry_run_write_tool():
-    import mcp.tools as tools_module
+    import cutdesk_mcp.tools as tools_module
 
     client = _client()
     response = client.post("/tools/create_project", json={"name": "demo", "preset": "shorts", "dry_run": True},
@@ -313,7 +313,7 @@ def test_health():
 
 
 def test_health_reports_version_and_tool_count():
-    import mcp.tools as tools_module
+    import cutdesk_mcp.tools as tools_module
 
     client = _client()
     response = client.get("/health")
@@ -325,7 +325,7 @@ def test_health_reports_version_and_tool_count():
 
 
 def test_import_asset_is_write_tool_and_dry_run():
-    import mcp.tools as tools_module
+    import cutdesk_mcp.tools as tools_module
 
     assert tools_module.WRITE_TOOLS == WRITE_TOOL_NAMES
     assert "import_asset" in tools_module.WRITE_TOOLS
