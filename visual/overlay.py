@@ -15,6 +15,23 @@ SIDE_MARGIN_FRACTION = 0.026
 TOP_MARGIN_FRACTION = 0.125
 
 
+def escape_filter_path(path: str) -> str:
+    """Escape a path for use inside an FFmpeg filter string (A1781).
+
+    Backslashes are doubled, single quotes become a backslash-quote and every
+    remaining metacharacter (colon, comma, semicolon, bracket, percent, space)
+    is backslash-escaped, so UNC paths, spaces, quotes and colons survive.
+    """
+    text = str(path).replace("\\", "\\\\").replace("'", "\\'")
+    escaped: list[str] = []
+    for char in text:
+        if char in ":;[]=%',\" \t":
+            escaped.append("\\" + char)
+        else:
+            escaped.append(char)
+    return "".join(escaped)
+
+
 def load_brand_manifest(manifest_path=None) -> dict | None:
     """Load the operator-selected brand manifest, if one has been configured."""
     if manifest_path is None:
@@ -70,8 +87,9 @@ def build_overlay_filter(
     if not 0 <= opacity <= 1:
         raise ValueError("opacity must be between 0 and 1")
     geometry = overlay_geometry(frame_width, frame_height, position)
+    escaped_logo = escape_filter_path(logo_path)
     return (
-        f"movie={logo_path},scale=w={geometry['width']}:-1,"
+        f"movie={escaped_logo},scale={geometry['width']}:-1,"
         f"colorchannelmixer=aa={opacity:g}[logo];[0:v][logo]overlay="
         f"x={geometry['x']}:y={geometry['y']}"
     )
@@ -95,8 +113,9 @@ def build_render_filtergraph(
     loudnorm_params = {} if loudnorm_params is None else loudnorm_params
     voice_label, music_label = audio_labels
     geometry = overlay_geometry(frame_width, frame_height, position)
+    escaped_logo = escape_filter_path(logo_path)
     overlay = (
-        f"movie={logo_path},scale=w={geometry['width']}:-1,"
+        f"movie={escaped_logo},scale={geometry['width']}:-1,"
         f"colorchannelmixer=aa={opacity:g}[logo];{video_label}[logo]overlay="
         f"x={geometry['x']}:y={geometry['y']}[video]"
     )

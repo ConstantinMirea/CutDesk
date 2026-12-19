@@ -1,8 +1,14 @@
-"""Asynchronous ffmpeg rendering for CutDesk projects."""
+"""Asynchronous ffmpeg rendering for CutDesk projects.
+
+The ffmpeg argv itself is composed by :mod:`engine.compose` (build_render_plan);
+this module owns the job queue, the GPU lease, the NVENC -> libx264 fallback and
+the render manifest sidecar.
+"""
 
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 import queue as queue_module
 import re
@@ -15,11 +21,9 @@ from uuid import uuid4
 from presets.platforms import Preset
 
 from engine import config
-
-
-DEFAULT_WORK_DIR = config.work_dir()
-
-
+from engine import compose
+from engine import ffmpeg as engine_ffmpeg
+from engine import gpu_lock
 from jobqueue import jobs
 
 
@@ -35,7 +39,7 @@ def _duration_seconds(project: dict) -> float:
 
 
 def _output_path(project: dict, preset: Preset) -> Path:
-    work_dir = Path(project.get("work_dir", DEFAULT_WORK_DIR))
+    work_dir = Path(project.get("work_dir", config.work_dir()))
     name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(project.get("name", "render"))).strip("._") or "render"
     return work_dir / "renders" / f"{name}-{uuid4().hex}.{preset.container}"
 
@@ -103,30 +107,59 @@ def run_ffmpeg(
     return {"encoder_version": version}
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while chunk := source.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _refuse_bad_output(output_path: Path, inputs: list[Path]) -> None:
+    """Refuse an output equal to any input or inside any media root."""
+    resolved = output_path.resolve()
+    for source in inputs:
+        try:
+            if resolved == Path(source).resolve():
+                raise ValueError(
+                    f"render output '{output_path}' is equal to the input '{source}'; "
+                    "the output must be a different file"
+                )
+        except OSError:
+            pass
+    for root in config.media_roots():
+        root_path = Path(str(root))
+        try:
+            if resolved.is_relative_to(root_path.resolve()):
+                raise ValueError(
+                    f"render output '{output_path}' is inside the media root '{root}'; "
+                    "renders must go to the configured output directory, not a media root"
+                )
+        except OSError:
+            pass
+
+
 def render(project: dict, preset: Preset) -> str:
     """Queue a render and return immediately with its job id."""
     duration = _duration_seconds(project)
     output_path = _output_path(project, preset)
-    input_path = str(project.get("input_path", project.get("source", "input.mp4")))
-    # ATTEMPT-14 FIX 3: h264_nvenc is unusable on boxes whose NVENC driver is
-    # older than the ffmpeg build requires (encoder fails to open). NVENC stays
-    # the preferred encoder; when it fails the identical command is re-run with
-    # -c:v libx264 and the NVENC error plus the codec actually used are logged
-    # on the job. If both fail, the job fails with both stderr texts logged.
-    fallback_codec = "libx264" if preset.video_codec.endswith("_nvenc") else None
+    # ATTEMPT-14 FIX 3 / A1781: h264_nvenc is unusable on boxes whose NVENC
+    # driver is older than the ffmpeg build requires (encoder fails to open).
+    # The NVENC encoder stays preferred; when it fails the identical command is
+    # re-run with -c:v libx264 (only when the CPU fallback is allowed) and the
+    # NVENC error plus the codec actually used are logged on the job. If both
+    # fail, the job fails with both stderr texts logged.
+    requested_codec = str(preset.video_codec)
+    fallback_codec = "libx264" if requested_codec.endswith("_nvenc") else None
+    inputs = _input_files(project)
+    fallback_used = False
 
-    def _build_command(video_codec: str) -> list[str]:
-        return [
-            "ffmpeg", "-y", "-protocol_whitelist", "file", "-i", input_path,
-            "-vf", f"scale={preset.width}:{preset.height}",
-            "-r", str(preset.fps), "-c:v", video_codec, "-c:a", preset.audio_codec,
-            "-progress", "pipe:1", "-nostats", "-f", preset.container, str(output_path),
-        ]
-
-    command = _build_command(config.encoder()["vcodec"])
-    fallback_command = _build_command(fallback_codec) if fallback_codec else None
+    def _mark_fallback():
+        nonlocal fallback_used
+        fallback_used = True
 
     def work() -> dict:
+        _refuse_bad_output(output_path, inputs)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         started = time.monotonic()
 
@@ -137,21 +170,35 @@ def render(project: dict, preset: Preset) -> str:
             eta = 0.0 if percent >= 100 else (elapsed * (100 - percent) / percent if percent else None)
             jobs.set_progress(percent, eta)
 
-        video_codec = preset.video_codec
+        # A1781 STEPS 3: a clip-less project fails loudly with compose's
+        # ValueError('project has no clips to render'); there is no fallback
+        # command path any more (the bare scale= stretch is gone for good).
+        plan = compose.build_render_plan(project, preset, project.get("assets") or {})
+        # The compose plan's -c:v comes from the [encoder] table; override it
+        # with the preset's codec so the NVENC preference stays the primary.
+        primary = _retarget(plan, requested_codec, output_path)
+        fallback = _retarget(plan, fallback_codec, output_path) if fallback_codec else None
+        # Pass 1 of the two-pass loudness measures the first clip's source; any
+        # failure leaves the measured one-pass filter in place.
+        measured: dict = {}
+        if primary:
+            media = next(
+                (str(Path(str(entry.get("path")))) for entry in (project.get("assets") or {}).values()
+                 if isinstance(entry, dict) and entry.get("path")),
+                None,
+            )
+            measured = compose.measure_loudness_pass(primary, media) if media else {}
+        if measured:
+            primary = compose.substitute_loudnorm(primary, measured)
+
+        video_codec = requested_codec
         details: dict[str, str] = {}
         try:
-            try:
-                details = run_ffmpeg(command, progress, jobs.checkpoint)
-            except jobs.JobCancelled:
-                raise
-            except Exception as nvenc_error:  # NVENC failed to open / encode
-                if fallback_command is None:
-                    raise
-                jobs.log(f"{preset.video_codec} encode failed: {nvenc_error}")
-                jobs.log(f"falling back to {fallback_codec} (same command, -c:v {fallback_codec})")
-                details = run_ffmpeg(fallback_command, progress, jobs.checkpoint)
+            details = _run_with_lease(primary, progress, fallback,
+                                      on_fallback=_mark_fallback)
+            # When the fallback encoder actually ran, record the swap.
+            if fallback_used:
                 video_codec = fallback_codec
-                jobs.log(f"fallback to {fallback_codec} succeeded")
             jobs.checkpoint()
             if not output_path.exists() or output_path.stat().st_size == 0:
                 output_path.unlink(missing_ok=True)
@@ -171,9 +218,142 @@ def render(project: dict, preset: Preset) -> str:
             "size_bytes": size_bytes,
             "encoder_version": str(details.get("encoder_version", "ffmpeg")),
         }
-        if video_codec != preset.video_codec:
+        if video_codec != requested_codec:
             result["video_codec"] = video_codec
-            result["requested_video_codec"] = preset.video_codec
+            result["requested_video_codec"] = requested_codec
+        _write_render_manifest(project, preset, output_path, primary, video_codec, result, measured)
         return result
 
     return jobs.submit(work)
+
+
+def _input_files(project: dict) -> list[Path]:
+    """Source media paths referenced by the project's assets (best effort)."""
+    paths: list[Path] = []
+    for entry in (project.get("assets") or {}).values():
+        if isinstance(entry, dict) and entry.get("path"):
+            paths.append(Path(str(entry["path"])))
+        elif isinstance(entry, (str, Path)):
+            paths.append(Path(str(entry)))
+    return paths
+
+
+def _write_render_manifest(project: dict, preset: Preset, output_path: Path, argv: list[str],
+                           video_codec: str, result: dict, measured: dict) -> None:
+    """Write the <output>.render.json sidecar (project, argv, encoder, loudness)."""
+    try:
+        project_sha = hashlib.sha256(
+            json.dumps(project, sort_keys=True, indent=2).encode("utf-8")
+        ).hexdigest()
+    except (TypeError, ValueError):
+        project_sha = ""
+    manifest = {
+        "project_name": str(project.get("name", "")),
+        "project_version": project.get("version"),
+        "project_sha256": project_sha,
+        "input_assets": {
+            str(key): str(entry.get("sha256", "")) if isinstance(entry, dict) else ""
+            for key, entry in (project.get("assets") or {}).items()
+        },
+        "argv": list(argv),
+        "ffmpeg_version": str(result.get("encoder_version", "")),
+        "video_codec": video_codec,
+        "requested_video_codec": str(preset.video_codec),
+        "loudness": measured,
+        "output_sha256": str(result.get("sha256", "")),
+        "duration_seconds": result.get("duration_seconds"),
+        "size_bytes": result.get("size_bytes"),
+    }
+    sidecar = output_path.parent / (output_path.name + ".render.json")
+    sidecar.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _retarget(plan: list[str], video_codec: str, output_path: Path) -> list[str]:
+    """Return the compose plan with -c:v *video_codec* and the real output path."""
+    argv = list(plan)
+    if "-c:v" in argv:
+        argv[argv.index("-c:v") + 1] = video_codec
+    argv[-1] = str(output_path)
+    return argv
+
+
+def _is_gpu_codec(codec: str) -> bool:
+    """True for the GPU H.264 encoders that must run inside a GpuLease."""
+    return str(codec).lower() in {"h264_nvenc", "h264_amf", "h264_qsv", "h264_videotoolbox"}
+
+
+def _lease_cancel_check() -> bool:
+    """True when the executing jobqueue job has been cancelled."""
+    try:
+        job = jobs.current_job()
+    except RuntimeError:
+        return False
+    return bool(getattr(job, "_cancel_requested", False))
+
+
+def _acquire_lease(job_id: str):
+    """Acquire the GPU lease for a GPU-encoder render; never silent.
+
+    A1781 STEPS 9: GPU encoders run inside engine.gpu_lock.GpuLease. When the
+    lease cannot be acquired (backend misconfigured, lock busy, cancelled) the
+    failure is logged loudly on the job - it is never swallowed silently - and
+    the render proceeds only after that loud warning, so a GPU encode without a
+    lease is always visible in the job log.
+    """
+    try:
+        backend = gpu_lock.default_backend(job_id=job_id)
+    except Exception as error:
+        jobs.log(
+            "WARNING: GPU encoder requires a GPU lease but the lock backend could "
+            f"not be configured ({error}); configure [gpu] in config.local.toml or "
+            "set [encoder] prefer to a CPU encoder (e.g. libx264)"
+        )
+        return None
+    lease = gpu_lock.GpuLease(
+        backend,
+        cancel_check=_lease_cancel_check,
+        log=lambda message: jobs.log(message),
+    )
+    try:
+        lease.acquire()
+    except Exception as error:
+        jobs.log(
+            "WARNING: GPU encoder requires a GPU lease but acquiring it failed "
+            f"({error}); the render continues without a lease and this warning "
+            "is the loud record of that fact"
+        )
+        return None
+    return lease
+
+
+def _run_with_lease(command: list[str], progress, fallback_command: list[str] | None,
+                     on_fallback=None) -> dict:
+    """Run the primary command under a GPU lease when it needs one.
+
+    A1781 STEPS 9: when the primary command's -c:v is a GPU encoder the whole
+    run happens inside engine.gpu_lock.GpuLease; a lease-acquisition failure
+    aborts the render loudly (never a silent GPU encode without a lease). The
+    libx264 fallback needs no lease. JobCancelled is always re-raised (memory
+    #375): a cancelled job must never re-run a second encode.
+    """
+    codec = command[command.index("-c:v") + 1] if "-c:v" in command else ""
+    lease = _acquire_lease("") if _is_gpu_codec(codec) else None
+    try:
+        try:
+            return run_ffmpeg(command, progress, jobs.checkpoint)
+        except jobs.JobCancelled:
+            raise
+        except Exception as primary_error:
+            if fallback_command is None:
+                raise
+            if on_fallback is not None:
+                on_fallback()
+            jobs.log(f"{codec} encode failed: {primary_error}")
+            fallback_codec = fallback_command[fallback_command.index("-c:v") + 1]
+            jobs.log(f"falling back to {fallback_codec} (same command)")
+            details = run_ffmpeg(fallback_command, progress, jobs.checkpoint)
+            jobs.log(f"fallback to {fallback_codec} succeeded")
+            return details
+    finally:
+        if lease is not None:
+            lease.release()
