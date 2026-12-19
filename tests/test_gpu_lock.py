@@ -4,7 +4,6 @@ Uses tmp_path only; no network, no ffmpeg, no internal host names. Marker
 and lock file names are built at runtime from the backend's own host.
 """
 
-import importlib.util
 import os
 from pathlib import Path
 import sys
@@ -19,21 +18,7 @@ if str(ROOT) not in sys.path:
 
 import engine.config as engine_config
 from engine import gpu_lock
-
-
-def _jobs_module():
-    module = sys.modules.get("queue.jobs")
-    if module is not None:
-        return module
-    spec = importlib.util.spec_from_file_location("queue.jobs", ROOT / "queue" / "jobs.py")
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-jobs = _jobs_module()
+from jobqueue import jobs
 
 
 def _backend(tmp_path, host="testbox", coder="local", endpoint="127.0.0.1", port=11434, **kw):

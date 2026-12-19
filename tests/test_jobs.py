@@ -1,6 +1,5 @@
 """Tests for the CutDesk in-process render job queue."""
 
-import importlib.util
 from pathlib import Path
 import sys
 import time
@@ -9,20 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-
-def _jobs_module():
-    module = sys.modules.get("queue.jobs")
-    if module is not None:
-        return module
-    spec = importlib.util.spec_from_file_location("queue.jobs", ROOT / "queue" / "jobs.py")
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-jobs = _jobs_module()
+from jobqueue import jobs
 
 
 def _wait(job_id, status, timeout=2):

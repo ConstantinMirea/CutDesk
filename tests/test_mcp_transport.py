@@ -1,7 +1,7 @@
-"""A1738: hermetic tests for the CutDesk MCP streamable-HTTP transport (mcp/transport.py).
+"""A1738: hermetic tests for the CutDesk MCP streamable-HTTP transport (cutdesk_mcp/transport.py).
 
 Self-contained: inserts the repo root into sys.path and patches the cutdesk
-core modules in sys.modules BEFORE importing mcp.server and mcp.tools, so the
+core modules in sys.modules BEFORE importing cutdesk_mcp.server and cutdesk_mcp.tools, so the
 suite never touches real project data, ffmpeg, the GPU or the queue worker.
 The transport is exercised in-process with fastapi TestClient; no network.
 """
@@ -27,7 +27,7 @@ CORE_MODULES = [
     "project", "project.store", "project.model",
     "timeline", "timeline.edits",
     "engine", "engine.probe", "engine.ffmpeg", "engine.render",
-    "queue", "queue.jobs",
+    "jobqueue", "jobqueue.jobs",
     "presets", "presets.platforms",
     "visual", "visual.overlay",
     "audio", "audio.duck", "audio.loudness",
@@ -44,7 +44,7 @@ def _install_mocks() -> dict:
     mocks["engine"].probe = mocks["engine.probe"]
     mocks["engine"].ffmpeg = mocks["engine.ffmpeg"]
     mocks["engine"].render = mocks["engine.render"]
-    mocks["queue"].jobs = mocks["queue.jobs"]
+    mocks["jobqueue"].jobs = mocks["jobqueue.jobs"]
     mocks["presets"].platforms = mocks["presets.platforms"]
     mocks["visual"].overlay = mocks["visual.overlay"]
     mocks["audio"].duck = mocks["audio.duck"]
@@ -77,7 +77,7 @@ def setup_module() -> None:
     }
     sys.modules["engine.render"].render.return_value = "job-abc123"
 
-    jobs = sys.modules["queue.jobs"]
+    jobs = sys.modules["jobqueue.jobs"]
     jobs.get_job.return_value = types.SimpleNamespace(
         job_id="job-abc123", status="queued", progress=0.0, eta_seconds=None, output={})
     jobs.cancel_job.return_value = True
@@ -114,9 +114,9 @@ def setup_module() -> None:
     # The server refuses to build without a token; provide one before import.
     os.environ["CUTDESK_MCP_TOKEN"] = TEST_BEARER
     # Import the server first: it restores the base _TIMELINES export that
-    # mcp.tools imports from mcp.tools_core (A1739 removed it).
-    import mcp.server as server_module  # noqa: F401  (imported for its app)
-    import mcp.tools as tools_module  # noqa: F401  (imported for its registry)
+    # cutdesk_mcp.tools imports from cutdesk_mcp.tools_core (A1739 removed it).
+    import cutdesk_mcp.server as server_module  # noqa: F401  (imported for its app)
+    import cutdesk_mcp.tools as tools_module  # noqa: F401  (imported for its registry)
 
 
 def teardown_module() -> None:
@@ -126,7 +126,7 @@ def teardown_module() -> None:
 
 
 def _client() -> TestClient:
-    import mcp.server as server_module
+    import cutdesk_mcp.server as server_module
     return TestClient(server_module.app)
 
 
@@ -158,7 +158,7 @@ def test_initialize_negotiates_protocol_version():
 
 
 def test_tools_list_includes_input_schema():
-    import mcp.tools as tools_module
+    import cutdesk_mcp.tools as tools_module
 
     client = _client()
     response = client.post("/mcp", json=_rpc("tools/list"), headers=AUTH_HEADER)
@@ -246,7 +246,7 @@ def test_origin_validation_rejects_foreign_origin():
 
 
 def test_body_size_limit_is_413():
-    import mcp.transport as transport_module
+    import cutdesk_mcp.transport as transport_module
 
     client = _client()
     big = b"x" * (transport_module.MAX_BODY_BYTES + 1)

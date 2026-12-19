@@ -1,15 +1,15 @@
 """A1686: the Phase 1 agent-facing tool registry for the CutDesk MCP server.
 
-A1727: the tool handlers were split into domain modules (mcp.tools_core for
-the project, timeline, render and job tools and mcp.tools_media for the media
+A1727: the tool handlers were split into domain modules (cutdesk_mcp.tools_core for
+the project, timeline, render and job tools and cutdesk_mcp.tools_media for the media
 tools) so later jobs can edit disjoint files; this module stays the aggregator
-and the only module mcp/server.py imports.
+and the only module cutdesk_mcp/server.py imports.
 
 TOOLS maps a tool name to ``(input_schema, handler)``. Every input_schema is a
 JSON Schema object (``type: "object"`` with a ``properties`` block and a
 non-empty ``description``); write-tool schemas also carry a ``dry_run``
 boolean. Handlers lazily import the CutDesk core modules inside their bodies
-(project.store, timeline.edits, engine.probe, engine.render, queue.jobs,
+(project.store, timeline.edits, engine.probe, engine.render, jobqueue.jobs,
 presets.platforms, visual.overlay, audio.duck, audio.loudness,
 captions.whisper, captions.burn) so nothing below the MCP layer exists at
 import time and this module never imports mcp-video directly.
@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, Tuple
 
-from mcp.tools_core import (
+from cutdesk_mcp.tools_core import (
     _TIMELINES,
     _as_float,
     _dry,
@@ -31,8 +31,8 @@ from mcp.tools_core import (
     _schema,
     _with_dry_run,
 )
-import mcp.tools_core
-import mcp.tools_media
+import cutdesk_mcp.tools_core
+import cutdesk_mcp.tools_media
 
 Job = Dict[str, Any]
 Handler = Callable[[Job], Job]
@@ -66,8 +66,8 @@ class _ToolRegistry:
 
 def _build_registry() -> Dict[str, Tuple[Dict[str, Any], Handler]]:
     registry = _ToolRegistry()
-    mcp.tools_core.register(registry)
-    mcp.tools_media.register(registry)
+    cutdesk_mcp.tools_core.register(registry)
+    cutdesk_mcp.tools_media.register(registry)
     return registry.tools
 
 

@@ -1,8 +1,8 @@
 """A1727: media tools for the CutDesk MCP server (logo overlay, music ducking,
 loudness normalisation, caption transcription and burn-in).
 
-The 4 media handlers split out of mcp/tools.py; the shared helpers and the
-timeline cache are imported from mcp.tools_core. Handlers lazily import the
+The 4 media handlers split out of cutdesk_mcp/tools.py; the shared helpers and the
+timeline cache are imported from cutdesk_mcp.tools_core. Handlers lazily import the
 CutDesk core modules inside their bodies (visual.overlay, audio.duck,
 audio.loudness, captions.whisper, captions.burn), so this module never imports
 ffmpeg or mcp-video at import time. Every handler returns ``{"result":
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict
 
-from mcp.tools_core import _dry, _dry_run_result, _require, _schema, _get_timeline
+from cutdesk_mcp.tools_core import _dry, _dry_run_result, _require, _schema, _get_timeline
 
 Job = Dict[str, Any]
 Handler = Callable[[Job], Job]
@@ -99,7 +99,7 @@ def _transcribe_caption(args: Job) -> Job:
 # ---------------------------------------------------------------------------
 
 def register(registry) -> None:
-    """Register the 4 media tools on *registry* (a mcp.tools._ToolRegistry)."""
+    """Register the 4 media tools on *registry* (a cutdesk_mcp.tools._ToolRegistry)."""
     registry.add("overlay_logo",
                  "Overlay the brand logo on a project's video.",
                  _schema({"project_id": {"type": "string"},

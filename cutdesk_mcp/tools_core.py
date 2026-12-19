@@ -1,9 +1,9 @@
 """A1727: core project, timeline, render and job tools for the CutDesk MCP server.
 
 Holds the shared helpers, the in-memory timeline cache and the 13 core
-handlers split out of mcp/tools.py. Handlers lazily import the CutDesk core
+handlers split out of cutdesk_mcp/tools.py. Handlers lazily import the CutDesk core
 modules inside their bodies (project.store, timeline.edits, engine.probe,
-engine.render, queue.jobs, presets.platforms), so nothing below the MCP layer
+engine.render, jobqueue.jobs, presets.platforms), so nothing below the MCP layer
 exists at import time. Every handler returns ``{"result": <structured object>,
 "note": <short human-readable sentence>}``; on failure the error message names
 what to fix.
@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict
 Job = Dict[str, Any]
 Handler = Callable[[Job], Job]
 
-#: The shared in-memory timeline cache, keyed by project id. mcp.tools imports
+#: The shared in-memory timeline cache, keyed by project id. cutdesk_mcp.tools imports
 #: this name, so it must stay exported: the aggregator and its tests assert that
 #: both module attributes are the very same dict.
 _TIMELINES: Dict[str, Any] = {}
@@ -299,7 +299,7 @@ def _render(args: Job) -> Job:
 
 def _get_job(args: Job) -> Job:
     job_id = str(_require(args, "job_id", "get_job"))
-    from queue import jobs as jobs_module
+    from jobqueue import jobs as jobs_module
 
     job = jobs_module.get_job(job_id)
     if job is None:
@@ -316,7 +316,7 @@ def _cancel_job(args: Job) -> Job:
     if _dry(args):
         return _dry_run_result("cancel_job", {"job_id": job_id},
                                "job '{}' would be cancelled".format(job_id))
-    from queue import jobs as jobs_module
+    from jobqueue import jobs as jobs_module
 
     cancelled = jobs_module.cancel_job(job_id)
     return {"result": {"job_id": job_id, "cancelled": cancelled},
@@ -325,7 +325,7 @@ def _cancel_job(args: Job) -> Job:
 
 
 def _list_jobs(args: Job) -> Job:
-    from queue import jobs as jobs_module
+    from jobqueue import jobs as jobs_module
 
     jobs = jobs_module.list_jobs()
     return {"result": {"jobs": [{"job_id": job.job_id, "status": job.status,
@@ -340,7 +340,7 @@ def _list_jobs(args: Job) -> Job:
 # ---------------------------------------------------------------------------
 
 def register(registry) -> None:
-    """Register the 13 core tools on *registry* (a mcp.tools._ToolRegistry)."""
+    """Register the 13 core tools on *registry* (a cutdesk_mcp.tools._ToolRegistry)."""
     registry.add("create_project",
                  "Create a new CutDesk project with a name and a platform preset.",
                  _schema({"name": {"type": "string"},

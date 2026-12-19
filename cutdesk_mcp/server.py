@@ -20,19 +20,19 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 # Base repair (A1738): A1739 (ef66fb2) removed the '_TIMELINES: Dict[str, Any]
-# = {}' export from mcp.tools_core while mcp.tools still imports it, so every
-# import of mcp.tools raised ImportError. Restore the export here, before the
-# import below, so the registry imports cleanly; mcp/tools_core.py itself is
+# = {}' export from cutdesk_mcp.tools_core while cutdesk_mcp.tools still imports it, so every
+# import of cutdesk_mcp.tools raised ImportError. Restore the export here, before the
+# import below, so the registry imports cleanly; cutdesk_mcp/tools_core.py itself is
 # outside this job's allowed files.
-import mcp.tools_core as _tools_core
+import cutdesk_mcp.tools_core as _tools_core
 
 if not hasattr(_tools_core, "_TIMELINES"):
     _tools_core._TIMELINES = {}  # type: ignore[attr-defined]
 
-from mcp import tools as tools_module
-from mcp.transport import register_mcp_routes
+from cutdesk_mcp import tools as tools_module
+from cutdesk_mcp.transport import register_mcp_routes
 
-# Allow ``python mcp/server.py`` to find the sibling mcp.tools module.
+# Allow ``python cutdesk_mcp/server.py`` to find the sibling cutdesk_mcp.tools module.
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
