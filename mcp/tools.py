@@ -41,6 +41,7 @@ Handler = Callable[[Job], Job]
 WRITE_TOOLS = frozenset({
     "create_project", "add_clip", "trim", "split", "move", "render",
     "cancel_job", "overlay_logo", "duck_music", "loudness", "transcribe_caption",
+    "import_asset",
 })
 
 
