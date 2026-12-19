@@ -1,10 +1,11 @@
 """A1727: core project, timeline, render and job tools for the CutDesk MCP server.
 
-Holds the shared helpers, the in-memory timeline cache and the 13 core
-handlers split out of cutdesk_mcp/tools.py. Handlers lazily import the CutDesk core
-modules inside their bodies (project.store, timeline.edits, engine.probe,
-engine.render, jobqueue.jobs, presets.platforms), so nothing below the MCP layer
-exists at import time. Every handler returns ``{"result": <structured object>,
+Holds the shared helpers, the in-memory timeline cache and the core handlers
+split out of cutdesk_mcp/tools.py (A1782 added duplicate_project, delete_project
+and retry_job). Handlers lazily import the CutDesk core modules inside their
+bodies (project.store, timeline.edits, engine.probe, engine.render,
+jobqueue.jobs, presets.platforms), so nothing below the MCP layer exists at
+import time. Every handler returns ``{"result": <structured object>,
 "note": <short human-readable sentence>}``; on failure the error message names
 what to fix.
 """
@@ -20,6 +21,12 @@ Handler = Callable[[Job], Job]
 #: this name, so it must stay exported: the aggregator and its tests assert that
 #: both module attributes are the very same dict.
 _TIMELINES: Dict[str, Any] = {}
+
+#: A1782: project id -> set of active (queued/running/waiting_gpu) job ids,
+#: stamped when the render tool queues a job and drained when get_job or
+#: cancel_job observes the job leaving an active status. delete_project refuses
+#: while this map (or a live job's output.project_id) still lists a job.
+_PROJECT_RENDER_JOBS: Dict[str, set] = {}
 
 
 def _require(args: Job, key: str, tool: str) -> Any:
@@ -97,6 +104,64 @@ def _list_projects(args: Job) -> Job:
     projects = store.list_projects()
     return {"result": {"projects": list(projects), "count": len(projects)},
             "note": "Found {} project(s).".format(len(projects))}
+
+
+def _duplicate_project(args: Job) -> Job:
+    """A1782: copy a project record and timeline to a new project id."""
+    project_id = str(_require(args, "project_id", "duplicate_project"))
+    new_id = str(_require(args, "new_id", "duplicate_project"))
+    if _dry(args):
+        return _dry_run_result("duplicate_project",
+                               {"project_id": project_id, "new_id": new_id},
+                               "project '{}' would be duplicated to '{}'".format(project_id, new_id))
+    from project import store
+
+    # project.store.duplicate_project copies the record (name, preset, tracks,
+    # render_settings) to a fresh project id and writes it to disk.
+    duplicate = store.duplicate_project(project_id, new_id)
+    return {"result": duplicate,
+            "note": "Duplicated project '{}' to '{}'.".format(project_id, new_id)}
+
+
+def _delete_project(args: Job) -> Job:
+    """A1782: delete a project; refuse while a render job for it is running."""
+    project_id = str(_require(args, "project_id", "delete_project"))
+    running = _running_render_job_ids(project_id)
+    if running:
+        message = (
+            "delete_project: project '{}' has a running render job ({}); wait for it to "
+            "finish or cancel it with cancel_job before deleting".format(project_id, ", ".join(running))
+        )
+        if _dry(args):
+            return _dry_run_result("delete_project", {"project_id": project_id, "deleted": False,
+                                                      "error": message}, message)
+        raise ValueError(message)
+    if _dry(args):
+        return _dry_run_result("delete_project", {"project_id": project_id, "deleted": True},
+                               "project '{}' would be deleted".format(project_id))
+    from project import store
+
+    store.delete_project(project_id)
+    return {"result": {"project_id": project_id, "deleted": True},
+            "note": "Deleted project '{}'.".format(project_id)}
+
+
+def _retry_job(args: Job) -> Job:
+    """A1782: re-queue a failed job and report the job id."""
+    job_id = str(_require(args, "job_id", "retry_job"))
+    from jobqueue import jobs as jobs_module
+
+    if _dry(args):
+        return _dry_run_result("retry_job", {"job_id": job_id},
+                               "failed job '{}' would be re-queued".format(job_id))
+    requeued = jobs_module.retry_job(job_id)
+    if not requeued:
+        raise ValueError(
+            "retry_job: job '{}' is not a failed job; only failed jobs can be re-queued "
+            "(run list_jobs to check its status)".format(job_id)
+        )
+    return {"result": {"job_id": job_id, "status": "queued"},
+            "note": "Re-queued failed job '{}'.".format(job_id)}
 
 
 # ---------------------------------------------------------------------------
@@ -293,8 +358,32 @@ def _render(args: Job) -> Job:
 
     project = store.open_project(project_id)
     job_id = engine_render.render(project, preset)
+    _PROJECT_RENDER_JOBS.setdefault(project_id, set()).add(str(job_id))
     return {"result": {"job_id": job_id, "preset": preset.name},
             "note": "Render queued for project '{}'; poll get_job with job_id '{}'.".format(project_id, job_id)}
+
+
+def _running_render_job_ids(project_id: str) -> list:
+    """Return the ids of the active queue jobs carrying a *project_id*.
+
+    Only active statuses count (queued, running, waiting_gpu): a finished
+    render must not block delete_project. A job output records its project id
+    under "project_id" when the tool layer queued it (the render tool stamps
+    it best-effort), so this never deletes by accident.
+    """
+    from jobqueue import jobs as jobs_module
+
+    running = []
+    for job_id in sorted(_PROJECT_RENDER_JOBS.get(project_id, set())):
+        job = jobs_module.get_job(job_id)
+        if job is None or job.status in ("queued", "running", "waiting_gpu"):
+            running.append(job_id)
+    for job in jobs_module.list_jobs():
+        if job.status not in ("queued", "running", "waiting_gpu"):
+            continue
+        if str((job.output or {}).get("project_id", "")) == project_id:
+            running.append(job.job_id)
+    return sorted(set(running))
 
 
 def _get_job(args: Job) -> Job:
@@ -306,8 +395,31 @@ def _get_job(args: Job) -> Job:
         raise ValueError(
             "get_job: unknown job_id '{}'; run POST /tools/list_jobs to list queued jobs".format(job_id)
         )
-    return {"result": {"job_id": job.job_id, "status": job.status, "progress": job.progress,
-                       "eta_seconds": job.eta_seconds, "output": job.output},
+    logs = list(getattr(job, "logs", []) or [])
+    output = job.output or {}
+    if job.status in ("done", "failed", "cancelled"):
+        # Drain the in-memory tracker so delete_project stops refusing.
+        for tracked in list(_PROJECT_RENDER_JOBS.values()):
+            tracked.discard(job.job_id)
+    result = {"job_id": job.job_id, "status": job.status, "progress": job.progress,
+              "eta_seconds": job.eta_seconds, "output": output, "logs_tail": logs}
+    if job.status == "done":
+        render_json_path = None
+        output_path = None
+        if isinstance(output, dict):
+            render_json_path = (output.get("render_json_path") or output.get("sidecar")
+                                or output.get("render_manifest"))
+            output_path = output.get("output_path") or output.get("output")
+        if render_json_path:
+            result["render_json_path"] = str(render_json_path)
+        if output_path:
+            result["output_path"] = str(output_path)
+    elif job.status in ("failed", "cancelled"):
+        # Surface the failure loudly: the job error itself plus its log tail.
+        error_text = output.get("error") if isinstance(output, dict) else None
+        result["error"] = str(error_text) if error_text else "job '{}' is '{}'".format(job_id, job.status)
+        result["logs_tail"] = logs[-20:]
+    return {"result": result,
             "note": "Job '{}' is '{}'.".format(job_id, job.status)}
 
 
@@ -352,6 +464,15 @@ def register(registry) -> None:
     registry.add("list_projects",
                  "List the CutDesk projects available on disk.",
                  _schema({}, []), _list_projects)
+    registry.add("duplicate_project",
+                 "Copy a project record and timeline to a new project id.",
+                 _schema({"project_id": {"type": "string"},
+                         "new_id": {"type": "string"}},
+                        ["project_id", "new_id"]), _duplicate_project, write=True)
+    registry.add("delete_project",
+                 "Delete a project; refused with a clear error while a render job for it is running.",
+                 _schema({"project_id": {"type": "string"}},
+                        ["project_id"]), _delete_project, write=True)
     registry.add("import_asset",
                  "Import a media file and register it as a timeline asset.",
                  _schema({"path": {"type": "string"},
@@ -397,6 +518,9 @@ def register(registry) -> None:
     registry.add("cancel_job",
                  "Cancel a queued render job.",
                  _schema({"job_id": {"type": "string"}}, ["job_id"]), _cancel_job, write=True)
+    registry.add("retry_job",
+                 "Re-queue a failed job and return its job id.",
+                 _schema({"job_id": {"type": "string"}}, ["job_id"]), _retry_job, write=True)
     registry.add("list_jobs",
                  "List the queued render jobs.",
                  _schema({}, []), _list_jobs)
