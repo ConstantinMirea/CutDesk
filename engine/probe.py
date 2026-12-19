@@ -10,8 +10,15 @@ from typing import Any
 
 
 def run_command(cmd: list[str]) -> str:
-    """Run an external command and return its standard output as text."""
-    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+    """Run an external command and return its standard output as text.
+
+    The single shared command runner for the engine layer: output is decoded
+    as UTF-8 with replacement characters so foreign media filenames in tool
+    output never raise UnicodeDecodeError.
+    """
+    return subprocess.run(
+        cmd, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace"
+    ).stdout
 
 
 def _sha256(path: Path) -> str:
@@ -38,6 +45,8 @@ def probe_asset(path: str | Path) -> dict[str, Any]:
                 "ffprobe",
                 "-v",
                 "error",
+                "-protocol_whitelist",
+                "file",
                 "-print_format",
                 "json",
                 "-show_streams",
