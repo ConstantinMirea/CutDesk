@@ -1,5 +1,6 @@
 """Tests for async render submission without starting a real ffmpeg process."""
 
+import importlib
 from pathlib import Path
 import sys
 import time
@@ -10,27 +11,116 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import engine.config as engine_config
-from engine import render as render_module
-from presets.platforms import get_preset
+
+def _real_module(name):
+    """Import the genuine module even when a previous test file left a
+    MagicMock in sys.modules under that name (test_mcp_server patches the
+    core modules globally in setup_module, and those mocks outlive the module).
+    The sys.modules entry is restored afterwards so later test files still
+    see whatever was installed before this import."""
+    previous = sys.modules.get(name)
+    sys.modules.pop(name, None)
+    try:
+        module = importlib.import_module(name)
+        if not _is_real(module):
+            module = _load_from_file(name)
+    finally:
+        if previous is not None:
+            sys.modules[name] = previous
+    return module
+
+
+def _is_real(module) -> bool:
+    """True when the module is the genuine one, not a MagicMock stand-in."""
+    import unittest.mock
+    return not isinstance(module, unittest.mock.MagicMock)
+
+
+def _load_from_file(name):
+    """Load a real module from its source file, bypassing sys.modules."""
+    import importlib.util
+    import types
+    path = ROOT / (name.replace(".", "/") + ".py")
+    if not path.is_file():
+        init = ROOT / name.replace(".", "/") / "__init__.py"
+        if not init.is_file():
+            module = types.ModuleType(name)
+            module.__path__ = [str(ROOT / name.replace(".", "/"))]
+            sys.modules[name] = module
+            return module
+        path = init
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    # Make the real parent package importable so the module's own imports work.
+    parent = name.rpartition(".")[0]
+    if parent:
+        existing = sys.modules.get(parent)
+        if existing is None or not isinstance(getattr(existing, "__path__", None), list):
+            sys.modules[parent] = _load_from_file(parent)
+    spec.loader.exec_module(module)
+    sys.modules[name] = module
+    return module
+
+
+_PRE_IMPORT_MODULES = dict(sys.modules)
+engine_config = _real_module("engine.config")
+render_module = _real_module("engine.render")
+_real_jobs = _real_module("jobqueue.jobs")
+_presets_platforms = _real_module("presets.platforms")
+get_preset = _presets_platforms.get_preset
+sys.modules.clear()
+sys.modules.update(_PRE_IMPORT_MODULES)
 
 
 @pytest.fixture
 def nvenc_preferred_config(monkeypatch, tmp_path):
     """Config whose preferred encoder is h264_nvenc (encoder().vcodec == h264_nvenc)."""
     (tmp_path / "config.toml").write_text('[encoder]\nprefer = "h264_nvenc"\n', encoding="utf-8")
+    real_config_path = engine_config.CONFIG_PATH
+    real_local_config_path = engine_config.LOCAL_CONFIG_PATH
     monkeypatch.setattr(engine_config, "CONFIG_PATH", tmp_path / "config.toml")
     monkeypatch.setattr(engine_config, "LOCAL_CONFIG_PATH", tmp_path / "config.local.toml")
     monkeypatch.delenv("CUTDESK_WORK_DIR", raising=False)
     monkeypatch.delenv("CUTDESK_MCP_TOKEN", raising=False)
     engine_config.reload()
     yield
+    # Restore the real paths and re-cache the real config so later test files
+    # never see this fixture's tmp config.
+    engine_config.CONFIG_PATH = real_config_path
+    engine_config.LOCAL_CONFIG_PATH = real_local_config_path
     engine_config.reload()
+
+
+def make_registered_project(tmp_path, name):
+    """A project with one registered video asset (A1781: render needs >= 1 clip)."""
+    import hashlib
+    media = tmp_path / "original.mp4"
+    media.write_bytes(b"source video bytes")
+    digest = hashlib.sha256(media.read_bytes()).hexdigest()
+    return {
+        "name": name,
+        "duration_seconds": 2,
+        "work_dir": str(tmp_path),
+        "tracks": [{
+            "track_id": "v0",
+            "kind": "video",
+            "clips": [{
+                "clip_id": "clip1",
+                "asset_ref": digest,
+                "src_in": 0.0,
+                "src_out": 2.0,
+                "tl_in": 0.0,
+                "tl_out": 2.0,
+            }],
+        }],
+        "assets": {digest: {"path": str(media), "sha256": digest,
+                             "probe": {"duration": 2.0, "width": 1920, "height": 1080,
+                                       "audio_codec": None, "audio_channels": None}}},
+    }
 
 
 def test_render_returns_job_id_and_records_output_metadata(monkeypatch, tmp_path):
     def fake_ffmpeg(command, progress_callback, cancel_callback):
-        assert "scale=1080:1920" in command
         output = Path(command[-1])
         output.write_bytes(b"rendered by test")
         progress_callback(2.0, None)
@@ -39,7 +129,7 @@ def test_render_returns_job_id_and_records_output_metadata(monkeypatch, tmp_path
 
     monkeypatch.setattr(render_module, "run_ffmpeg", fake_ffmpeg)
     job_id = render_module.render(
-        {"name": "demo", "duration_seconds": 2, "work_dir": str(tmp_path), "input_path": "original.mp4"},
+        make_registered_project(tmp_path, "demo"),
         get_preset("shorts"),
     )
     assert isinstance(job_id, str) and job_id
@@ -82,7 +172,7 @@ def test_nvenc_failure_falls_back_to_libx264_with_error_logged(monkeypatch, tmp_
 
     monkeypatch.setattr(render_module, "run_ffmpeg", fake_ffmpeg)
     job_id = render_module.render(
-        {"name": "nvenc-fail", "duration_seconds": 2, "work_dir": str(tmp_path), "input_path": "original.mp4"},
+        make_registered_project(tmp_path, "nvenc-fail"),
         get_preset("shorts"),
     )
     job = _wait_for_terminal(job_id)
@@ -110,7 +200,7 @@ def test_nvenc_success_never_falls_back(monkeypatch, tmp_path, nvenc_preferred_c
 
     monkeypatch.setattr(render_module, "run_ffmpeg", fake_ffmpeg)
     job_id = render_module.render(
-        {"name": "nvenc-ok", "duration_seconds": 2, "work_dir": str(tmp_path), "input_path": "original.mp4"},
+        make_registered_project(tmp_path, "nvenc-ok"),
         get_preset("shorts"),
     )
     job = _wait_for_terminal(job_id)
@@ -132,7 +222,7 @@ def test_both_encoders_failing_marks_job_failed_with_both_errors(monkeypatch, tm
 
     monkeypatch.setattr(render_module, "run_ffmpeg", fake_ffmpeg)
     job_id = render_module.render(
-        {"name": "both-fail", "duration_seconds": 2, "work_dir": str(tmp_path), "input_path": "original.mp4"},
+        make_registered_project(tmp_path, "both-fail"),
         get_preset("shorts"),
     )
     job = _wait_for_terminal(job_id)

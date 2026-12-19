@@ -15,6 +15,7 @@ class Preset:
     video_codec: str
     container: str
     audio_codec: str
+    encoder: str = "auto"
 
 
 _VERTICAL = Preset(

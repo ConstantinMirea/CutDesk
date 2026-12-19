@@ -15,6 +15,18 @@ SIDE_MARGIN_FRACTION = 0.026
 TOP_MARGIN_FRACTION = 0.125
 
 
+def escape_filter_path(path) -> str:
+    """Escape *path* for use inside an FFmpeg filtergraph argument.
+
+    Backslashes double first, then the option separators ``:``, ``'`` and ``;``
+    are backslash-escaped and the result is wrapped in single quotes so spaces,
+    quotes, colons, backslashes and UNC shares survive intact.
+    """
+    text = str(path)
+    text = text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace(";", "\\;")
+    return "'" + text + "'"
+
+
 def load_brand_manifest(manifest_path=None) -> dict | None:
     """Load the operator-selected brand manifest, if one has been configured."""
     if manifest_path is None:
@@ -71,7 +83,7 @@ def build_overlay_filter(
         raise ValueError("opacity must be between 0 and 1")
     geometry = overlay_geometry(frame_width, frame_height, position)
     return (
-        f"movie={logo_path},scale=w={geometry['width']}:-1,"
+        f"movie={escape_filter_path(logo_path)},scale={geometry['width']}:-1,"
         f"colorchannelmixer=aa={opacity:g}[logo];[0:v][logo]overlay="
         f"x={geometry['x']}:y={geometry['y']}"
     )
@@ -96,7 +108,7 @@ def build_render_filtergraph(
     voice_label, music_label = audio_labels
     geometry = overlay_geometry(frame_width, frame_height, position)
     overlay = (
-        f"movie={logo_path},scale=w={geometry['width']}:-1,"
+        f"movie={escape_filter_path(logo_path)},scale={geometry['width']}:-1,"
         f"colorchannelmixer=aa={opacity:g}[logo];{video_label}[logo]overlay="
         f"x={geometry['x']}:y={geometry['y']}[video]"
     )
