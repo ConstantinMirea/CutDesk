@@ -2,17 +2,11 @@
 
 from __future__ import annotations
 
-import subprocess
 import tomllib
 from pathlib import Path
 from typing import Any
 
-from engine.probe import probe_asset
-
-
-def run_command(cmd: list[str]) -> str:
-    """Run an FFmpeg command and return its standard output as text."""
-    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+from engine.probe import probe_asset, run_command
 
 
 def load_config(path: str | Path | None = None) -> dict[str, Any]:

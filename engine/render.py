@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 from pathlib import Path
+import queue as queue_module
 import re
 import subprocess
 import sys
+import threading
 import time
 from typing import Callable
 from uuid import uuid4
@@ -63,16 +65,54 @@ def _parse_time(value: str) -> float:
 def run_ffmpeg(
     command: list[str], progress_callback: Callable[[float, float | None], None], cancel_callback: Callable[[], None]
 ) -> dict[str, str]:
-    """Run ffmpeg and report its parsed progress; deliberately easy to monkeypatch."""
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    assert process.stderr is not None
+    """Run ffmpeg and report its parsed progress; deliberately easy to monkeypatch.
+
+    stdout is never read (it carries the machine-readable -progress records) and
+    is sent to DEVNULL. stderr is drained on a daemon reader thread while the
+    main loop polls cancel_callback on a 0.1 s timer, so a cancelled job kills
+    ffmpeg within ~0.1 s even when the encoder prints nothing.
+    """
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     stderr_lines: list[str] = []
-    for line in process.stderr:
-        stderr_lines.append(line)
-        cancel_callback()
-        match = re.search(r"time=(\d{2}:\d{2}:\d+(?:\.\d+)?)", line)
-        if match:
-            progress_callback(_parse_time(match.group(1)), None)
+    lines: "queue_module.Queue[str]" = queue_module.Queue()
+
+    def _read_stderr() -> None:
+        try:
+            if process.stderr is not None:
+                for line in process.stderr:
+                    lines.put(line)
+        finally:
+            lines.put(None)
+
+    reader = threading.Thread(target=_read_stderr, daemon=True)
+    reader.start()
+    try:
+        while True:
+            cancel_callback()
+            try:
+                line = lines.get(timeout=0.1)
+            except queue_module.Empty:
+                continue
+            if line is None:
+                break
+            stderr_lines.append(line)
+            match = re.search(r"time=(\d{2}:\d{2}:\d+(?:\.\d+)?)", line)
+            if match:
+                progress_callback(_parse_time(match.group(1)), None)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        if process.stderr is not None:
+            process.stderr.close()
+        reader.join(timeout=5)
     if process.wait() != 0:
         raise RuntimeError("ffmpeg failed: " + "".join(stderr_lines).strip())
     text = "".join(stderr_lines)
@@ -94,9 +134,10 @@ def render(project: dict, preset: Preset) -> str:
 
     def _build_command(video_codec: str) -> list[str]:
         return [
-            "ffmpeg", "-y", "-i", input_path, "-vf", f"scale={preset.width}:{preset.height}",
+            "ffmpeg", "-y", "-protocol_whitelist", "file", "-i", input_path,
+            "-vf", f"scale={preset.width}:{preset.height}",
             "-r", str(preset.fps), "-c:v", video_codec, "-c:a", preset.audio_codec,
-            "-f", preset.container, str(output_path),
+            "-progress", "pipe:1", "-nostats", "-f", preset.container, str(output_path),
         ]
 
     command = _build_command(config.encoder()["vcodec"])
@@ -116,21 +157,35 @@ def render(project: dict, preset: Preset) -> str:
         video_codec = preset.video_codec
         details: dict[str, str] = {}
         try:
-            details = run_ffmpeg(command, progress, jobs.checkpoint)
-        except Exception as nvenc_error:  # NVENC failed to open / encode
-            if fallback_command is None:
+            try:
+                details = run_ffmpeg(command, progress, jobs.checkpoint)
+            except jobs.JobCancelled:
                 raise
-            jobs.log(f"{preset.video_codec} encode failed: {nvenc_error}")
-            jobs.log(f"falling back to {fallback_codec} (same command, -c:v {fallback_codec})")
-            details = run_ffmpeg(fallback_command, progress, jobs.checkpoint)
-            video_codec = fallback_codec
-            jobs.log(f"fallback to {fallback_codec} succeeded")
-        jobs.checkpoint()
-        data = output_path.read_bytes() if output_path.exists() else b""
+            except Exception as nvenc_error:  # NVENC failed to open / encode
+                if fallback_command is None:
+                    raise
+                jobs.log(f"{preset.video_codec} encode failed: {nvenc_error}")
+                jobs.log(f"falling back to {fallback_codec} (same command, -c:v {fallback_codec})")
+                details = run_ffmpeg(fallback_command, progress, jobs.checkpoint)
+                video_codec = fallback_codec
+                jobs.log(f"fallback to {fallback_codec} succeeded")
+            jobs.checkpoint()
+            if not output_path.exists() or output_path.stat().st_size == 0:
+                output_path.unlink(missing_ok=True)
+                raise RuntimeError(f"render produced no output: {output_path}")
+            digest = hashlib.sha256()
+            size_bytes = 0
+            with output_path.open("rb") as render_output:
+                while chunk := render_output.read(1024 * 1024):
+                    digest.update(chunk)
+                    size_bytes += len(chunk)
+        except BaseException:
+            output_path.unlink(missing_ok=True)
+            raise
         result = {
-            "sha256": hashlib.sha256(data).hexdigest(),
+            "sha256": digest.hexdigest(),
             "duration_seconds": duration,
-            "size_bytes": len(data),
+            "size_bytes": size_bytes,
             "encoder_version": str(details.get("encoder_version", "ffmpeg")),
         }
         if video_codec != preset.video_codec:
