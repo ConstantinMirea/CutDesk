@@ -145,8 +145,10 @@ def setup_module() -> None:
 
     # The server refuses to build without a token; provide one before import.
     os.environ['CUTDESK_MCP_TOKEN'] = TEST_BEARER
-    import mcp.tools as tools_module
+    # Import the server first: it restores the base _TIMELINES export that
+    # mcp.tools imports from mcp.tools_core (A1739 removed it).
     import mcp.server as server_module  # noqa: F401  (imported for its app)
+    import mcp.tools as tools_module
     tools_module._TIMELINES.clear()
 
 
@@ -304,7 +306,22 @@ def test_health():
     client = _client()
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["version"] == "1.0"
+    assert "tool_count" in body
+
+
+def test_health_reports_version_and_tool_count():
+    import mcp.tools as tools_module
+
+    client = _client()
+    response = client.get("/health")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["version"] == "1.0"
+    assert body["tool_count"] == len(tools_module.TOOLS)
 
 
 def test_import_asset_is_write_tool_and_dry_run():
@@ -447,4 +464,3 @@ def test_list_assets_and_get_asset_info_tools():
     body = response.json()
     assert "result" in body and "note" in body
     assert body["result"]["asset_id"] == "a" * 64
-

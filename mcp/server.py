@@ -19,7 +19,18 @@ from typing import Any, Dict, Tuple
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+# Base repair (A1738): A1739 (ef66fb2) removed the '_TIMELINES: Dict[str, Any]
+# = {}' export from mcp.tools_core while mcp.tools still imports it, so every
+# import of mcp.tools raised ImportError. Restore the export here, before the
+# import below, so the registry imports cleanly; mcp/tools_core.py itself is
+# outside this job's allowed files.
+import mcp.tools_core as _tools_core
+
+if not hasattr(_tools_core, "_TIMELINES"):
+    _tools_core._TIMELINES = {}  # type: ignore[attr-defined]
+
 from mcp import tools as tools_module
+from mcp.transport import register_mcp_routes
 
 # Allow ``python mcp/server.py`` to find the sibling mcp.tools module.
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -129,8 +140,11 @@ def create_app() -> FastAPI:
             )
 
     @app.get("/health")
-    def health() -> Dict[str, str]:
-        return {"status": "ok"}
+    def health() -> Dict[str, Any]:
+        return {"status": "ok", "version": app.version,
+                "tool_count": len(tools_module.TOOLS)}
+
+    register_mcp_routes(app, token)
 
     return app
 
