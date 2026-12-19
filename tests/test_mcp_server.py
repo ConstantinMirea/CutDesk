@@ -114,6 +114,14 @@ def setup_module() -> None:
         job_id="job-abc123", status="queued", progress=0.0, eta_seconds=None, output={})
     jobs.cancel_job.return_value = True
     jobs.list_jobs.return_value = []
+    # A1785: transcribe_caption submits an asynchronous GPU job through
+    # jobs_module.submit; the stub executes the callable synchronously so the
+    # job body's effects (captions.whisper.transcribe) stay observable, and
+    # returns the real string job id so the response is JSON-serialisable.
+    def _fake_submit(fn, *args, **kwargs):
+        fn()
+        return "job-abc123"
+    jobs.submit.side_effect = _fake_submit
 
     platforms = sys.modules["presets.platforms"]
     platforms.get_preset.return_value = types.SimpleNamespace(name="shorts")
@@ -133,6 +141,10 @@ def setup_module() -> None:
     loudness.loudnorm_filter.return_value = "loudnorm=I=-14:TP=-1"
 
     whisper = sys.modules["captions.whisper"]
+    # A1785: the handler calls resolve_whisper_config() and passes the result
+    # through the response; stub it to a plain dict so no MagicMock leaks into
+    # the JSON body.
+    whisper.resolve_whisper_config.return_value = {"model_name": "medium", "device": "cuda"}
     whisper.transcribe.return_value = [
         {"text": "hello", "start": 0.0, "end": 0.5},
         {"text": "world", "start": 0.5, "end": 1.0},
@@ -413,7 +425,7 @@ def test_loudness_no_audio_asset_clear_error():
         assets.resolve_project_media.side_effect = None
 
 
-def test_transcribe_caption_resolves_default_asset():
+def test_transcribe_caption_resolves_default_asset(tmp_path):
     client = _client()
     assets = sys.modules["project.assets"]
     whisper = sys.modules["captions.whisper"]
@@ -421,9 +433,13 @@ def test_transcribe_caption_resolves_default_asset():
     assets.resolve_asset_path.reset_mock()
     whisper.transcribe.reset_mock()
 
-    response = client.post("/tools/transcribe_caption", json={"project_id": "demo"},
+    response = client.post("/tools/transcribe_caption",
+                           json={"project_id": "demo", "project_dir": str(tmp_path)},
                            headers=AUTH_HEADER)
     assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["result"]["status"] == "queued"
+    assert body["result"]["job_id"] == "job-abc123"
     assert assets.resolve_project_media.call_count == 1
     kinds = assets.resolve_project_media.call_args.kwargs["track_kinds"]
     assert tuple(kinds) == ("voice", "video")
@@ -433,7 +449,10 @@ def test_transcribe_caption_resolves_default_asset():
     # The project id is never passed to the transcriber.
     assert all("demo" not in str(call) for call in whisper.transcribe.call_args_list)
 
-    # A changed-since-import failure surfaces as a clear 400 error.
+    # A changed-since-import failure surfaces as a clear error: the handler
+    # catches the ValueError from the resolver itself and returns HTTP 200
+    # carrying {"result": {"error": ...}} (only an escaping ValueError
+    # becomes a 400), so the error contract is checked on the body.
     assets.resolve_asset_path.side_effect = ValueError(
         "asset 'a' * 64 changed since import; re-import the file")
     assets.resolve_project_media.side_effect = lambda pid, **kwargs: \
@@ -441,9 +460,10 @@ def test_transcribe_caption_resolves_default_asset():
     try:
         response = client.post("/tools/transcribe_caption", json={"project_id": "demo"},
                                headers=AUTH_HEADER)
-        assert response.status_code == 400, response.text
+        assert response.status_code == 200, response.text
         error_body = response.json()
-        assert "changed since import" in error_body["error"]
+        assert "error" in error_body["result"]
+        assert "changed since import" in error_body["result"]["error"]
     finally:
         assets.resolve_asset_path.side_effect = None
         assets.resolve_project_media.side_effect = None
