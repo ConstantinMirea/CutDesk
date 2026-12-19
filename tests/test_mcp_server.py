@@ -114,6 +114,14 @@ def setup_module() -> None:
         job_id="job-abc123", status="queued", progress=0.0, eta_seconds=None, output={})
     jobs.cancel_job.return_value = True
     jobs.list_jobs.return_value = []
+    # A1785: transcribe_caption submits an asynchronous GPU job through
+    # jobs_module.submit; the stub executes the callable synchronously so the
+    # job body's effects (captions.whisper.transcribe) stay observable, and
+    # returns the real string job id so the response is JSON-serialisable.
+    def _fake_submit(fn, *args, **kwargs):
+        fn()
+        return "job-abc123"
+    jobs.submit.side_effect = _fake_submit
 
     platforms = sys.modules["presets.platforms"]
     platforms.get_preset.return_value = types.SimpleNamespace(name="shorts")
@@ -413,7 +421,7 @@ def test_loudness_no_audio_asset_clear_error():
         assets.resolve_project_media.side_effect = None
 
 
-def test_transcribe_caption_resolves_default_asset():
+def test_transcribe_caption_resolves_default_asset(tmp_path):
     client = _client()
     assets = sys.modules["project.assets"]
     whisper = sys.modules["captions.whisper"]
@@ -421,9 +429,13 @@ def test_transcribe_caption_resolves_default_asset():
     assets.resolve_asset_path.reset_mock()
     whisper.transcribe.reset_mock()
 
-    response = client.post("/tools/transcribe_caption", json={"project_id": "demo"},
+    response = client.post("/tools/transcribe_caption",
+                           json={"project_id": "demo", "project_dir": str(tmp_path)},
                            headers=AUTH_HEADER)
     assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["result"]["status"] == "queued"
+    assert body["result"]["job_id"] == "job-abc123"
     assert assets.resolve_project_media.call_count == 1
     kinds = assets.resolve_project_media.call_args.kwargs["track_kinds"]
     assert tuple(kinds) == ("voice", "video")
