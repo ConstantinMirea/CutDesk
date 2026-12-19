@@ -9,14 +9,14 @@ A local, agentic video editor driven over MCP. AI agents edit videos through a t
 
 ## Status
 
-Under active development. Phase 1 (a thin end-to-end slice plus a smoke test that builds a 30 s 9:16 reel with captions, logo, music ducking and -14 LUFS loudness) is in progress.
+Under active development. Phase 1 (a thin end-to-end slice plus a smoke test that builds a 30 s 9:16 reel with captions, logo, music ducking and -14 LUFS loudness) is complete; the smoke (v2) verifies the real product over the JSON-RPC `/mcp` transport.
 
 ## Installs
 
 Needed tools are installed and recorded here as they are added (Phase 1 adds the ffmpeg/NVENC build, faster-whisper and the Python packages; each install is listed here when it lands).
 
 - 2026-12-16: `faster-whisper` 1.2.1 installed into the repo `.venv` for captions/transcription (job 1f). Constantin-approved tool install.
-- 2026-12-16: `fastapi` and `httpx2` installed into the repo `.venv` for the MCP server tests (job 1g). Constantin-approved tool install. These are being declared in `pyproject.toml` via a follow-up board job so clean checkouts and gate-3 reviews install them automatically.
+- 2026-12-16: `fastapi` and `httpx` installed into the repo `.venv` for the MCP server tests (job 1g). Constantin-approved tool install. These are being declared in `pyproject.toml` via a follow-up board job so clean checkouts and gate-3 reviews install them automatically.
 
 ## Run
 
@@ -28,8 +28,10 @@ The MCP server is bearer-token protected. The token is supplied one of two ways 
 Start the MCP server on port 8003 (per `config.toml` `[server]`; localhost bind by default, `lan = true` switches the bind to the LAN). First make sure the token source above is set (the `CUTDESK_MCP_TOKEN` env var or the `config.local.toml` `[auth]` token), then:
 
 ```powershell
-python mcp/server.py   # listens on http://127.0.0.1:8003
+python cutdesk_mcp/server.py   # listens on http://127.0.0.1:8003
 ```
+
+The MCP surface is JSON-RPC 2.0 over `POST /mcp` (protocol version 2025-06-18): an `initialize` request negotiates the session (the server answers with an `Mcp-Session-Id` header), `notifications/initialized` completes the handshake, and `tools/list` / `tools/call` reach the tool registry. The legacy `POST /tools/{name}` route still works with the same bearer token for compatibility. Stop a foreground server with Ctrl+C, or use the scheduled-task `stop` action above.
 
 Run the Phase 1 smoke (generates all assets offline, drives the MCP tools end to end, and asserts the rendered output):
 
@@ -43,11 +45,11 @@ Run the smoke as a Pester test (gate-3 command):
 Invoke-Pester -Path 'tests/smoke.Tests.ps1' -Output Detailed
 ```
 
-Outputs land in `<work_dir>\a1689-smoke\`: `output.mp4` (1080x1920, H.264 + AAC, 29-31 s), `ffprobe-report.json` and `loudness-report.json` (integrated -14 LUFS +/- 1 LU, true peak <= -1 dBTP).
+Outputs land in `<work_dir>\a1748-smoke\`: `output.mp4` (1080x1920, H.264 + AAC, 29-31 s), `output.mp4.render.json` (the render manifest sidecar the product writes: ffmpeg version plus a sha256 for every input asset), `ffprobe-report.json` and `loudness-report.json` (the product's own loudness measured directly on the rendered output with ffmpeg ebur128 - integrated -14 LUFS +/- 1 LU, true peak <= -1 dBTP, no re-normalising). The smoke also renders a no-logo, no-caption baseline project and compares frames against it, so the branding, caption and ducking paths are asserted on real product output. Nothing is staged in the repo root; every generated asset lives under the resolved work dir.
 
 The work dir `<work_dir>` is resolved in this order: the `CUTDESK_WORK_DIR` environment variable (when set and non-empty), then `[paths] work_dir` in the gitignored `config.local.toml`, then `[paths] work_dir` in `config.toml`. If none of those three sources supplies a value, the smoke fails with a message naming them. Real paths live only in the gitignored `config.local.toml` - the repo itself carries no machine-specific work dir.
 
-> Status note: the current smoke (v1, A1689) proves the MCP chain and the NVENC render only. Branding, captions and product loudness are verified by smoke v2 (P1-14); its loudness check re-normalises the output (loudnorm to -14 LUFS / -1 dBTP, then ebur128 verification) rather than asserting on the server's own loudness handler.
+> Status note: the current smoke (v2, A1748) drives the real product over the JSON-RPC `/mcp` transport and asserts on real product output: the branding (logo) and caption burn-ins are proven by frame-region diffs against a no-logo/no-caption baseline render, music ducking by the duck stage's filter graph, and loudness by measuring the rendered file directly with ffmpeg ebur128 - the smoke never re-normalises the output.
 
 ## Configuration
 
@@ -65,6 +67,10 @@ All runtime settings live in the TOML files at the repo root. `config.toml` is t
 | `[encoder]` | `crf` | `23` | quality constant handed to the encoder. |
 | `[encoder]` | `preset` | `p5` | encoder speed/quality preset; lower numbers are faster, higher numbers are smaller and slower. |
 | `[auth]` | `token` | not present | Bearer token, only ever in the gitignored `config.local.toml`; the tracked `config.toml` has no `[auth]` section and never carries a token. |
+| `[gpu]` | `lock_required` | `true` | Whether GPU-bound jobs must acquire the GPU lock before running. |
+| `[gpu]` | `wait` | `true` | Whether a GPU-bound job waits (status `waiting_gpu`) or fails fast when the lock is unavailable. |
+| `[gpu]` | `timeout_seconds` | `3600` | How long a job waits for the GPU lock before giving up. |
+| `[gpu]` | `lock_dir` | unset | Where the file-lock backend keeps its lock; set in the gitignored `config.local.toml` together with `host`, `coder`, `endpoint` and `port` when the board lock is used. |
 
 ## Install, upgrade and uninstall
 
@@ -109,11 +115,11 @@ Reverting is two steps: roll back the code, then roll back the state.
 A generic reverse tunnel in front of the local port 8003 is all that is needed to reach the server from another network; no CutDesk-specific listener is involved. Forward the local port through an SSH reverse tunnel (`ssh -R <remote-port>:localhost:8003 <tunnel-host>`) or any other tunneling tool of your choice, keeping `[server] port` at 8003 so the tunnel and the server agree.
 
 - The bearer token stays secret: send it as `Authorization: Bearer <token>` from the client, take it from `CUTDESK_MCP_TOKEN` or the gitignored `config.local.toml`, and never put it in the tunnel URL, the tunnel command line, logs or a tracked file.
-- The tool endpoint `POST /tools/{name}` is LAN-only: keep `[server] bind = "localhost"` and `[server] lan = false` and expose it only to the tunnel host, so it is never reachable from the open network. `[server] lan = true` binds 0.0.0.0 and must be paired with a token and a firewall rule, not left open.
+- The tool surface (`POST /mcp` JSON-RPC, and the legacy `POST /tools/{name}` route) is LAN-only: keep `[server] bind = "localhost"` and `[server] lan = false` and expose it only to the tunnel host, so it is never reachable from the open network. `[server] lan = true` binds 0.0.0.0 and must be paired with a token and a firewall rule, not left open.
 
 ## Security model
 
-- Authentication is a single bearer token on every `POST /tools/{name}` request; a missing or wrong token is rejected with 401 before the tool runs.
+- Authentication is a single bearer token on every MCP request (`POST /mcp` JSON-RPC calls and the legacy `POST /tools/{name}` route); a missing or wrong token is rejected with 401 before the tool runs.
 - The token comes from the environment variable `CUTDESK_MCP_TOKEN` or from `[auth] token` in the gitignored `config.local.toml`; there is no default token, and the server refuses to start when neither source supplies one.
 - The token is never written to `config.toml` or any other tracked file, never logged and never embedded in a script, a tunnel command or a committed config sample.
 - The server binds to localhost by default (`[server] bind = "localhost"`); `[server] lan = true` (or `bind = "lan"`) switches it to the LAN, which is an explicit opt-in that should be paired with the bearer token and a firewall rule.
@@ -121,5 +127,5 @@ A generic reverse tunnel in front of the local port 8003 is all that is needed t
 
 ## MCP tool reference
 
-The agent-facing surface - every tool name, its description, its JSON input schema and whether it is a write tool, an async job tool or GPU-bound - is generated from the live tool registry into [mcp/REFERENCE.md](mcp/REFERENCE.md). That file is generated output: regenerate it with `python scripts/gen_mcp_reference.py` (check it with `python scripts/gen_mcp_reference.py --check`) instead of editing it by hand.
+The agent-facing surface - every tool name, its description, its JSON input schema and whether it is a write tool, an async job tool or GPU-bound - is generated from the live tool registry into [cutdesk_mcp/REFERENCE.md](cutdesk_mcp/REFERENCE.md). That file is generated output: regenerate it with `python scripts/gen_mcp_reference.py` (check it with `python scripts/gen_mcp_reference.py --check`) instead of editing it by hand.
 
