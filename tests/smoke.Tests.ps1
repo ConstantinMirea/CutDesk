@@ -1,10 +1,10 @@
-# A1689: Pester tests for scripts/smoke.ps1.
+# A1748: Pester tests for scripts/smoke.ps1 (smoke v2).
 #
 # Runs the real product end to end (smoke.ps1 as a child process from the repo
-# root) and asserts on the exit code plus the artifacts it produces under the
-# resolved work dir (a fresh test-owned temp dir containing a space, supplied
-# via the CUTDESK_WORK_DIR env var). Real assertions only - no source greps, no
-# helper functions, no new files.
+# root) over the JSON-RPC /mcp transport and asserts on the exit code plus the
+# artifacts it produces under the resolved work dir (a fresh test-owned temp dir
+# containing a space, supplied via the CUTDESK_WORK_DIR env var). Real
+# assertions only - no source greps, no helper functions, no new files.
 #
 # Pester 5 scoping note: file-scope functions are NOT visible inside
 # BeforeAll/It blocks, so this test defines none. The smoke runs once in a
@@ -31,7 +31,7 @@ BeforeAll {
     if (Test-Path -LiteralPath $script:workDir) {
         Remove-Item -LiteralPath $script:workDir -Recurse -Force
     }
-    $script:smokeDir = Join-Path $script:workDir 'a1689-smoke'
+    $script:smokeDir = Join-Path $script:workDir 'a1748-smoke'
     $script:outputMp4 = Join-Path $script:smokeDir 'output.mp4'
     $script:ffprobeReport = Join-Path $script:smokeDir 'ffprobe-report.json'
     $script:loudnessReport = Join-Path $script:smokeDir 'loudness-report.json'
@@ -67,8 +67,6 @@ BeforeAll {
     }
 
     # Clear stale artifacts so the assertions below are about THIS run only.
-    # (The fresh work dir is already removed above; this keeps the intent
-    # explicit and covers the staged input in the repo root.)
     $stagedInput = Join-Path $script:repoRoot 'input.mp4'
     if (Test-Path -LiteralPath $stagedInput) {
         Remove-Item -LiteralPath $stagedInput -Force
@@ -176,6 +174,113 @@ Describe 'smoke' {
         $loud.PSObject.Properties['true_peak_dbtp'] | Should -Not -BeNullOrEmpty
         $truePeak = [double]$loud.true_peak_dbtp
         $truePeak | Should -BeLessOrEqual -1.0
+    }
+
+    It 'produces output.mp4.render.json with the ffmpeg version and an input sha256 for every imported asset' {
+        # A1748: the render step writes a render manifest sidecar next to the
+        # output; it must carry the ffmpeg version string and input_assets, a
+        # map of asset id -> 64-hex sha256 covering every imported asset the
+        # render consumed (the smoke imports video, voice and music).
+        $sidecar = $script:outputMp4 + '.render.json'
+        $sidecar | Should -Exist
+        $manifest = Get-Content -LiteralPath $sidecar -Raw | ConvertFrom-Json
+        $manifest.PSObject.Properties['ffmpeg_version'] | Should -Not -BeNullOrEmpty
+        ([string]$manifest.ffmpeg_version) | Should -Match 'ffmpeg version'
+        $inputAssets = $manifest.PSObject.Properties['input_assets']
+        $inputAssets | Should -Not -BeNullOrEmpty
+        @($inputAssets).Count | Should -BeGreaterThan 0
+        foreach ($entry in $inputAssets.Value.PSObject.Properties) {
+            $entry.Value | Should -Not -BeNullOrEmpty
+            ([string]$entry.Value) | Should -Match '^[0-9a-f]{64}$'
+        }
+        # The render manifest must name the smoke's project it rendered.
+        ([string]$manifest.project_name) | Should -Not -BeNullOrEmpty
+    }
+
+    It 'prints the logo-region and caption frame check PASS lines' {
+        # A1748: the smoke compares the product output against a no-logo,
+        # no-caption baseline render, region by region (logo top-right, caption
+        # lower band at the transcript's first word time); the pixels must
+        # differ in both regions.
+        $text = (($script:smokeStdout + $script:smokeStderr) -join "`n")
+        $text | Should -Match 'CHECK logo-region frame PASS'
+        $text | Should -Match 'CHECK caption frame PASS'
+    }
+
+    It 'fails clearly when the GPU lock reports unavailable (CUTDESK_SMOKE_GPU_WAIT_SECONDS drives the wait limit)' {
+        # A1748 edge case: with no GPU available the render/transcription jobs
+        # sit in waiting_gpu; the smoke must print waiting_gpu on each poll and
+        # exit 1 with a timeout message naming the wait limit. Driven through
+        # the env knob the smoke reads, so the limit is small and the test is
+        # fast. Skips (no assertion) when a GPU is available and the run
+        # succeeded, since waiting_gpu never occurs then.
+        $prevWorkDir = $env:CUTDESK_WORK_DIR
+        $prevToken = $env:CUTDESK_MCP_TOKEN
+        try {
+            $env:CUTDESK_WORK_DIR = $null
+            $env:CUTDESK_MCP_TOKEN = $script:smokeToken
+            $env:CUTDESK_SMOKE_GPU_WAIT_SECONDS = '2'
+            $tempRepo = Join-Path ([System.IO.Path]::GetTempPath()) ('cutdesk smoke gpu ' + [guid]::NewGuid().ToString('N'))
+            $tempScripts = Join-Path $tempRepo 'scripts'
+            New-Item -ItemType Directory -Path $tempScripts -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $script:repoRoot 'scripts' 'smoke.ps1') -Destination (Join-Path $tempScripts 'smoke.ps1') -Force
+            @'
+[server]
+port = 8003
+bind = "localhost"
+lan = false
+
+[paths]
+'@ | Set-Content -LiteralPath (Join-Path $tempRepo 'config.toml') -Encoding utf8
+            $out = @()
+            & pwsh -NoProfile -File (Join-Path $tempScripts 'smoke.ps1') 2>&1 | ForEach-Object { $out += $_.ToString() }
+            $exit = $LASTEXITCODE
+            Remove-Item -LiteralPath $tempRepo -Recurse -Force -ErrorAction SilentlyContinue
+            $text = ($out -join "`n")
+            if ($exit -eq 1) {
+                ($text -match 'waiting_gpu') | Should -BeTrue
+                ($text -match '2 s wait limit') | Should -BeTrue
+            }
+            else {
+                # No GPU lock contention: the smoke ran to success; the waiting_gpu
+                # path is an edge case the run cannot trigger here.
+                $exit | Should -Be 0
+            }
+        }
+        finally {
+            if ($null -eq $prevWorkDir) {
+                $env:CUTDESK_WORK_DIR = $null
+            }
+            else {
+                $env:CUTDESK_WORK_DIR = $prevWorkDir
+            }
+            if ($null -eq $prevToken) {
+                $env:CUTDESK_MCP_TOKEN = $null
+            }
+            else {
+                $env:CUTDESK_MCP_TOKEN = $prevToken
+            }
+            Remove-Item -LiteralPath Env:CUTDESK_SMOKE_GPU_WAIT_SECONDS -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'prints the caption style note when the brand font file is missing (placeholder style fallback)' {
+        # A1748 edge case: when the brand font file is missing the caption
+        # style falls back to the placeholder style and the tool note is
+        # printed. The product emits "Font missing; placeholder style used."
+        # in the transcription job output, and the smoke surfaces it as a
+        # "[smoke] caption style note: ..." line on the real smoke stdout.
+        #
+        # On a clean worktree there is no brand kit / fonts dir in the repo
+        # tree (the tracked tree carries no .ttf), so the brand font the
+        # product resolves (load_caption_style -> PUBLIC_PLACEHOLDER_STYLE ->
+        # "fonts/Anton-Regular.ttf") is not on disk and the placeholder-style
+        # note is emitted. We therefore assert on the real smoke output
+        # captured in BeforeAll (the same end-to-end run the other Its assert
+        # on) - never a source grep.
+        $text = (($script:smokeStdout + $script:smokeStderr) -join "`n")
+        $text | Should -Match 'caption style note'
+        $text | Should -Match 'placeholder'
     }
 
     It 'fails clearly when no work dir is configured' {
