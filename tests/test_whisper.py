@@ -30,10 +30,10 @@ def test_load_whisper_config_reads_model_from_toml(tmp_path):
 
 
 def test_transcribe_returns_word_level_timestamps():
-    result = whisper.transcribe("clip.wav", {"model_name": "medium", "device": "cuda"})
+    result = whisper.transcribe("clip.wav", {"model_name": "medium", "device": "cpu", "allow_cpu": True})
     assert result == [
-        {"text": "world", "start": 0.1, "end": 0.8},
-        {"text": "hello", "start": 1.2, "end": 1.5},
+        {"text": "world", "start": 0.1, "end": 0.8, "prob": 1.0},
+        {"text": "hello", "start": 1.2, "end": 1.5, "prob": 1.0},
     ]
 
 
