@@ -24,7 +24,7 @@ TEST_BEARER = "test-bearer-value-a1686"
 AUTH_HEADER = {"Authorization": "Bearer " + TEST_BEARER}
 
 CORE_MODULES = [
-    "project", "project.store", "project.model",
+    "project", "project.store", "project.model", "project.assets",
     "timeline", "timeline.edits",
     "engine", "engine.probe", "engine.ffmpeg", "engine.render",
     "queue", "queue.jobs",
@@ -37,6 +37,7 @@ CORE_MODULES = [
 WRITE_TOOL_NAMES = {
     "create_project", "add_clip", "trim", "split", "move", "render",
     "cancel_job", "overlay_logo", "duck_music", "loudness", "transcribe_caption",
+    "import_asset",
 }
 
 
@@ -47,6 +48,7 @@ def _install_mocks() -> dict:
     # resolves to the exact mocked module objects, not auto-generated children.
     mocks["project"].store = mocks["project.store"]
     mocks["project"].model = mocks["project.model"]
+    mocks["project"].assets = mocks["project.assets"]
     mocks["timeline"].edits = mocks["timeline.edits"]
     mocks["engine"].probe = mocks["engine.probe"]
     mocks["engine"].ffmpeg = mocks["engine.ffmpeg"]
@@ -77,6 +79,26 @@ def setup_module() -> None:
     store.create_project.return_value = {"name": "demo", "preset": "shorts", "version": 1}
     store.open_project.return_value = {"name": "demo", "preset": "shorts", "version": 1}
     store.list_projects.return_value = ["demo"]
+
+    assets = sys.modules["project.assets"]
+    assets.register_asset.return_value = {
+        "path": str(Path("demo-asset.mp4")),
+        "probe": {
+            "duration": 12.5, "fps": 30.0, "width": 1080, "height": 1920,
+            "video_codec": "h264", "audio_codec": "aac", "audio_channels": 2,
+            "sha256": "a" * 64,
+        },
+        "imported_at": "2026-12-19T00:00:00+00:00", "imported_by": "mcp",
+        "asset_id": "a" * 64,
+    }
+    assets.resolve_asset_path.return_value = "C:/media/demo-asset.wav"
+    assets.resolve_project_media.return_value = "C:/media/demo-asset.wav"
+    assets.list_assets.return_value = [{
+        "asset_id": "a" * 64, "path": "C:/media/demo-asset.wav", "duration": 12.5,
+        "fps": 30.0, "resolution": "1080x1920", "has_audio": True, "loudness": False,
+        "imported_at": "2026-12-19T00:00:00+00:00", "imported_by": "mcp",
+    }]
+    assets.get_asset_info.return_value = dict(assets.list_assets.return_value[0])
 
     probe = sys.modules["engine.probe"]
     probe.probe_asset.return_value = {
@@ -163,12 +185,13 @@ def test_tool_descriptions_and_names():
 
     expected = {
         "create_project", "open_project", "list_projects", "import_asset",
+        "list_assets", "get_asset_info",
         "add_clip", "trim", "split", "move", "get_timeline", "render",
         "get_job", "cancel_job", "list_jobs", "overlay_logo", "duck_music",
         "loudness", "transcribe_caption",
     }
     assert set(tools_module.TOOLS) == expected
-    assert len(tools_module.TOOLS) == 17
+    assert len(tools_module.TOOLS) == 19
     for name, entry in tools_module.TOOLS.items():
         schema, handler = entry
         description = schema.get("description")
@@ -177,9 +200,9 @@ def test_tool_descriptions_and_names():
         assert callable(handler), "tool '{}' has no handler".format(name)
         assert schema.get("type") == "object"
         assert isinstance(schema.get("properties"), dict)
-    # WRITE_TOOLS still holds the 11 write names; each exposes dry_run.
+    # WRITE_TOOLS holds the 12 write names; each exposes dry_run.
     assert tools_module.WRITE_TOOLS == WRITE_TOOL_NAMES
-    assert len(tools_module.WRITE_TOOLS) == 11
+    assert len(tools_module.WRITE_TOOLS) == 12
     for name in WRITE_TOOL_NAMES:
         schema = tools_module.TOOLS[name][0]
         assert schema["properties"].get("dry_run", {}).get("type") == "boolean"
@@ -282,3 +305,141 @@ def test_health():
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+def test_import_asset_is_write_tool_and_dry_run():
+    import mcp.tools as tools_module
+
+    assert tools_module.WRITE_TOOLS == WRITE_TOOL_NAMES
+    assert "import_asset" in tools_module.WRITE_TOOLS
+    schema = tools_module.TOOLS["import_asset"][0]
+    assert schema["properties"]["dry_run"]["type"] == "boolean"
+    assert schema["properties"]["measure_loudness"]["type"] == "boolean"
+
+    assets = sys.modules["project.assets"]
+    assets.register_asset.reset_mock()
+    client = _client()
+
+    response = client.post("/tools/import_asset", json={"path": "demo.mp4", "dry_run": True},
+                           headers=AUTH_HEADER)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["result"]["dry_run"] is True
+    assert body["result"]["path"] == "demo.mp4"
+    assert assets.register_asset.call_count == 0
+
+    response = client.post("/tools/import_asset", json={"path": "demo.mp4"}, headers=AUTH_HEADER)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["result"]["asset_id"] == "a" * 64
+    assert isinstance(body["note"], str) and body["note"]
+    assert assets.register_asset.call_count == 1
+
+
+def test_import_asset_outside_root_error_names_roots_and_key():
+    client = _client()
+    assets = sys.modules["project.assets"]
+    assets.check_allowed_path.side_effect = ValueError(
+        "import_asset: path 'C:/elsewhere/demo.mp4' is outside the allowed media roots "
+        "['C:/media'] and ['C:/work']; add its folder to [paths] media_roots in config.local.toml"
+    )
+    try:
+        response = client.post("/tools/import_asset", json={"path": "C:/elsewhere/demo.mp4"},
+                               headers=AUTH_HEADER)
+        assert response.status_code == 400, response.text
+        error_body = response.json()
+        assert "error" in error_body
+        assert "[paths] media_roots" in error_body["error"]
+        assert "C:/media" in error_body["error"] and "C:/work" in error_body["error"]
+    finally:
+        assets.check_allowed_path.side_effect = None
+
+
+def test_loudness_resolves_asset_path_not_project_id():
+    client = _client()
+    assets = sys.modules["project.assets"]
+    loudness = sys.modules["audio.loudness"]
+    assets.resolve_project_media.reset_mock()
+    loudness.measure_loudness.reset_mock()
+
+    response = client.post("/tools/loudness", json={"project_id": "demo"}, headers=AUTH_HEADER)
+    assert response.status_code == 200, response.text
+    assert assets.resolve_project_media.call_count == 1
+    assert loudness.measure_loudness.call_count == 1
+    resolved_path = assets.resolve_project_media.return_value
+    assert loudness.measure_loudness.call_args[0][0] == resolved_path
+    # The project id is never passed to the loudness measurement.
+    assert all("demo" not in str(call) for call in loudness.measure_loudness.call_args_list)
+    assert "measurement" in response.json()["result"]
+
+
+def test_loudness_no_audio_asset_clear_error():
+    client = _client()
+    assets = sys.modules["project.assets"]
+    assets.resolve_project_media.side_effect = ValueError(
+        "loudness: project 'demo' has no audio clip; add_clip on an audio or voice "
+        "track with an imported audio asset_id, or pass asset_id"
+    )
+    try:
+        response = client.post("/tools/loudness", json={"project_id": "demo"}, headers=AUTH_HEADER)
+        assert response.status_code == 400, response.text
+        error_body = response.json()
+        assert "error" in error_body
+        assert "demo" in error_body["error"]
+        assert "add_clip" in error_body["error"]
+    finally:
+        assets.resolve_project_media.side_effect = None
+
+
+def test_transcribe_caption_resolves_default_asset():
+    client = _client()
+    assets = sys.modules["project.assets"]
+    whisper = sys.modules["captions.whisper"]
+    assets.resolve_project_media.reset_mock()
+    assets.resolve_asset_path.reset_mock()
+    whisper.transcribe.reset_mock()
+
+    response = client.post("/tools/transcribe_caption", json={"project_id": "demo"},
+                           headers=AUTH_HEADER)
+    assert response.status_code == 200, response.text
+    assert assets.resolve_project_media.call_count == 1
+    kinds = assets.resolve_project_media.call_args.kwargs["track_kinds"]
+    assert tuple(kinds) == ("voice", "video")
+    resolved_path = assets.resolve_project_media.return_value
+    assert whisper.transcribe.call_count == 1
+    assert whisper.transcribe.call_args[0][0] == resolved_path
+    # The project id is never passed to the transcriber.
+    assert all("demo" not in str(call) for call in whisper.transcribe.call_args_list)
+
+    # A changed-since-import failure surfaces as a clear 400 error.
+    assets.resolve_asset_path.side_effect = ValueError(
+        "asset 'a' * 64 changed since import; re-import the file")
+    assets.resolve_project_media.side_effect = lambda pid, **kwargs: \
+        assets.resolve_asset_path(kwargs.get("asset_id") or "deadbeef")
+    try:
+        response = client.post("/tools/transcribe_caption", json={"project_id": "demo"},
+                               headers=AUTH_HEADER)
+        assert response.status_code == 400, response.text
+        error_body = response.json()
+        assert "changed since import" in error_body["error"]
+    finally:
+        assets.resolve_asset_path.side_effect = None
+        assets.resolve_project_media.side_effect = None
+
+
+def test_list_assets_and_get_asset_info_tools():
+    client = _client()
+
+    response = client.post("/tools/list_assets", json={"filter": ""}, headers=AUTH_HEADER)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "result" in body and "note" in body
+    assert body["result"]["count"] == 1
+
+    response = client.post("/tools/get_asset_info", json={"asset_id": "a" * 64},
+                           headers=AUTH_HEADER)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "result" in body and "note" in body
+    assert body["result"]["asset_id"] == "a" * 64
+
