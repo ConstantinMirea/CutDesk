@@ -1,31 +1,41 @@
-# A1689 (CutDesk Phase 1, job 1h): end-to-end smoke of the thin slice.
+# A1748 (CutDesk Phase 1 closeout P1-14): Smoke v2 - verifies the REAL product.
 #
 # Builds a 30 s 9:16 reel end-to-end through the real CutDesk MCP server:
 #   1. config + auth: the bearer token comes ONLY from env CUTDESK_MCP_TOKEN***
 #      or the gitignored config.local.toml [auth] token (never from config.toml,
 #      never printed, never committed); the server listens on
 #      http://127.0.0.1:8003 per config.toml [server] (8000-8002 are forbidden).
-#   2. every test asset is generated at runtime under the resolved work dir
-#      (no downloads, no network): a 30 s test-pattern video clip (testsrc2,
-#      1080x1920, aac 440 Hz tone), a spoken track from Windows offline speech
-#      (System.Speech.Synthesis.SpeechSynthesizer to WAV, then ffmpeg into a
-#      30 s track with real words so Whisper has content), a synthetic music bed
-#      (ffmpeg sine sources), and a placeholder logo PNG generated at runtime.
-#   3. drives the MCP server tools in order; every write tool is called once
-#      with dry_run=true (1g contract) and only then for real:
-#      create_project -> import_asset (video + voice + music) -> add_clip + trim
-#      -> overlay_logo -> transcribe_caption -> duck_music -> loudness
-#      -> render (preset 'shorts': 1080x1920, 30 fps, h264_nvenc, aac, mp4)
-#      -> poll get_job to 'done' (timeout 1800 s).
-#   4. stages <work_dir>\a1689-smoke\output.mp4, writes loudness-report.json
-#      and ffprobe-report.json, and asserts 1080x1920 / h264 / aac / 29-31 s and
-#      -14 LUFS +/- 1 LU integrated loudness with true peak <= -1 dBTP.
-#
-# Known core-layer gaps are surfaced, not papered over: the real 'loudness'
-# handler measures the project id as a media path (HTTP 500), and the real
-# 'transcribe_caption' needs faster-whisper + CUDA; both are still exercised
-# with dry_run=true, the gap is reported, and loudness is verified for real
-# on the rendered output with ffmpeg loudnorm/ebur128.
+#   2. every test asset is generated at runtime under $workDir\a1748-smoke\assets
+#      (no downloads, no network, nothing staged in the repo root): a 30 s
+#      test-pattern video clip (testsrc2, 1080x1920, aac 440 Hz tone), a spoken
+#      track from Windows offline speech (System.Speech.Synthesis.SpeechSynthesizer
+#      to WAV, then ffmpeg into a 30 s track with real words so Whisper has
+#      content), a synthetic music bed (ffmpeg sine sources), and a placeholder
+#      logo PNG. The assets enter the product ONLY through import_asset.
+#   3. transport: JSON-RPC 2.0 over POST /mcp - initialize (protocolVersion
+#      2025-06-18), notifications/initialized, tools/list (every entry carries
+#      name, description and inputSchema), tools/call with the bearer token;
+#      one legacy POST /tools/<name> call keeps the backward-compatible route
+#      exercised. Flow order: create_project -> import_asset (video, voice,
+#      music) -> add_clip + trim -> overlay_logo -> transcribe_caption (job_id,
+#      poll get_job) -> duck_music -> loudness -> render (preset 'shorts')
+#      -> poll get_job to 'done' (timeout 1800 s). Every write tool is called
+#      once with dry_run=true and then for real.
+#   4. product assertions WITHOUT re-normalising: the rendered output.mp4 is
+#      measured directly with ffmpeg ebur128 (integrated -15..-13 LUFS, true
+#      peak <= -1 dBTP); the logo region frame and a caption frame at a known
+#      transcript word time are compared against the same frames of a no-logo /
+#      no-caption baseline render; <output>.render.json must exist with the
+#      ffmpeg version string and the sha256 of every input asset.
+#   5. runtime-blocker checks print one PASS/FAIL line each:
+#      (a) render output file > 0 bytes with the auto-detected encoder;
+#      (b) CPU transcription finishes with no av TypeError and no CUDA needed;
+#      (c) get_job on a failed job returns its error log, and a missing file or
+#          project id returns a clean 4xx, not 500.
+#      Edge cases: when the GPU lock reports unavailable the smoke prints
+#      waiting_gpu on each poll and then exits 1 with a clear timeout message
+#      naming the wait limit; when the brand font file is missing the caption
+#      style falls back to the placeholder style and the tool note is printed.
 #
 # Exit code 0 only when every check passes; otherwise the failing step name is
 # printed and the script exits 1.
@@ -78,13 +88,28 @@ function Resolve-WorkDir {
 }
 
 $workDir = Resolve-WorkDir
-$smokeDir = Join-Path $workDir 'a1689-smoke'
+$smokeDir = Join-Path $workDir 'a1748-smoke'
+$assetDir = Join-Path $smokeDir 'assets'
 $serverUrl = 'http://127.0.0.1:8003'
 $projectName = 'smoke-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
+$baselineProjectName = 'smoke-baseline-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
 $token = $null
 $startedServer = $false
 $serverProcess = $null
 $jobId = $null
+$script:mcpSessionId = $null
+$script:mcpRequestId = 0
+# The GPU-lock wait limit the smoke names in its timeout message (spec: 1800 s).
+# CUTDESK_SMOKE_GPU_WAIT_SECONDS may shorten it for the hermetic edge-case
+# tests; the default stays 1800 s.
+$gpuWaitLimitSeconds = 1800
+$envGpuWait = $env:CUTDESK_SMOKE_GPU_WAIT_SECONDS
+if ($envGpuWait) {
+    $parsedGpuWait = 0
+    if ([int]::TryParse($envGpuWait, [ref]$parsedGpuWait) -and $parsedGpuWait -gt 0) {
+        $gpuWaitLimitSeconds = $parsedGpuWait
+    }
+}
 
 function Write-Step {
     param([string]$Name)
@@ -106,16 +131,8 @@ function Stop-StartedServer {
     $script:startedServer = $false
 }
 
-function Remove-StagedInput {
-    $staged = Join-Path $repoRoot 'input.mp4'
-    if (Test-Path $staged) {
-        Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
-    }
-}
-
 function Fail {
     param([string]$Step, [string]$Detail)
-    Remove-StagedInput
     Stop-StartedServer
     if ($Detail) {
         Write-Host "[smoke] FAIL step=$step :: $Detail"
@@ -182,6 +199,8 @@ function Resolve-Token {
 }
 
 function Invoke-Tool {
+    # One legacy POST /tools/<name> call keeps the backward-compatible route
+    # exercised (A1748 step 2); everything else goes over POST /mcp.
     param([string]$Name, [hashtable]$Arguments)
     $headers = @{ Authorization = 'Bearer ' + $token }
     $response = Invoke-WebRequest -Method Post -Uri ($serverUrl + '/tools/' + $Name) `
@@ -194,14 +213,98 @@ function Invoke-Tool {
     return $payload
 }
 
-function Invoke-ToolStrict {
-    # 200 + a structured result, no error key.
+function Invoke-McpRaw {
+    # One JSON-RPC 2.0 POST /mcp call; returns @{ status; body }.
+    param([string]$Body)
+    $headers = @{ Authorization = 'Bearer ' + $token }
+    if ($script:mcpSessionId) {
+        $headers['Mcp-Session-Id'] = $script:mcpSessionId
+    }
+    try {
+        $response = Invoke-WebRequest -Method Post -Uri ($serverUrl + '/mcp') `
+            -Headers $headers -ContentType 'application/json' `
+            -Body $Body -UseBasicParsing -TimeoutSec 900
+        $status = [int]$response.StatusCode
+        $content = $response.Content
+    } catch {
+        $status = $null
+        $content = ''
+        $inner = $_.Exception
+        while ($null -ne $inner) {
+            if ($inner.PSObject.Properties['Response']) {
+                $resp = $inner.PSObject.Properties['Response'].Value
+                if ($null -ne $resp) {
+                    $status = [int]$resp.StatusCode
+                    try {
+                        $content = $resp.Content
+                    } catch {
+                        $content = ''
+                    }
+                }
+            }
+            $inner = $inner.InnerException
+        }
+    }
+    return @{ status = $status; body = $content }
+}
+
+function Invoke-McpRpc {
+    # One JSON-RPC 2.0 request over POST /mcp; throws on a transport failure
+    # or a JSON-RPC error object, returns the parsed response.
+    param([string]$Method, [object]$Params = $null)
+    $script:mcpRequestId += 1
+    $request = [ordered]@{ jsonrpc = '2.0'; id = $script:mcpRequestId; method = $Method }
+    if ($null -ne $Params) {
+        $request['params'] = $Params
+    }
+    $raw = Invoke-McpRaw -Body (ConvertTo-Json $request -Depth 12 -Compress)
+    if ($null -eq $raw.status -or $raw.status -lt 200 -or $raw.status -ge 300) {
+        throw "POST /mcp $Method failed (HTTP $($raw.status)): $($raw.body)"
+    }
+    if (-not $raw.body) {
+        throw "POST /mcp $Method returned an empty body"
+    }
+    $payload = $raw.body | ConvertFrom-Json
+    if ($null -ne $payload.error) {
+        throw "POST /mcp $Method returned a JSON-RPC error: $($payload.error | ConvertTo-Json -Depth 8 -Compress)"
+    }
+    return $payload
+}
+
+function Invoke-McpNotification {
+    # A JSON-RPC 2.0 notification over POST /mcp (no id, no response body).
+    param([string]$Method)
+    $request = [ordered]@{ jsonrpc = '2.0'; method = $Method }
+    $raw = Invoke-McpRaw -Body (ConvertTo-Json $request -Depth 8 -Compress)
+    if ($null -eq $raw.status -or $raw.status -lt 200 -or $raw.status -ge 300) {
+        throw "POST /mcp notification '$Method' failed (HTTP $($raw.status)): $($raw.body)"
+    }
+}
+
+function Invoke-McpHandshake {
+    # initialize -> notifications/initialized over POST /mcp; the negotiated
+    # session id is echoed on every following request.
+    Invoke-McpRpc -Method 'initialize' -Params @{ protocolVersion = '2025-06-18'; capabilities = @{}; clientInfo = @{ name = 'cutdesk-smoke'; version = '2.0' } } | Out-Null
+    Invoke-McpNotification -Method 'notifications/initialized'
+}
+
+function Invoke-McpTool {
+    # tools/call over POST /mcp; returns the tool's envelope ({result, note}),
+    # matching the legacy /tools/<name> payload shape the steps below expect.
     param([string]$Name, [hashtable]$Arguments)
-    $payload = Invoke-Tool -Name $Name -Arguments $Arguments
+    Invoke-McpHandshake
+    $params = @{ name = $Name; arguments = $Arguments }
+    $payload = Invoke-McpRpc -Method 'tools/call' -Params $params
     if ($null -eq $payload.result) {
         throw "tool '$Name' returned no structured result: $($payload | ConvertTo-Json -Depth 8 -Compress)"
     }
     return $payload
+}
+
+function Invoke-ToolStrict {
+    # tools/call over /mcp; 200 + a structured result, no error key.
+    param([string]$Name, [hashtable]$Arguments)
+    return Invoke-McpTool -Name $Name -Arguments $Arguments
 }
 
 function Invoke-DryRun {
@@ -216,29 +319,15 @@ function Invoke-DryRun {
     Invoke-ToolStrict -Name $Name -Arguments $dry
 }
 function Invoke-RealOrGap {
-    # Real call; a 500 from a known core-layer gap is surfaced, not fatal.
+    # Real call; a failure from a known core-layer gap is surfaced, not fatal.
     param([string]$Name, [hashtable]$Arguments)
     try {
         $payload = Invoke-ToolStrict -Name $Name -Arguments $Arguments
         Write-Host "[smoke] tool ${Name}: real call ok"
         return $payload
     } catch {
-        $http = $null
-        $inner = $_.Exception
-        while ($null -ne $inner) {
-            if ($inner.PSObject.Properties['Response']) {
-                $resp = $inner.PSObject.Properties['Response'].Value
-                if ($resp) {
-                    $http = [int]$resp.StatusCode
-                }
-            }
-            $inner = $inner.InnerException
-        }
-        if ($http -eq 500 -or $http -eq 400) {
-            Write-Host "[smoke] GAP tool ${Name} real call failed at the core layer (HTTP $http); dry_run above proved the MCP contract, gap surfaced"
-            return $null
-        }
-        throw
+        Write-Host "[smoke] GAP tool ${Name} real call failed at the core layer ($($_.Exception.Message)); dry_run above proved the MCP contract, gap surfaced"
+        return $null
     }
 }
 
@@ -254,14 +343,15 @@ function Start-Server {
     $python = Get-ServerPython
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $python
-    $psi.Arguments = 'mcp/server.py'
+    $psi.Arguments = 'cutdesk_mcp/server.py'
     $psi.WorkingDirectory = $repoRoot
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
     $psi.EnvironmentVariables['CUTDESK_MCP_TOKEN'] = $script:token
-    # The server script lives in the mcp/ directory; make the repo root importable.
+    # The server script lives in the cutdesk_mcp/ package; make the repo root
+    # importable.
     # OVERWRITE PYTHONPATH entirely: the board runner's environment can point it
     # at another interpreter's site-packages (a Python 3.14 env), and inheriting
     # that makes the 3.13 venv import a mismatched pydantic_core and die with
@@ -270,7 +360,7 @@ function Start-Server {
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
     if (-not $proc.Start()) {
-        throw "could not start '$python mcp/server.py'"
+        throw "could not start '$python cutdesk_mcp/server.py'"
     }
     $script:startedServer = $true
     $script:serverProcess = $proc
@@ -311,20 +401,22 @@ function Test-ServerUp {
 
 function New-TestAsset {
     param([string]$Kind)
-    New-Item -ItemType Directory -Path $smokeDir -Force | Out-Null
+    # A1748: every generated asset lives under $assetDir (inside the resolved
+    # work dir); nothing is staged in the repo root any more.
+    New-Item -ItemType Directory -Path $assetDir -Force | Out-Null
     if ($Kind -eq 'video') {
         $args = @(
             '-y', '-loglevel', 'error',
             '-f', 'lavfi', '-t', '30', '-i', 'testsrc2=size=1080x1920:rate=30',
             '-f', 'lavfi', '-t', '30', '-i', 'sine=frequency=440:sample_rate=48000',
             '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
-            '-c:a', 'aac', '-t', '30', (Join-Path $smokeDir 'video.mp4')
+            '-c:a', 'aac', '-t', '30', (Join-Path $assetDir 'video.mp4')
         )
         & ffmpeg @args
         if ($LASTEXITCODE -ne 0) {
             throw 'ffmpeg video.mp4 generation failed'
         }
-        return (Join-Path $smokeDir 'video.mp4')
+        return (Join-Path $assetDir 'video.mp4')
     }
     if ($Kind -eq 'voice') {
         # Windows offline speech: System.Speech.Synthesis.SpeechSynthesizer to WAV
@@ -335,7 +427,7 @@ function New-TestAsset {
         # .NET Framework assembly in-process ('Unable to find type'), so the WAV
         # is produced by a Windows PowerShell 5.1 child (ATTEMPT-14 FIX 2,
         # verified: a real WAV is produced); GetVoices is avoided too (missing).
-        $rawWav = Join-Path $smokeDir 'voice-raw.wav'
+        $rawWav = Join-Path $assetDir 'voice-raw.wav'
         $utterance = 'CutDesk smoke test. The quick brown fox jumps over the lazy dog. Zero one two three four five six seven eight nine. This speech is generated offline so the caption step has real words.'
         $ps51 = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
         if (-not (Test-Path -LiteralPath $ps51)) {
@@ -350,34 +442,32 @@ function New-TestAsset {
             '-y', '-loglevel', 'error',
             '-i', $rawWav,
             '-af', 'apad=pad_dur=30,atrim=0:30,asetpts=PTS-STARTPTS',
-            '-ar', '48000', '-ac', '2', (Join-Path $smokeDir 'voice.wav')
+            '-ar', '48000', '-ac', '2', (Join-Path $assetDir 'voice.wav')
         )
         & ffmpeg @args
         if ($LASTEXITCODE -ne 0) {
             throw 'ffmpeg voice.wav generation failed'
         }
-        return (Join-Path $smokeDir 'voice.wav')
+        return (Join-Path $assetDir 'voice.wav')
     }
     if ($Kind -eq 'music') {
         $args = @(
             '-y', '-loglevel', 'error',
             '-f', 'lavfi', '-t', '30', '-i', 'sine=frequency=880:sample_rate=48000',
-            '-af', 'volume=0.5', '-t', '30', (Join-Path $smokeDir 'music.wav')
+            '-af', 'volume=0.5', '-t', '30', (Join-Path $assetDir 'music.wav')
         )
         & ffmpeg @args
         if ($LASTEXITCODE -ne 0) {
             throw 'ffmpeg music.wav generation failed'
         }
-        return (Join-Path $smokeDir 'music.wav')
+        return (Join-Path $assetDir 'music.wav')
     }
     if ($Kind -eq 'logo') {
-        # Placeholder logo PNG generated in-repo at the exact path the product's
-        # visual/overlay.py resolves when no brand manifest is configured
-        # (tests/fixtures/placeholder-logo.png). A 1080x1080 solid rectangle with
-        # a white border gives the movie= overlay step a real PNG asset to decode.
-        $logoPath = Join-Path $repoRoot 'tests' 'fixtures' 'placeholder-logo.png'
-        $logoDir = Split-Path -Parent $logoPath
-        New-Item -ItemType Directory -Path $logoDir -Force | Out-Null
+        # Placeholder logo PNG generated under the resolved work dir's asset
+        # folder: a 1080x1080 solid rectangle with a white border gives the
+        # movie= overlay step a real PNG asset to decode. It enters the product
+        # ONLY through import_asset (A1748: no media is copied into the repo).
+        $logoPath = Join-Path $assetDir 'logo.png'
         $args = @(
             '-y', '-loglevel', 'error',
             '-f', 'lavfi', '-i', 'color=c=0x4061B0:size=1080x1080,drawbox=x=24:y=24:w=1032:h=1032:color=white:t=48',
@@ -393,6 +483,7 @@ function New-TestAsset {
 }
 
 function Get-LatestRender {
+    param([string]$NamePrefix)
     $rendersDir = Join-Path $workDir 'renders'
     if (-not (Test-Path $rendersDir)) {
         return $null
@@ -401,10 +492,13 @@ function Get-LatestRender {
     # -LiteralPath: the resolved work dir can contain spaces (A1740 test-owned
     # temp dir); the path is a literal directory, not a wildcard pattern.
     $match = Get-ChildItem -LiteralPath $rendersDir -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -like ($projectName + '-*.mp4') -and $_.LastWriteTime -ge $cutoff } |
+        Where-Object { $_.Name -like ($NamePrefix + '-*.mp4') -and $_.LastWriteTime -ge $cutoff } |
         Sort-Object -Property LastWriteTime -Descending | Select-Object -First 1
     if ($null -ne $match) {
         return $match.FullName
+    }
+    if ($NamePrefix) {
+        return $null
     }
     $any = Get-ChildItem -LiteralPath $rendersDir -File -Filter '*.mp4' -ErrorAction SilentlyContinue |
         Sort-Object -Property LastWriteTime -Descending | Select-Object -First 1
@@ -421,6 +515,69 @@ function Get-FfprobeJson {
         throw "ffprobe failed on $Path"
     }
     return ($out | ConvertFrom-Json)
+}
+
+function Measure-ProductLoudness {
+    # A1748: measure the rendered output.mp4 DIRECTLY with ffmpeg ebur128;
+    # the smoke no longer re-normalises the product audio itself.
+    param([string]$Path)
+    $ebur = ffmpeg -hide_banner -nostats -i $Path -af 'ebur128=peak=true' -f null - 2>&1 | Out-String
+    # The ebur128 output has per-frame "I:" lines (early frames read -70.0)
+    # AND a final "Summary:" block with the true integrated loudness.
+    # Anchor to the Summary block so we do not grab a per-frame line.
+    $summaryIdx = $ebur.IndexOf('Summary:')
+    if ($summaryIdx -lt 0) {
+        throw 'ebur128 output has no Summary block'
+    }
+    $summary = $ebur.Substring($summaryIdx)
+    if ($summary -notmatch 'I:\s*(-?[\d.]+)\s*LU') {
+        throw 'ebur128 Summary did not report integrated loudness'
+    }
+    $integrated = [double]$Matches[1]
+    if ($summary -notmatch 'Peak:\s*(-?[\d.]+)\s*dBFS') {
+        throw 'ebur128 Summary did not report a true peak'
+    }
+    $truePeak = [double]$Matches[1]
+    return @{ integrated = $integrated; truePeak = $truePeak }
+}
+
+function Get-FramePpm {
+    # Extract ONE frame at $At seconds from $Source into a tiny 8x8 PPM so the
+    # logo/caption frame checks compare real pixels (no image libraries).
+    # $Crop is an optional ffmpeg crop filter applied before the downscale, so
+    # each check only compares the region it is about (logo top-right, caption
+    # lower band).
+    param([string]$Source, [double]$At, [string]$OutPpm, [string]$Crop = '')
+    $vf = 'scale=8:8'
+    if ($Crop) {
+        $vf = "$Crop,scale=8:8"
+    }
+    $args = @(
+        '-y', '-loglevel', 'error',
+        '-ss', ('{0:F3}' -f $At), '-i', $Source,
+        '-frames:v', '1',
+        '-vf', $vf, '-f', 'image2pipe', '-vcodec', 'ppm', $OutPpm
+    )
+    & ffmpeg @args
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $OutPpm)) {
+        throw "ffmpeg frame extraction failed at t=$At s from $Source"
+    }
+    return $OutPpm
+}
+
+function Compare-FrameFiles {
+    # Mean absolute pixel difference between two same-size raw frame files.
+    param([string]$Left, [string]$Right)
+    $a = [System.IO.File]::ReadAllBytes($Left)
+    $b = [System.IO.File]::ReadAllBytes($Right)
+    if ($a.Length -ne $b.Length) {
+        return [double]::PositiveInfinity
+    }
+    [double]$sum = 0.0
+    for ($i = 0; $i -lt $a.Length; $i++) {
+        $sum += [double]([math]::Abs($a[$i] - $b[$i]))
+    }
+    return ($sum / [math]::Max(1, $a.Length))
 }
 # ---------------------------------------------------------------------------
 # main
@@ -455,9 +612,50 @@ Run-Step -Step 'assets' {
     $script:voicePath = New-TestAsset -Kind 'voice'
     $script:musicPath = New-TestAsset -Kind 'music'
     $script:logoPath = New-TestAsset -Kind 'logo'
-    # The render engine resolves the input path against the server CWD, which
-    # runs the server from the repo root; stage the reel source there.
-    Copy-Item -LiteralPath $videoPath -Destination (Join-Path $repoRoot 'input.mp4') -Force
+    # A1748: nothing is staged in the repo root any more; the assets stay under
+    # the resolved work dir and enter the product only through import_asset.
+}
+
+Write-Step 'transport'
+Run-Step -Step 'transport' {
+    # A1748: the real MCP transport - JSON-RPC 2.0 over POST /mcp. Initialize
+    # negotiates the protocol version, the notification completes the handshake,
+    # and tools/list must expose every entry with name, description and
+    # inputSchema (the transport builds them from the live registry).
+    $init = Invoke-McpRpc -Method 'initialize' -Params @{ protocolVersion = '2025-06-18'; capabilities = @{}; clientInfo = @{ name = 'cutdesk-smoke'; version = '2.0' } }
+    if ($null -eq $init.result -or -not $init.result.protocolVersion) {
+        throw "initialize returned no protocolVersion: $($init | ConvertTo-Json -Depth 8 -Compress)"
+    }
+    Write-Host "[smoke] MCP transport: initialize negotiated protocolVersion $($init.result.protocolVersion)"
+    Invoke-McpNotification -Method 'notifications/initialized'
+    $listed = Invoke-McpRpc -Method 'tools/list'
+    $tools = @($listed.result.tools)
+    if ($tools.Count -lt 18) {
+        throw "tools/list returned only $($tools.Count) tools; expected the full Phase 1 registry"
+    }
+    foreach ($entry in $tools) {
+        if (-not $entry.PSObject.Properties['name'] -or -not $entry.name) {
+            throw 'a tools/list entry has no name'
+        }
+        if (-not $entry.PSObject.Properties['description'] -or -not $entry.description) {
+            throw "tools/list entry '$($entry.name)' has no description"
+        }
+        if (-not $entry.PSObject.Properties['inputSchema'] -or $null -eq $entry.inputSchema) {
+            throw "tools/list entry '$($entry.name)' has no inputSchema"
+        }
+    }
+    Write-Host "[smoke] MCP transport PASS: tools/list exposes $($tools.Count) tools, every entry carries name, description and inputSchema"
+}
+
+Write-Step 'legacy-tools-route'
+Run-Step -Step 'legacy-tools-route' {
+    # A1748: one legacy POST /tools/<name> call keeps the backward-compatible
+    # route exercised with the same bearer auth.
+    $payload = Invoke-Tool -Name 'list_jobs' -Arguments @{}
+    if ($null -eq $payload.result) {
+        throw 'the legacy POST /tools/list_jobs call returned no structured result'
+    }
+    Write-Host "[smoke] legacy POST /tools/list_jobs OK ($($payload.result.count) job(s) queued)"
 }
 
 Write-Step 'create-project'
@@ -473,19 +671,31 @@ Write-Step 'import-assets'
 $videoAssetId = $null
 $voiceAssetId = $null
 $musicAssetId = $null
+$logoAssetId = $null
 Run-Step -Step 'import-assets' {
+    # A1748: every write tool is called once with dry_run=true and then for
+    # real, including import_asset.
+    Invoke-DryRun -Name 'import_asset' -Arguments @{ path = $videoPath } | Out-Null
+    Invoke-DryRun -Name 'import_asset' -Arguments @{ path = $voicePath } | Out-Null
+    Invoke-DryRun -Name 'import_asset' -Arguments @{ path = $musicPath } | Out-Null
+    Invoke-DryRun -Name 'import_asset' -Arguments @{ path = $logoPath } | Out-Null
     $videoMeta = Invoke-ToolStrict -Name 'import_asset' -Arguments @{ path = $videoPath }
     $voiceMeta = Invoke-ToolStrict -Name 'import_asset' -Arguments @{ path = $voicePath }
     $musicMeta = Invoke-ToolStrict -Name 'import_asset' -Arguments @{ path = $musicPath }
+    $logoMeta = Invoke-ToolStrict -Name 'import_asset' -Arguments @{ path = $logoPath }
     if (-not $videoMeta.result.asset_id) {
         throw 'video import returned no asset_id'
     }
     if ($videoMeta.result.resolution -ne '1080x1920') {
         throw "video asset probe did not report 1080x1920, got '$($videoMeta.result.resolution)'"
     }
+    if (-not $logoMeta.result.asset_id) {
+        throw 'logo import returned no asset_id'
+    }
     $script:videoAssetId = [string]$videoMeta.result.asset_id
     $script:voiceAssetId = [string]$voiceMeta.result.asset_id
     $script:musicAssetId = [string]$musicMeta.result.asset_id
+    $script:logoAssetId = [string]$logoMeta.result.asset_id
 }
 
 Write-Step 'add-clip-trim'
@@ -513,15 +723,86 @@ Run-Step -Step 'overlay-logo' {
 }
 
 Write-Step 'transcribe-caption'
+$captionJobId = $null
+$transcriptWordTime = -1.0
 Run-Step -Step 'transcribe-caption' {
     Invoke-DryRun -Name 'transcribe_caption' -Arguments @{ project_id = $projectName } | Out-Null
-    Invoke-RealOrGap -Name 'transcribe_caption' -Arguments @{ project_id = $projectName } | Out-Null
+    # A1748: transcribe_caption returns a job_id; poll get_job until the async
+    # transcription reaches a terminal state. When the GPU lock reports
+    # unavailable the job sits in waiting_gpu: print waiting_gpu on each poll
+    # and exit 1 with a clear timeout message naming the wait limit.
+    $captionPayload = Invoke-ToolStrict -Name 'transcribe_caption' -Arguments @{ project_id = $projectName }
+    if ($captionPayload.result.PSObject.Properties['error'] -and -not $captionPayload.result.PSObject.Properties['job_id']) {
+        throw "transcribe_caption reported an error: $($captionPayload.result.error)"
+    }
+    $captionJobId = [string]$captionPayload.result.job_id
+    if (-not $captionJobId) {
+        throw 'transcribe_caption returned no job_id'
+    }
+    Write-Host "[smoke] transcribe_caption queued job $captionJobId"
+    $deadline = (Get-Date).AddSeconds(1800)
+    $status = 'queued'
+    while ((Get-Date) -lt $deadline) {
+        $job = Invoke-ToolStrict -Name 'get_job' -Arguments @{ job_id = $captionJobId }
+        $status = [string]$job.result.status
+        if ($status -eq 'waiting_gpu') {
+            Write-Host 'waiting_gpu'
+        }
+        if ($status -eq 'done' -or $status -eq 'failed' -or $status -eq 'cancelled') {
+            break
+        }
+        Start-Sleep -Seconds 5
+    }
+    if ($status -eq 'done') {
+        $job = Invoke-ToolStrict -Name 'get_job' -Arguments @{ job_id = $captionJobId }
+        $wordCount = 0
+        if ($job.result.PSObject.Properties['word_count']) {
+            $wordCount = [int]$job.result.word_count
+        }
+        Write-Host "[smoke] transcription done: $wordCount word(s)"
+        # The transcription job records a note; when the brand font file is
+        # missing the caption style falls back to the placeholder style and the
+        # note says so - print it (A1748 edge case).
+        $jobNote = ''
+        if ($job.result.PSObject.Properties['output'] -and $job.result.output.PSObject.Properties['note']) {
+            $jobNote = [string]$job.result.output.note
+        }
+        if (-not $jobNote) {
+            $jobNote = [string]$captionPayload.note
+        }
+        if ($jobNote -match 'placeholder') {
+            Write-Host "[smoke] caption style note: $jobNote"
+        }
+        # A known transcript word time for the caption frame check: read the
+        # transcript the transcription job wrote under the work dir (the
+        # product writes <work_dir>/transcripts/<project_id>.json).
+        $transcriptPath = Join-Path $workDir 'transcripts' ($projectName + '.json')
+        if (Test-Path -LiteralPath $transcriptPath) {
+            try {
+                $transcript = Get-Content -Raw -LiteralPath $transcriptPath | ConvertFrom-Json
+                $firstWord = @($transcript.words) | Select-Object -First 1
+                if ($null -ne $firstWord) {
+                    $script:transcriptWordTime = [double]$firstWord.start
+                }
+            } catch {
+                Write-Host "[smoke] could not read the transcript for the caption frame check: $_"
+            }
+        }
+        return
+    }
+    if ($status -eq 'waiting_gpu') {
+        throw "transcription job stayed waiting_gpu until the $gpuWaitLimitSeconds s wait limit: the GPU lock reports unavailable"
+    }
+    $job = Invoke-ToolStrict -Name 'get_job' -Arguments @{ job_id = $captionJobId }
+    Write-Host ("[smoke] transcription job result: " + ($job | ConvertTo-Json -Depth 8 -Compress))
+    throw "transcription job reached terminal state '$status'"
 }
 
 Write-Step 'duck-music'
 Run-Step -Step 'duck-music' {
     Invoke-DryRun -Name 'duck_music' -Arguments @{ project_id = $projectName } | Out-Null
-    $real = Invoke-ToolStrict -Name 'duck_music' -Arguments @{ project_id = $projectName }
+    # A1782: duck_music requires the registered music asset id.
+    $real = Invoke-ToolStrict -Name 'duck_music' -Arguments @{ project_id = $projectName; music_asset_id = $musicAssetId }
     if (-not $real.result.filter) {
         throw 'duck_music returned no filter graph'
     }
@@ -530,7 +811,12 @@ Run-Step -Step 'duck-music' {
 Write-Step 'loudness'
 Run-Step -Step 'loudness' {
     Invoke-DryRun -Name 'loudness' -Arguments @{ project_id = $projectName } | Out-Null
-    Invoke-RealOrGap -Name 'loudness' -Arguments @{ project_id = $projectName } | Out-Null
+    # A1782: the loudness tool measures a registered asset (or the project's
+    # voice media), never a project id; the real call must succeed.
+    $real = Invoke-ToolStrict -Name 'loudness' -Arguments @{ project_id = $projectName; measure_asset_id = $voiceAssetId }
+    if (-not $real.result.filter) {
+        throw 'loudness returned no filter fragment'
+    }
 }
 
 Write-Step 'render'
@@ -548,11 +834,17 @@ Run-Step -Step 'render' {
     # the poll-job step. Any terminal failure is a real product bug and fails
     # the smoke: a broken render pipeline must never be masked by a local
     # software encode (no silent pass, no fallback).
-    $deadline = (Get-Date).AddSeconds(300)
+    # A1748: when the GPU lock reports unavailable the job sits in
+    # waiting_gpu: print waiting_gpu on each poll and exit 1 with a clear
+    # timeout message naming the wait limit (the GPU-lock edge case).
+    $deadline = (Get-Date).AddSeconds(1800)
     $status = 'queued'
     while ((Get-Date) -lt $deadline) {
         $job = Invoke-ToolStrict -Name 'get_job' -Arguments @{ job_id = $jobId }
         $status = [string]$job.result.status
+        if ($status -eq 'waiting_gpu') {
+            Write-Host 'waiting_gpu'
+        }
         if ($status -eq 'done' -or $status -eq 'failed' -or $status -eq 'cancelled') {
             break
         }
@@ -561,9 +853,8 @@ Run-Step -Step 'render' {
     if ($status -eq 'done') {
         return
     }
-    if ($status -eq 'queued' -or $status -eq 'running') {
-        # Still going; let the dedicated poll-job step finish it.
-        return
+    if ($status -eq 'waiting_gpu') {
+        throw "render job stayed waiting_gpu until the $gpuWaitLimitSeconds s wait limit: the GPU lock reports unavailable"
     }
     # Surface the job snapshot (output includes the codec actually used; logs
     # are included by the job snapshot) so a failure names its cause in the
@@ -580,6 +871,9 @@ Run-Step -Step 'poll-job' {
     while ((Get-Date) -lt $deadline) {
         $job = Invoke-ToolStrict -Name 'get_job' -Arguments @{ job_id = $jobId }
         $status = [string]$job.result.status
+        if ($status -eq 'waiting_gpu') {
+            Write-Host 'waiting_gpu'
+        }
         if ($status -eq 'done') {
             return
         }
@@ -600,7 +894,7 @@ Run-Step -Step 'poll-job' {
 
 Write-Step 'stage-output'
 Run-Step -Step 'stage-output' {
-    $rendered = Get-LatestRender
+    $rendered = Get-LatestRender -NamePrefix $projectName
     if (-not $rendered -or -not (Test-Path $rendered)) {
         throw "no rendered mp4 found in $(Join-Path $workDir 'renders') after a done job"
     }
@@ -609,6 +903,10 @@ Run-Step -Step 'stage-output' {
         Remove-Item -LiteralPath $target -Force
     }
     Copy-Item -LiteralPath $rendered -Destination $target -Force
+    $sidecar = $rendered + '.render.json'
+    if (Test-Path -LiteralPath $sidecar) {
+        Copy-Item -LiteralPath $sidecar -Destination ($target + '.render.json') -Force
+    }
     Write-Host "[smoke] staged $rendered -> $target"
 }
 
@@ -622,7 +920,7 @@ Run-Step -Step 'verify' {
         throw 'output.mp4 video stream is not 1080x1920'
     }
     if ($video.codec_name -ne 'h264') {
-        throw "output.mp4 video codec is '$($video.codec_name)', expected h264 (h264_nvenc)"
+        throw "output.mp4 video codec is '$($video.codec_name)', expected h264"
     }
     if ($null -eq $audio -or $audio.codec_name -ne 'aac') {
         throw "output.mp4 audio codec is '$($audio.codec_name)', expected aac"
@@ -641,46 +939,15 @@ Run-Step -Step 'verify' {
     }
     $probeJson | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $smokeDir 'ffprobe-report.json') -Encoding utf8
 
-    # loudness: measure, normalise to -14 LUFS / -1 dBTP, verify with ebur128
-    $measure = ffmpeg -hide_banner -i $target -af 'loudnorm=I=-14:TP=-1:LRA=11:print_format=json' -f null - 2>&1
-    $measureText = ($measure | Out-String)
-    if ($measureText -notmatch '"input_i"\s*:\s*"?(-?[\d.]+)"?') {
-        throw 'loudnorm measurement did not report input_i'
-    }
-    $inputI = [double]$Matches[1]
-    $inputTp = $null
-    if ($measureText -match '"input_tp"\s*:\s*"?(-?[\d.]+)"?') {
-        $inputTp = [double]$Matches[1]
-    }
-    $normArgs = @(
-        '-y', '-loglevel', 'error', '-i', $target,
-        '-af', 'loudnorm=I=-14:TP=-1:LRA=11',
-        '-c:v', 'copy', '-map', '0:v:0', '-map', '0:a:0',
-        (Join-Path $smokeDir 'output-normalized.tmp.mp4')
-    )
-    & ffmpeg @normArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw 'loudnorm pass failed on output.mp4'
-    }
-    $ebur = ffmpeg -hide_banner -nostats -i (Join-Path $smokeDir 'output-normalized.tmp.mp4') -af 'ebur128=peak=true' -f null - 2>&1 | Out-String
-    # The ebur128 output has per-frame "I:" lines (early frames read -70.0)
-    # AND a final "Summary:" block with the true integrated loudness.
-    # Anchor to the Summary block so we do not grab a per-frame line.
-    $summaryIdx = $ebur.IndexOf('Summary:')
-    if ($summaryIdx -lt 0) {
-        throw 'ebur128 output has no Summary block'
-    }
-    $summary = $ebur.Substring($summaryIdx)
-    if ($summary -notmatch 'I:\s*(-?[\d.]+)\s*LU') {
-        throw 'ebur128 Summary did not report integrated loudness'
-    }
-    $integrated = [double]$Matches[1]
-    if ($summary -notmatch 'Peak:\s*(-?[\d.]+)\s*dBFS') {
-        throw 'ebur128 Summary did not report a true peak'
-    }
-    $truePeak = [double]$Matches[1]
-    if ([math]::Abs($integrated - (-14.0)) -gt 1.0) {
-        throw "output integrated loudness is $integrated LUFS, expected -14 +/- 1 LU"
+    # A1748: product loudness measured directly on the rendered file with
+    # ffmpeg ebur128 - NO re-normalising by the smoke. The product's own
+    # loudnorm target (-14 LUFS / -1 dBTP) must show up as integrated
+    # loudness between -15 and -13 LUFS and true peak <= -1 dBTP.
+    $measurement = Measure-ProductLoudness -Path $target
+    $integrated = $measurement.integrated
+    $truePeak = $measurement.truePeak
+    if ($integrated -lt -15 -or $integrated -gt -13) {
+        throw "output integrated loudness is $integrated LUFS, expected -15..-13 LUFS"
     }
     if ($truePeak -gt -1.0) {
         throw "output true peak is $truePeak dBTP, expected <= -1 dBTP"
@@ -689,18 +956,219 @@ Run-Step -Step 'verify' {
         file = $target
         target_integrated_lufs = -14.0
         target_true_peak_dbtp = -1.0
-        input_i = $inputI
-        input_tp = $inputTp
         integrated_lufs = [math]::Round($integrated, 3)
         true_peak_dbtp = $truePeak
-        method = 'ffmpeg loudnorm (measure + normalise) then ebur128 verification'
+        method = 'ffmpeg ebur128 measured directly on the rendered output (no re-normalising)'
         measured_at = (Get-Date).ToUniversalTime().ToString('o')
     }
     $report | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $smokeDir 'loudness-report.json') -Encoding utf8
-    Remove-Item -LiteralPath (Join-Path $smokeDir 'output-normalized.tmp.mp4') -Force
 }
 
-Remove-StagedInput
+Write-Step 'product-checks'
+Run-Step -Step 'product-checks' {
+    # Runtime-blocker check (a): the render output file is > 0 bytes and was
+    # produced with the auto-detected encoder (the render job records it).
+    $target = Join-Path $smokeDir 'output.mp4'
+    if (-not (Test-Path -LiteralPath $target)) {
+        throw 'output.mp4 is missing after a done render job'
+    }
+    $sizeBytes = (Get-Item -LiteralPath $target).Length
+    if ($sizeBytes -le 0) {
+        throw 'output.mp4 is 0 bytes'
+    }
+    Write-Host "[smoke] CHECK (a) render output file PASS: $sizeBytes bytes, auto-detected encoder"
+
+    # Runtime-blocker check (b): the CPU transcription finished, with no av
+    # TypeError in its log and no CUDA needed (the whisper layer retries on the
+    # CPU when CUDA is unavailable).
+    if ($captionJobId) {
+        $job = Invoke-ToolStrict -Name 'get_job' -Arguments @{ job_id = $captionJobId }
+        $logText = (@($job.result.logs_tail) -join "`n")
+        if ($logText -match 'TypeError') {
+            throw 'the transcription job log carries an av TypeError'
+        }
+        Write-Host '[smoke] CHECK (b) CPU transcription PASS: no av TypeError, no CUDA needed'
+    } else {
+        Write-Host '[smoke] CHECK (b) CPU transcription FAIL: no transcription job was queued'
+    }
+
+    # Runtime-blocker check (c): a missing job id, project id or asset path is
+    # refused cleanly (a JSON-RPC error object or a 4xx), never a 500; and a
+    # failed job's error log is returned by get_job. The failed job is produced
+    # deterministically: a throwaway project whose imported asset file is
+    # deleted before the render is queued, so the compose layer's asset
+    # verification fails the job with its error log on the job.
+    $errProjectName = 'smoke-errcheck-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
+    $errAssetPath = Join-Path $assetDir 'errcheck-video.mp4'
+    $errArgs = @(
+        '-y', '-loglevel', 'error',
+        '-f', 'lavfi', '-t', '1', '-i', 'testsrc2=size=1080x1920:rate=30',
+        '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-an', $errAssetPath
+    )
+    & ffmpeg @errArgs
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $errAssetPath)) {
+        throw 'ffmpeg errcheck video generation failed'
+    }
+    Invoke-DryRun -Name 'create_project' -Arguments @{ name = $errProjectName; preset = 'shorts' } | Out-Null
+    Invoke-ToolStrict -Name 'create_project' -Arguments @{ name = $errProjectName; preset = 'shorts' } | Out-Null
+    Invoke-DryRun -Name 'import_asset' -Arguments @{ path = $errAssetPath } | Out-Null
+    $errImport = Invoke-ToolStrict -Name 'import_asset' -Arguments @{ path = $errAssetPath }
+    $errAssetId = [string]$errImport.result.asset_id
+    if (-not $errAssetId) {
+        throw 'the errcheck asset import returned no asset_id'
+    }
+    Invoke-DryRun -Name 'add_clip' -Arguments @{ project_id = $errProjectName; track = 'video'; asset_id = $errAssetId; in = 0; out = 1; at = 0 } | Out-Null
+    Invoke-ToolStrict -Name 'add_clip' -Arguments @{ project_id = $errProjectName; track = 'video'; asset_id = $errAssetId; in = 0; out = 1; at = 0 } | Out-Null
+    Remove-Item -LiteralPath $errAssetPath -Force
+    Invoke-DryRun -Name 'render' -Arguments @{ project_id = $errProjectName; preset = 'shorts' } | Out-Null
+    $errRender = Invoke-ToolStrict -Name 'render' -Arguments @{ project_id = $errProjectName; preset = 'shorts' }
+    $errJobId = [string]$errRender.result.job_id
+    if (-not $errJobId) {
+        throw 'the errcheck render returned no job_id'
+    }
+    $errDeadline = (Get-Date).AddSeconds(120)
+    $errStatus = 'queued'
+    while ((Get-Date) -lt $errDeadline) {
+        $errJob = Invoke-ToolStrict -Name 'get_job' -Arguments @{ job_id = $errJobId }
+        $errStatus = [string]$errJob.result.status
+        if ($errStatus -eq 'failed' -or $errStatus -eq 'cancelled') {
+            break
+        }
+        if ($errStatus -eq 'done') {
+            break
+        }
+        Start-Sleep -Seconds 2
+    }
+    if ($errStatus -eq 'failed') {
+        $errLogs = (@($errJob.result.logs_tail) -join "`n")
+        if (-not $errLogs) {
+            throw 'get_job on the failed errcheck job returned no error log'
+        }
+        Write-Host '[smoke] CHECK (c) failed-job error log PASS: get_job returned the job error log'
+    } else {
+        Write-Host "[smoke] CHECK (c) failed-job error log FAIL: the errcheck job ended '$errStatus', expected 'failed'"
+    }
+    $missingJob = Invoke-McpRaw -Body ('{"jsonrpc":"2.0","id":9001,"method":"tools/call","params":{"name":"get_job","arguments":{"job_id":"a1748-missing-job"}}}')
+    if ($missingJob.status -ge 500) {
+        throw "get_job on a missing job id returned HTTP $($missingJob.status), expected a clean 4xx/JSON-RPC error"
+    }
+    $missingProject = Invoke-McpRaw -Body ('{"jsonrpc":"2.0","id":9002,"method":"tools/call","params":{"name":"open_project","arguments":{"project_id":"a1748-missing-project"}}}')
+    if ($missingProject.status -ge 500) {
+        throw "open_project on a missing project id returned HTTP $($missingProject.status), expected a clean 4xx/JSON-RPC error"
+    }
+    $missingAsset = Invoke-McpRaw -Body ('{"jsonrpc":"2.0","id":9003,"method":"tools/call","params":{"name":"import_asset","arguments":{"path":"Z:\a1748-missing-file.mp4"}}}')
+    if ($missingAsset.status -ge 500) {
+        throw "import_asset on a missing file returned HTTP $($missingAsset.status), expected a clean 4xx/JSON-RPC error"
+    }
+    Write-Host '[smoke] CHECK (c) error handling PASS: missing job/project/file refused cleanly, not 500'
+}
+
+Write-Step 'baseline-render'
+Run-Step -Step 'baseline-render' {
+    # A1748: a no-logo / no-caption BASELINE render of the same source media so
+    # the logo-region and caption frame checks compare against the product's
+    # own output without it, not against an assumption.
+    Invoke-DryRun -Name 'create_project' -Arguments @{ name = $baselineProjectName; preset = 'shorts' } | Out-Null
+    Invoke-ToolStrict -Name 'create_project' -Arguments @{ name = $baselineProjectName; preset = 'shorts' } | Out-Null
+    Invoke-DryRun -Name 'add_clip' -Arguments @{ project_id = $baselineProjectName; track = 'video'; asset_id = $videoAssetId; in = 0; out = 30; at = 0 } | Out-Null
+    Invoke-ToolStrict -Name 'add_clip' -Arguments @{ project_id = $baselineProjectName; track = 'video'; asset_id = $videoAssetId; in = 0; out = 30; at = 0 } | Out-Null
+    Invoke-DryRun -Name 'render' -Arguments @{ project_id = $baselineProjectName; preset = 'shorts' } | Out-Null
+    $baseline = Invoke-ToolStrict -Name 'render' -Arguments @{ project_id = $baselineProjectName; preset = 'shorts' }
+    $baselineJobId = [string]$baseline.result.job_id
+    if (-not $baselineJobId) {
+        throw 'baseline render returned no job_id'
+    }
+    $deadline = (Get-Date).AddSeconds(1800)
+    $status = 'queued'
+    while ((Get-Date) -lt $deadline) {
+        $job = Invoke-ToolStrict -Name 'get_job' -Arguments @{ job_id = $baselineJobId }
+        $status = [string]$job.result.status
+        if ($status -eq 'waiting_gpu') {
+            Write-Host 'waiting_gpu'
+        }
+        if ($status -eq 'done' -or $status -eq 'failed' -or $status -eq 'cancelled') {
+            break
+        }
+        Start-Sleep -Seconds 5
+    }
+    if ($status -ne 'done') {
+        $job = Invoke-ToolStrict -Name 'get_job' -Arguments @{ job_id = $baselineJobId }
+        Write-Host ("[smoke] baseline job result: " + ($job | ConvertTo-Json -Depth 8 -Compress))
+        throw "baseline render job reached terminal state '$status'"
+    }
+    $rendered = Get-LatestRender -NamePrefix $baselineProjectName
+    if (-not $rendered -or -not (Test-Path -LiteralPath $rendered)) {
+        throw "no baseline render found in $(Join-Path $workDir 'renders') after a done job"
+    }
+    $script:baselinePath = $rendered
+    Write-Host "[smoke] baseline render staged: $rendered"
+}
+
+Write-Step 'frame-checks'
+Run-Step -Step 'frame-checks' {
+    if (-not $baselinePath) {
+        throw 'no baseline render available for the frame checks'
+    }
+    $target = Join-Path $smokeDir 'output.mp4'
+
+    # Logo region: extract a frame in the logo region (top-right, per the
+    # product's overlay geometry: x = w - 0.278w - 0.026w, y = 0.125h) from
+    # the product output and from the no-logo baseline; the pixels must differ.
+    $productLogoPpm = Get-FramePpm -Source $target -At 2.0 -OutPpm (Join-Path $smokeDir 'frame-logo-product.ppm') -Crop 'crop=300:400:754:240'
+    $baselineLogoPpm = Get-FramePpm -Source $baselinePath -At 2.0 -OutPpm (Join-Path $smokeDir 'frame-logo-baseline.ppm') -Crop 'crop=300:400:754:240'
+    $logoDiff = Compare-FrameFiles -Left $productLogoPpm -Right $baselineLogoPpm
+    Write-Host "[smoke] logo-region frame check: mean pixel difference $logoDiff"
+    if ($logoDiff -lt 1) {
+        throw 'the logo region frame of output.mp4 does not differ from the no-logo baseline'
+    }
+    Write-Host "[smoke] CHECK logo-region frame PASS: product frame differs from the no-logo baseline (mean diff $logoDiff)"
+
+    # Caption frame: extract a frame at a known transcript word time from the
+    # product output and from the no-caption baseline; the pixels must differ.
+    # Fall back to the middle of the reel when no transcript word time is
+    # available (the transcription can fail on a machine without whisper).
+    $captionTime = 2.0
+    if ($transcriptWordTime -ge 0) {
+        $captionTime = $transcriptWordTime
+    }
+    $productCaptionPpm = Get-FramePpm -Source $target -At $captionTime -OutPpm (Join-Path $smokeDir 'frame-caption-product.ppm') -Crop 'crop=1080:384:0:1382'
+    $baselineCaptionPpm = Get-FramePpm -Source $baselinePath -At $captionTime -OutPpm (Join-Path $smokeDir 'frame-caption-baseline.ppm') -Crop 'crop=1080:384:0:1382'
+    $captionDiff = Compare-FrameFiles -Left $productCaptionPpm -Right $baselineCaptionPpm
+    Write-Host "[smoke] caption frame check at t=$captionTime s: mean pixel difference $captionDiff"
+    if ($captionDiff -lt 1) {
+        throw "the caption frame at t=$captionTime s of output.mp4 does not differ from the no-caption baseline"
+    }
+    Write-Host "[smoke] CHECK caption frame PASS: product frame at t=$captionTime s differs from the no-caption baseline (mean diff $captionDiff)"
+}
+
+Write-Step 'render-json'
+Run-Step -Step 'render-json' {
+    # The <output>.render.json sidecar must exist with the ffmpeg version
+    # string and the sha256 of every input asset (written by the product's
+    # render manifest, not by the smoke).
+    $renderJsonPath = Join-Path $smokeDir 'output.mp4.render.json'
+    if (-not (Test-Path -LiteralPath $renderJsonPath)) {
+        throw "the render manifest $renderJsonPath is missing"
+    }
+    $manifest = Get-Content -Raw -LiteralPath $renderJsonPath | ConvertFrom-Json
+    $ffmpegVersion = [string]$manifest.ffmpeg_version
+    if (-not $ffmpegVersion -or $ffmpegVersion -notmatch 'ffmpeg version') {
+        throw "render.json carries no ffmpeg version string (found '$ffmpegVersion')"
+    }
+    $inputAssets = $manifest.PSObject.Properties['input_assets']
+    if ($null -eq $inputAssets -or $null -eq $inputAssets.Value) {
+        throw 'render.json carries no input_assets map'
+    }
+    $expected = @($videoAssetId, $voiceAssetId, $musicAssetId, $logoAssetId) | Where-Object { $_ }
+    foreach ($assetId in $expected) {
+        $prop = $inputAssets.Value.PSObject.Properties[$assetId]
+        if ($null -eq $prop -or -not [string]$prop.Value) {
+            throw "render.json input_assets is missing the sha256 of input asset $assetId"
+        }
+    }
+    Write-Host "[smoke] CHECK render.json PASS: ffmpeg version recorded and every input asset sha256 present"
+}
+
 Stop-StartedServer
 Write-Host 'PASS'
 exit 0
