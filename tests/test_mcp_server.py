@@ -37,13 +37,15 @@ CORE_MODULES = [
 WRITE_TOOL_NAMES = {
     "create_project", "add_clip", "trim", "split", "move", "render",
     "cancel_job", "overlay_logo", "duck_music", "loudness", "transcribe_caption",
-    "import_asset",
+    "import_asset", "duplicate_project", "delete_project", "retry_job",
+    "set_fit",
 }
 
 
 def _install_mocks() -> dict:
     """Patch every cutdesk core module in sys.modules; return the patchers."""
     mocks = {name: mock.MagicMock(name=name) for name in CORE_MODULES}
+    mocks["engine"].compose = mock.MagicMock(name="engine.compose")
     # Wire parent -> child so ``from pkg import mod`` inside the handlers
     # resolves to the exact mocked module objects, not auto-generated children.
     mocks["project"].store = mocks["project.store"]
@@ -53,6 +55,7 @@ def _install_mocks() -> dict:
     mocks["engine"].probe = mocks["engine.probe"]
     mocks["engine"].ffmpeg = mocks["engine.ffmpeg"]
     mocks["engine"].render = mocks["engine.render"]
+    mocks["engine"].compose = mocks["engine.compose"]
     mocks["jobqueue"].jobs = mocks["jobqueue.jobs"]
     mocks["presets"].platforms = mocks["presets.platforms"]
     mocks["visual"].overlay = mocks["visual.overlay"]
@@ -68,17 +71,36 @@ def _install_mocks() -> dict:
     return patches
 
 
+def _install_real_compose() -> None:
+    """A1782: set_fit's fit-filter preview and _fit_modes use the real
+    engine.compose FIT_MODES/_fit_filter. The mocked parent package would
+    answer ``from engine import compose`` with a MagicMock, so load the real
+    compose module by file path and rebind BOTH sys.modules and the parent
+    package attribute."""
+    import importlib.util
+
+    compose_path = REPO_ROOT / "engine" / "compose.py"
+    spec = importlib.util.spec_from_file_location("engine.compose", compose_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    sys.modules["engine.compose"] = module
+    sys.modules["engine"].compose = module
+
+
 _mock_patches: dict = {}
 
 
 def setup_module() -> None:
     _mock_patches.update(_install_mocks())
+    _install_real_compose()
     # Give the installed mocks realistic return values, then import the server
     # only after the core modules are patched.
     store = sys.modules["project.store"]
     store.create_project.return_value = {"name": "demo", "preset": "shorts", "version": 1}
     store.open_project.return_value = {"name": "demo", "preset": "shorts", "version": 1}
     store.list_projects.return_value = ["demo"]
+    store.duplicate_project.return_value = {"name": "demo-copy", "preset": "shorts", "version": 1}
+    store.delete_project.return_value = None
 
     assets = sys.modules["project.assets"]
     assets.register_asset.return_value = {
@@ -111,8 +133,9 @@ def setup_module() -> None:
 
     jobs = sys.modules["jobqueue.jobs"]
     jobs.get_job.return_value = types.SimpleNamespace(
-        job_id="job-abc123", status="queued", progress=0.0, eta_seconds=None, output={})
+        job_id="job-abc123", status="queued", progress=0.0, eta_seconds=None, output={}, logs=[])
     jobs.cancel_job.return_value = True
+    jobs.retry_job.return_value = True
     jobs.list_jobs.return_value = []
     # A1785: transcribe_caption submits an asynchronous GPU job through
     # jobs_module.submit; the stub executes the callable synchronously so the
@@ -203,9 +226,10 @@ def test_tool_descriptions_and_names():
         "add_clip", "trim", "split", "move", "get_timeline", "render",
         "get_job", "cancel_job", "list_jobs", "overlay_logo", "duck_music",
         "loudness", "transcribe_caption",
+        "duplicate_project", "delete_project", "retry_job", "set_fit",
     }
     assert set(tools_module.TOOLS) == expected
-    assert len(tools_module.TOOLS) == 19
+    assert len(tools_module.TOOLS) == 23
     for name, entry in tools_module.TOOLS.items():
         schema, handler = entry
         description = schema.get("description")
@@ -214,9 +238,9 @@ def test_tool_descriptions_and_names():
         assert callable(handler), "tool '{}' has no handler".format(name)
         assert schema.get("type") == "object"
         assert isinstance(schema.get("properties"), dict)
-    # WRITE_TOOLS holds the 12 write names; each exposes dry_run.
+    # WRITE_TOOLS holds the 16 write names; each exposes dry_run.
     assert tools_module.WRITE_TOOLS == WRITE_TOOL_NAMES
-    assert len(tools_module.WRITE_TOOLS) == 12
+    assert len(tools_module.WRITE_TOOLS) == 16
     for name in WRITE_TOOL_NAMES:
         schema = tools_module.TOOLS[name][0]
         assert schema["properties"].get("dry_run", {}).get("type") == "boolean"
@@ -484,3 +508,320 @@ def test_list_assets_and_get_asset_info_tools():
     body = response.json()
     assert "result" in body and "note" in body
     assert body["result"]["asset_id"] == "a" * 64
+
+
+# ---------------------------------------------------------------------------
+# A1782 P1-11: tool semantics - media tools persist render_settings and the
+# new project/job tools exist with clear fix-it errors.
+# ---------------------------------------------------------------------------
+
+
+def _project_store_side_effect(projects):
+    """Make project.store.open_project return *projects*['name'] or raise."""
+    store = sys.modules["project.store"]
+
+    def _open(name, work_dir=None):
+        if name not in projects:
+            raise ValueError("project '{}' does not exist".format(name))
+        return projects[name]
+
+    return mock.patch.object(store, "open_project", side_effect=_open)
+
+
+def _job(job_id="job-abc123", status="done", progress=100.0, eta_seconds=0.0,
+         output=None, logs=None):
+    return types.SimpleNamespace(job_id=job_id, status=status, progress=progress,
+                                 eta_seconds=eta_seconds, output=output or {},
+                                 logs=logs or [])
+
+
+def test_overlay_logo_persists_and_reopen_shows_overlay():
+    client = _client()
+    store = sys.modules["project.store"]
+    saved = {}
+    project = {"name": "demo", "preset": "shorts", "version": 1,
+               "tracks": [], "render_settings": {}}
+
+    def _open(name, work_dir=None):
+        if name == "demo":
+            return project
+        raise ValueError("project '{}' does not exist".format(name))
+
+    def _save(p, work_dir=None):
+        saved.update(p)
+        project["version"] = p["version"]
+        return p
+
+    overlay = sys.modules["visual.overlay"]
+    with mock.patch.object(store, "open_project", side_effect=_open), \
+            mock.patch.object(store, "save_project", side_effect=_save), \
+            mock.patch.object(overlay, "load_brand_manifest",
+                              return_value={"kit_path": "brand-kits/primary",
+                                            "logos": {"primary": "primary.png"}}):
+        response = client.post("/tools/overlay_logo",
+                               json={"project_id": "demo", "position": "top-left",
+                                     "opacity": 0.8}, headers=AUTH_HEADER)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert "render_settings" in body["result"]
+        assert body["result"]["filter"] == "overlay-filter"
+        # Reopening the project still shows the saved overlay entry.
+        reopened = store.open_project("demo")
+        assert reopened["render_settings"]["logo"]["position"] == "top-left"
+        assert reopened["render_settings"]["logo"]["opacity"] == 0.8
+        assert "safe_zone" in reopened["render_settings"]["logo"]
+        assert saved["render_settings"]["logo"]["position"] == "top-left"
+
+
+def test_duck_music_without_music_asset_fails_clearly():
+    client = _client()
+    duck = sys.modules["audio.duck"]
+    duck.build_duck_filter.reset_mock()
+    response = client.post("/tools/duck_music", json={"project_id": "demo"},
+                           headers=AUTH_HEADER)
+    assert response.status_code == 400, response.text
+    error_body = response.json()
+    assert "error" in error_body
+    assert "music_asset_id" in error_body["error"]
+    # No duck filter is built without a music asset.
+    assert duck.build_duck_filter.call_count == 0
+
+
+def test_loudness_measures_asset_not_project():
+    client = _client()
+    assets = sys.modules["project.assets"]
+    loudness = sys.modules["audio.loudness"]
+    saved_calls = []
+    assets.resolve_asset_path.reset_mock()
+    assets.resolve_asset_path.side_effect = None
+    assets.resolve_asset_path.return_value = "C:/media/asset-one.wav"
+    loudness.measure_loudness.reset_mock()
+    try:
+        response = client.post("/tools/loudness",
+                               json={"project_id": "demo", "measure_asset_id": "a" * 64},
+                               headers=AUTH_HEADER)
+        assert response.status_code == 200, response.text
+        assert assets.resolve_asset_path.call_count == 1
+        assert str(assets.resolve_asset_path.call_args[0][0]) == "a" * 64
+        resolved_path = assets.resolve_asset_path.return_value
+        assert loudness.measure_loudness.call_count == 1
+        assert loudness.measure_loudness.call_args[0][0] == resolved_path
+        # The measurement lands in render_settings, not just the response.
+        saved_calls.clear()
+
+        def _save(p, work_dir=None):
+            saved_calls.append(p)
+            return p
+
+        with mock.patch.object(sys.modules["project.store"], "save_project",
+                               side_effect=_save):
+            response = client.post("/tools/loudness",
+                                   json={"project_id": "demo", "measure_asset_id": "a" * 64},
+                                   headers=AUTH_HEADER)
+        assert response.status_code == 200, response.text
+        assert saved_calls
+        loud_entry = saved_calls[-1]["render_settings"]["loudness"]
+        assert loud_entry["target_integrated_lufs"] == -14.0
+        assert loud_entry["target_true_peak_dbtp"] == -1.0
+        # A project id is never accepted as an asset.
+        assets.resolve_asset_path.side_effect = ValueError(
+            "unknown asset_id 'demo'; run the list_assets tool")
+        response = client.post("/tools/loudness",
+                               json={"project_id": "demo", "measure_asset_id": "demo"},
+                               headers=AUTH_HEADER)
+        assert response.status_code == 400, response.text
+        error_body = response.json()
+        assert "error" in error_body
+        assert "measure_asset_id" in error_body["error"]
+    finally:
+        assets.resolve_asset_path.side_effect = None
+
+
+def test_set_fit_and_media_tools_return_saved_settings_and_preview():
+    client = _client()
+    projects = {"demo": {"name": "demo", "preset": "shorts", "version": 1,
+                         "tracks": [], "render_settings": {}}}
+    with _project_store_side_effect(projects):
+        response = client.post("/tools/set_fit", json={"project_id": "demo",
+                                                       "mode": "crop"},
+                               headers=AUTH_HEADER)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert "render_settings" in body["result"] and "filter" in body["result"]
+        assert "crop" in body["result"]["filter"]
+        assert projects["demo"]["render_settings"]["fit"] == "crop"
+        # An unknown fit mode is a clear fix-it error, not a crash.
+        response = client.post("/tools/set_fit", json={"project_id": "demo",
+                                                       "mode": "stretch"},
+                               headers=AUTH_HEADER)
+        assert response.status_code == 400, response.text
+        error_body = response.json()
+        assert "error" in error_body
+        assert "stretch" in error_body["error"]
+        assert "blur-pad" in error_body["error"]
+
+        assets = sys.modules["project.assets"]
+        assets.resolve_asset_path.side_effect = None
+        assets.resolve_asset_path.return_value = "C:/media/asset-one.wav"
+        response = client.post("/tools/loudness",
+                               json={"project_id": "demo", "target_lufs": -16,
+                                     "true_peak": -2}, headers=AUTH_HEADER)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert "render_settings" in body["result"] and "filter" in body["result"]
+        assert projects["demo"]["render_settings"]["loudness"]["target_integrated_lufs"] == -16
+        assert projects["demo"]["render_settings"]["loudness"]["target_true_peak_dbtp"] == -2
+
+        duck = sys.modules["audio.duck"]
+        duck.build_duck_filter.reset_mock()
+        response = client.post("/tools/duck_music",
+                               json={"project_id": "demo", "music_asset_id": "a" * 64,
+                                     "voice_track": "voice"}, headers=AUTH_HEADER)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert "render_settings" in body["result"] and "filter" in body["result"]
+        assert duck.build_duck_filter.call_count == 1
+        assert projects["demo"]["render_settings"]["duck"]["music_asset_id"] == "a" * 64
+
+
+def test_duplicate_delete_retry_tools_present_and_described():
+    import cutdesk_mcp.tools as tools_module
+
+    for name in ("duplicate_project", "delete_project", "retry_job", "set_fit"):
+        assert name in tools_module.TOOLS, "tool '{}' is missing".format(name)
+        schema, handler = tools_module.TOOLS[name]
+        assert isinstance(schema.get("description"), str) and schema["description"], \
+            "tool '{}' must carry a non-empty description".format(name)
+        assert callable(handler), "tool '{}' has no handler".format(name)
+    delete_schema = tools_module.TOOLS["delete_project"][0]
+    assert delete_schema["properties"].get("dry_run", {}).get("type") == "boolean"
+    assert "delete_project" in tools_module.WRITE_TOOLS
+
+
+def test_delete_project_refuses_while_render_running():
+    client = _client()
+    jobs = sys.modules["jobqueue.jobs"]
+    running = _job(job_id="job-run-1", status="running", progress=42.0,
+                   output={"project_id": "demo"}, logs=["running"])
+    jobs.list_jobs.return_value = [running]
+    jobs.get_job.return_value = running
+    try:
+        response = client.post("/tools/delete_project", json={"project_id": "demo"},
+                               headers=AUTH_HEADER)
+        assert response.status_code == 400, response.text
+        error_body = response.json()
+        assert "error" in error_body
+        assert "running" in error_body["error"].lower()
+        assert "demo" in error_body["error"]
+        # Nothing is deleted while the render runs.
+        assert sys.modules["project.store"].delete_project.call_count == 0
+        # dry_run reports the same refusal without deleting.
+        response = client.post("/tools/delete_project",
+                               json={"project_id": "demo", "dry_run": True},
+                               headers=AUTH_HEADER)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["result"]["deleted"] is False
+        assert "error" in body["result"]
+        assert sys.modules["project.store"].delete_project.call_count == 0
+    finally:
+        jobs.list_jobs.return_value = []
+
+
+def test_get_job_returns_logs_tail_and_render_json_path():
+    client = _client()
+    jobs = sys.modules["jobqueue.jobs"]
+    output = {"output_path": "C:/renders/demo.mp4",
+              "render_json_path": "C:/renders/demo.mp4.render.json",
+              "sha256": "b" * 64}
+    logs = ["line-{}".format(n) for n in range(30)]
+    done = _job(job_id="job-done", status="done", progress=100.0, eta_seconds=0.0,
+                output=output, logs=logs)
+    jobs.get_job.return_value = done
+    try:
+        response = client.post("/tools/get_job", json={"job_id": "job-done"},
+                               headers=AUTH_HEADER)
+        assert response.status_code == 200, response.text
+        result = response.json()["result"]
+        assert result["status"] == "done"
+        assert result["output_path"] == "C:/renders/demo.mp4"
+        assert result["render_json_path"] == "C:/renders/demo.mp4.render.json"
+        assert result["logs_tail"] == logs
+        assert "error" not in result
+    finally:
+        pass
+    # Failure: the job error and the error log surface.
+    failed = _job(job_id="job-fail", status="failed", progress=0.0,
+                  output={"error": "ffmpeg failed: exit 1"}, logs=["boom"])
+    jobs.get_job.return_value = failed
+    try:
+        response = client.post("/tools/get_job", json={"job_id": "job-fail"},
+                               headers=AUTH_HEADER)
+        assert response.status_code == 200, response.text
+        result = response.json()["result"]
+        assert result["status"] == "failed"
+        assert "ffmpeg failed" in result["error"]
+        assert result["logs_tail"] == ["boom"]
+        assert "output_path" not in result
+    finally:
+        jobs.get_job.return_value = types.SimpleNamespace(
+            job_id="job-abc123", status="queued", progress=0.0, eta_seconds=None,
+            output={}, logs=[])
+
+
+def test_overlay_logo_uses_brand_manifest_logos_primary():
+    client = _client()
+    overlay = sys.modules["visual.overlay"]
+    with mock.patch.object(overlay, "load_brand_manifest",
+                           return_value={"kit_path": "brand-kits/primary",
+                                         "logos": {"primary": "primary.png"}}):
+        response = client.post("/tools/overlay_logo", json={"project_id": "demo"},
+                               headers=AUTH_HEADER)
+        assert response.status_code == 200, response.text
+        overlay.resolve_logo_path.assert_called_once()
+        assert overlay.resolve_logo_path.call_args[0][1] == "logos.primary"
+    # A missing manifest gives a clear fix-it error.
+    with mock.patch.object(overlay, "load_brand_manifest", return_value=None):
+        response = client.post("/tools/overlay_logo", json={"project_id": "demo"},
+                               headers=AUTH_HEADER)
+        assert response.status_code == 400, response.text
+        error_body = response.json()
+        assert "error" in error_body
+        assert "brand_manifest" in error_body["error"] or "brand" in error_body["error"]
+    # A logos.main-only kit is refused; there is no fixture fallback.
+    with mock.patch.object(overlay, "load_brand_manifest",
+                           return_value={"kit_path": "brand-kits/main",
+                                         "logos": {"main": "main.png"}}):
+        response = client.post("/tools/overlay_logo", json={"project_id": "demo"},
+                               headers=AUTH_HEADER)
+        assert response.status_code == 400, response.text
+        error_body = response.json()
+        assert "logos.primary" in error_body["error"]
+    # The placeholder fixture path never leaks into the response.
+    assert "placeholder-logo" not in response.text
+
+
+def test_duck_music_unknown_track_lists_valid_track_ids():
+    client = _client()
+    assets = sys.modules["project.assets"]
+    assets.resolve_asset_path.side_effect = None
+    assets.resolve_asset_path.return_value = "C:/media/asset-one.wav"
+    projects = {"demo": {"name": "demo", "preset": "shorts", "version": 1,
+                         "tracks": [{"track_id": "voice", "kind": "voice",
+                                     "clips": []},
+                                    {"track_id": "music", "kind": "music",
+                                     "clips": []}],
+                         "render_settings": {}}}
+    with _project_store_side_effect(projects):
+        response = client.post("/tools/duck_music",
+                               json={"project_id": "demo", "music_asset_id": "a" * 64,
+                                     "voice_track": "nonsense"},
+                               headers=AUTH_HEADER)
+        assert response.status_code == 400, response.text
+        error_body = response.json()
+        assert "error" in error_body
+        assert "voice" in error_body["error"]
+        assert "music" in error_body["error"]
+        # No duck filter is built for an unknown voice track.
+        assert sys.modules["audio.duck"].build_duck_filter.call_count == 0
+

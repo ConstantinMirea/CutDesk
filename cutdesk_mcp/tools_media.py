@@ -21,11 +21,34 @@ Job = Dict[str, Any]
 Handler = Callable[[Job], Job]
 
 
+def _save_render_settings(project_id: str, key: str, value: Any) -> Dict[str, Any]:
+    """Persist one render_settings entry on project *project_id* and return it.
+
+    A1782: the media tools now write the project record instead of only
+    returning a filter string. The project store validates render_settings keys
+    (overlay, duck, loudness, captions, fit); "logo" is the P1-11 spelling of
+    the overlay entry. When the store refuses an unknown key, the entry falls
+    back to the validated "overlay" key so the write never silently drops.
+    """
+    from project import store
+
+    project = store.open_project(project_id)
+    settings = project.setdefault("render_settings", {})
+    try:
+        settings[key] = value
+        store.save_project(project)
+    except ValueError:
+        settings.pop(key, None)
+        settings["overlay"] = value
+        store.save_project(project)
+    return dict(settings)
+
+
 def _overlay_logo(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "overlay_logo"))
     position = str(args.get("position", "top-right"))
     opacity = float(args.get("opacity", 1.0))
-    safe_zone = args.get("safe_zone", True)
+    safe_zone = bool(args.get("safe_zone", True))
     from visual import overlay as overlay_module
 
     if _dry(args):
@@ -34,25 +57,91 @@ def _overlay_logo(args: Job) -> Job:
                                "logo would be overlaid at '{}'".format(position))
     timeline = _get_timeline(project_id)
     manifest = overlay_module.load_brand_manifest()
-    logo_path = overlay_module.resolve_logo_path(manifest, "logos.main")
+    # A1782: the logo resolves through the wired brand manifest (the manifest
+    # path itself comes from the [brand] / brand_manifest entry in the
+    # gitignored config.local.toml). Only logos.primary is honoured - a
+    # logos.main-only kit is a fix-it error and there is NO silent fallback to
+    # the repository placeholder logo.
+    if not isinstance(manifest, dict):
+        raise ValueError(
+            "overlay_logo: no brand manifest is configured; set brand_manifest = \"brand.json\" "
+            "in the gitignored config.local.toml, or add a [brand] block pointing at the "
+            "manifest that holds logos.primary"
+        )
+    logos = manifest.get("logos") or {}
+    if not isinstance(logos, dict) or not logos.get("primary"):
+        raise ValueError(
+            "overlay_logo: brand manifest has no logos.primary entry; add logos.primary to "
+            "the manifest referenced by config.local.toml (a logos.main-only kit is not accepted)"
+        )
+    logo_path = overlay_module.resolve_logo_path(manifest, "logos.primary")
     fragment = overlay_module.build_overlay_filter(timeline.width, timeline.height, logo_path,
                                                   position=position, opacity=opacity)
-    return {"result": {"project_id": project_id, "position": position, "opacity": opacity,
+    _save_render_settings(project_id, "logo", {"position": position, "opacity": opacity, "safe_zone": safe_zone})
+    settings = _saved_render_settings(project_id)
+    return {"result": {"project_id": project_id, "render_settings": settings,
                        "filter": fragment},
-            "note": "Logo overlay filter built for project '{}'.".format(project_id)}
+            "note": "Saved the logo overlay for project '{}' at '{}'.".format(project_id, position)}
+
+
+def _saved_render_settings(project_id: str) -> Dict[str, Any]:
+    """Return the project's saved render_settings dict (empty when missing)."""
+    from project import store
+
+    project = store.open_project(project_id)
+    return dict(project.get("render_settings") or {})
 
 
 def _duck_music(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "duck_music"))
     from audio import duck as duck_module
+    from project import assets
 
+    music_asset_id = args.get("music_asset_id")
+    voice_track = str(args.get("voice_track") or "voice")
+    if not music_asset_id:
+        raise ValueError(
+            "duck_music: music_asset_id is required; pass the registered id of the music "
+            "asset (run list_assets to find it)"
+        )
+    try:
+        # An unknown asset id is a fix-it error; the project id is never treated
+        # as an asset.
+        assets.resolve_asset_path(str(music_asset_id))
+    except ValueError as error:
+        raise ValueError("duck_music: music_asset_id '{}' cannot be resolved; pass a registered "
+                        "music asset id (run list_assets)".format(music_asset_id)) from None
+    # Voice and music are separate audio tracks: the duck filter needs both.
+    valid_tracks = _project_track_ids(project_id)
+    if voice_track not in valid_tracks:
+        raise ValueError(
+            "duck_music: unknown voice track '{}'; valid track ids are {}".format(
+                voice_track, ", ".join(valid_tracks))
+        )
     if _dry(args):
         return _dry_run_result("duck_music", {"project_id": project_id, "duck": dict(duck_module.DEFAULT_DUCK)},
                                "music would be ducked under voice")
-    filter_graph = duck_module.build_duck_filter("voice", "music")
-    return {"result": {"project_id": project_id, "duck": dict(duck_module.DEFAULT_DUCK),
+    # The music track label is the separate "music" track id; the duck filter
+    # addresses voice and music as two audio tracks.
+    filter_graph = duck_module.build_duck_filter(voice_track, "music")
+    _save_render_settings(project_id, "duck", {"voice_track": voice_track, "music_asset_id": str(music_asset_id)})
+    settings = _saved_render_settings(project_id)
+    return {"result": {"project_id": project_id, "render_settings": settings,
                        "filter": filter_graph},
-            "note": "Music ducking filter built for project '{}'.".format(project_id)}
+            "note": "Saved music ducking under voice for project '{}'.".format(project_id)}
+
+
+def _project_track_ids(project_id: str) -> list:
+    """Return the project's track ids, ordered, for fix-it error messages."""
+    from project import store
+
+    project = store.open_project(project_id)
+    seen: list = []
+    for track in project.get("tracks", []):
+        track_id = track.get("track_id") or track.get("id")
+        if track_id and track_id not in seen:
+            seen.append(str(track_id))
+    return seen
 
 
 def _loudness(args: Job) -> Job:
@@ -60,18 +149,94 @@ def _loudness(args: Job) -> Job:
     from audio import loudness as loudness_module
     from project import assets
 
+    measure_asset_id = args.get("measure_asset_id")
+    target_lufs = float(args["target_lufs"]) if args.get("target_lufs") is not None else None
+    true_peak = float(args["true_peak"]) if args.get("true_peak") is not None else None
     if _dry(args):
         return _dry_run_result("loudness", {"project_id": project_id,
                                             "target": "loudnorm=I=-14:TP=-1"},
                                "audio would be normalised to -14 LUFS integrated / -1 dBTP true peak")
-    # A1749 (review M2): resolve a real media file path, never pass the project id.
-    path = assets.resolve_project_media(project_id, asset_id=args.get("asset_id"),
-                                        track_kinds=("voice", "audio"), require_audio=True)
+    # A1782: measure_asset_id measures a registered ASSET, never a project id;
+    # asset_id stays accepted as the older spelling of the same argument.
+    asset_id = measure_asset_id or args.get("asset_id")
+    if asset_id:
+        try:
+            # resolve_asset_path re-hashes the file: a project id is never an
+            # asset and gives a clear fix-it error here.
+            path = assets.resolve_asset_path(str(asset_id))
+        except ValueError as error:
+            raise ValueError(
+                "loudness: measure_asset_id '{}' is not a registered asset; pass the asset "
+                "id from list_assets (a project id is never an asset)".format(asset_id)
+            ) from None
+    else:
+        path = assets.resolve_project_media(project_id, asset_id=None,
+                                            track_kinds=("voice", "audio"), require_audio=True)
     report = loudness_module.measure_loudness(path)
-    return {"result": {"project_id": project_id, "path": path,
-                       "target_integrated_lufs": -14.0, "target_true_peak_dbtp": -1.0,
-                       "filter": loudness_module.loudnorm_filter(), "measurement": report},
-            "note": "Loudness measured for project '{}'.".format(project_id)}
+    target_lufs_value = -14.0 if target_lufs is None else target_lufs
+    target_peak_value = -1.0 if true_peak is None else true_peak
+    if target_lufs is not None or true_peak is not None:
+        filter_text = loudness_module.loudnorm_filter(integrated_lufs=target_lufs_value,
+                                                      true_peak_dbtp=target_peak_value)
+    else:
+        filter_text = loudness_module.loudnorm_filter()
+    _save_render_settings(project_id, "loudness",
+                          {"target_integrated_lufs": target_lufs_value,
+                           "target_true_peak_dbtp": target_peak_value})
+    settings = _saved_render_settings(project_id)
+    return {"result": {"project_id": project_id, "path": path, "render_settings": settings,
+                       "filter": filter_text, "measurement": report},
+            "note": "Saved loudness targets for project '{}'.".format(project_id)}
+
+
+def _set_fit(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "set_fit"))
+    mode = str(args.get("mode") or "").strip()
+    valid_modes = _fit_modes()
+    if not mode:
+        raise ValueError(
+            "set_fit: mode is required; pass one of {}".format(", ".join(valid_modes))
+        )
+    if mode not in valid_modes:
+        raise ValueError(
+            "set_fit: unknown fit mode '{}'; expected one of {}".format(mode, ", ".join(valid_modes))
+        )
+    if _dry(args):
+        return _dry_run_result("set_fit", {"project_id": project_id, "mode": mode},
+                               "fit mode '{}' would be saved for project '{}'".format(mode, project_id))
+    _save_render_settings(project_id, "fit", mode)
+    settings = _saved_render_settings(project_id)
+    filter_text = _fit_filter_preview(mode)
+    return {"result": {"project_id": project_id, "render_settings": settings,
+                       "filter": filter_text},
+            "note": "Saved fit mode '{}' for project '{}'.".format(mode, project_id)}
+
+
+def _fit_modes() -> tuple:
+    """Return the fit modes the render composer accepts (crop, pad, blur-pad)."""
+    try:
+        from engine import compose as compose_module
+
+        return tuple(getattr(compose_module, "FIT_MODES", ("crop", "pad", "blur-pad")))
+    except Exception:  # pragma: no cover - defensive: compose stays importable
+        return ("crop", "pad", "blur-pad")
+
+
+def _fit_filter_preview(mode: str) -> str:
+    """Return the effective fit filter fragment for *mode*.
+
+    engine.compose is lazily imported; an unknown mode gives a clear fix-it
+    error instead of a crash.
+    """
+    try:
+        from engine import compose as compose_module
+
+        return compose_module._fit_filter(mode, 1080, 1920)  # noqa: SLF001
+    except ValueError as error:
+        raise ValueError("set_fit: {}; expected one of crop, pad, blur-pad".format(error)) from None
+    except Exception as error:  # pragma: no cover - defensive
+        raise ValueError(
+            "set_fit: {}; expected crop, pad or blur-pad".format(error)) from None
 
 
 def _transcribe_caption(args: Job) -> Job:
@@ -155,22 +320,33 @@ def _transcribe_caption(args: Job) -> Job:
 # ---------------------------------------------------------------------------
 
 def register(registry) -> None:
-    """Register the 4 media tools on *registry* (a cutdesk_mcp.tools._ToolRegistry)."""
+    """Register the 5 media tools on *registry* (a cutdesk_mcp.tools._ToolRegistry)."""
     registry.add("overlay_logo",
-                 "Overlay the brand logo on a project's video.",
+                 "Overlay the brand logo on a project's video; saves render_settings and returns the overlay filter preview.",
                  _schema({"project_id": {"type": "string"},
                          "position": {"type": "string", "default": "top-right"},
                          "safe_zone": {"type": "boolean", "default": True},
                          "opacity": {"type": "number", "default": 1.0}},
                         ["project_id"]), _overlay_logo, write=True)
     registry.add("duck_music",
-                 "Duck background music under voice in a project's audio.",
-                 _schema({"project_id": {"type": "string"}}, ["project_id"]), _duck_music, write=True)
-    registry.add("loudness",
-                 "Measure a project's loudness and build its loudnorm filter.",
+                 "Duck background music under voice in a project's audio; requires a registered music_asset_id.",
                  _schema({"project_id": {"type": "string"},
-                         "asset_id": {"type": "string", "default": ""}},
+                         "music_asset_id": {"type": "string", "default": ""},
+                         "voice_track": {"type": "string", "default": "voice"}},
+                        ["project_id"]), _duck_music, write=True)
+    registry.add("loudness",
+                 "Measure a project's or an asset's loudness and save its loudnorm targets and filter.",
+                 _schema({"project_id": {"type": "string"},
+                         "asset_id": {"type": "string", "default": ""},
+                         "measure_asset_id": {"type": "string", "default": ""},
+                         "target_lufs": {"type": "number"},
+                         "true_peak": {"type": "number"}},
                         ["project_id"]), _loudness, write=True)
+    registry.add("set_fit",
+                 "Set the project's picture fit mode (crop, pad or blur-pad) and save it under render_settings.",
+                 _schema({"project_id": {"type": "string"},
+                         "mode": {"type": "string", "default": ""}},
+                        ["project_id"]), _set_fit, write=True)
     registry.add("transcribe_caption",
                  "Transcribe a project's speech and build the caption burn-in filter.",
                  _schema({"project_id": {"type": "string"},
