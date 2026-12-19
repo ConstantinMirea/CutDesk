@@ -15,6 +15,8 @@ class Preset:
     video_codec: str
     container: str
     audio_codec: str
+    # A1781: encoder preference for this preset ("auto" detects the GPU vendor).
+    encoder: str = "auto"
 
 
 _VERTICAL = Preset(
