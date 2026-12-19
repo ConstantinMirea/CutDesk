@@ -119,22 +119,12 @@ def _import_asset(args: Job) -> Job:
 # timeline tools (timeline.edits is class-based: TimelineProject)
 # ---------------------------------------------------------------------------
 
-_TIMELINES: Dict[str, Any] = {}
-
-
 def _get_timeline(project_id: str):
-    """Return the in-memory timeline for *project_id*, building it on demand."""
-    timeline = _TIMELINES.get(project_id)
-    if timeline is None:
-        from project import store
-        from timeline.edits import TimelineProject
+    """Return a TimelineProject loaded from disk for *project_id*."""
+    from project import store
+    from timeline.edits import TimelineProject
 
-        project = store.open_project(project_id)
-        timeline = TimelineProject(
-            width=int(project.get("width", 1080)), height=int(project.get("height", 1920))
-        )
-        _TIMELINES[project_id] = timeline
-    return timeline
+    return TimelineProject.from_project(store.open_project(project_id))
 
 
 def _add_clip(args: Job) -> Job:
@@ -149,8 +139,15 @@ def _add_clip(args: Job) -> Job:
                                {"project_id": project_id, "track": track, "asset_id": asset_id,
                                 "in": in_point, "out": out_point, "at": at},
                                "clip of asset '{}' would be added to track '{}'".format(asset_id, track))
-    timeline = _get_timeline(project_id)
+    from project import store
+    from timeline.edits import TimelineProject
+
+    project = store.open_project(project_id)
+    timeline = TimelineProject.from_project(project)
+    if timeline._find_track(track) is None:
+        timeline.add_track(track, track)
     clip_id = timeline.add_clip(track, asset_id, in_point, out_point, at)
+    store.save_project(timeline.to_project(project))
     return {"result": {"clip_id": clip_id, "project_id": project_id, "track": track, "asset_id": asset_id},
             "note": "Clip {} added to track '{}'.".format(clip_id, track)}
 
@@ -158,7 +155,11 @@ def _add_clip(args: Job) -> Job:
 def _trim(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "trim"))
     clip_id = str(_require(args, "clip_id", "trim"))
-    timeline = _get_timeline(project_id)
+    from project import store
+    from timeline.edits import TimelineProject
+
+    project = store.open_project(project_id)
+    timeline = TimelineProject.from_project(project)
     _, clip = timeline._find_clip(clip_id)
     if clip is None:
         raise ValueError(
@@ -170,6 +171,7 @@ def _trim(args: Job) -> Job:
         return _dry_run_result("trim", {"clip_id": clip_id, "in": new_in, "out": new_out},
                                "clip '{}' would be trimmed to [{}, {})".format(clip_id, new_in, new_out))
     timeline.trim(clip_id, new_in, new_out)
+    store.save_project(timeline.to_project(project))
     return {"result": {"clip_id": clip_id, "in": new_in, "out": new_out},
             "note": "Clip '{}' trimmed.".format(clip_id)}
 
@@ -178,7 +180,11 @@ def _split(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "split"))
     clip_id = str(_require(args, "clip_id", "split"))
     at = _as_float(_require(args, "at", "split"), "split", "at")
-    timeline = _get_timeline(project_id)
+    from project import store
+    from timeline.edits import TimelineProject
+
+    project = store.open_project(project_id)
+    timeline = TimelineProject.from_project(project)
     _, clip = timeline._find_clip(clip_id)
     if clip is None:
         raise ValueError(
@@ -188,6 +194,7 @@ def _split(args: Job) -> Job:
         return _dry_run_result("split", {"project_id": project_id, "clip_id": clip_id, "at": at},
                                "clip '{}' would be split at {}".format(clip_id, at))
     second_clip_id = timeline.split(clip_id, at)
+    store.save_project(timeline.to_project(project))
     return {"result": {"clip_id": clip_id, "second_clip_id": second_clip_id, "at": at},
             "note": "Clip '{}' split at {}.".format(clip_id, at)}
 
@@ -197,7 +204,11 @@ def _move(args: Job) -> Job:
     clip_id = str(_require(args, "clip_id", "move"))
     at = _as_float(_require(args, "at", "move"), "move", "at")
     track = str(args.get("track", "video"))
-    timeline = _get_timeline(project_id)
+    from project import store
+    from timeline.edits import TimelineProject
+
+    project = store.open_project(project_id)
+    timeline = TimelineProject.from_project(project)
     _, clip = timeline._find_clip(clip_id)
     if clip is None:
         raise ValueError(
@@ -207,6 +218,7 @@ def _move(args: Job) -> Job:
         return _dry_run_result("move", {"clip_id": clip_id, "track": track, "at": at},
                                "clip '{}' would move to '{}' at {}s".format(clip_id, track, at))
     timeline.move(clip_id, track, at)
+    store.save_project(timeline.to_project(project))
     return {"result": {"clip_id": clip_id, "track": track, "at": at},
             "note": "Clip '{}' moved.".format(clip_id)}
 
@@ -226,6 +238,13 @@ def _get_timeline_tool(args: Job) -> Job:
 def _render(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "render"))
     preset_name = str(args.get("preset", "shorts"))
+    from project import store
+
+    project = store.open_project(project_id)
+    if not any(track["clips"] for track in project["tracks"]):
+        raise ValueError(
+            "render: project '{}' has no clips; add a clip with add_clip first".format(project_id)
+        )
     from presets import platforms
 
     try:

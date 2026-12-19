@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 
 class TimelineProject:
     """A minimal editable timeline with video, audio, and overlay tracks."""
@@ -12,10 +14,57 @@ class TimelineProject:
         self.engine = engine
         self.edl_version = 0
         self._next_clip_number = 1
+        self._persisted = False
         self.tracks = [
             {"id": kind, "kind": kind, "clips": []}
             for kind in ("video", "audio", "overlay")
         ]
+
+    def add_track(self, track_id, kind):
+        for existing in self.tracks:
+            if existing["id"] == track_id:
+                raise ValueError("track id already exists: {!r}".format(track_id))
+        self.tracks.append({"id": track_id, "kind": kind, "clips": []})
+
+    @classmethod
+    def from_project(cls, project, engine=None):
+        instance = cls(width=1080, height=1920, engine=engine)
+        instance.edl_version = project["version"]
+        instance.tracks = []
+        for track_data in project["tracks"]:
+            track = {"id": track_data["track_id"], "kind": track_data["kind"], "clips": []}
+            for clip_data in track_data["clips"]:
+                track["clips"].append({
+                    "id": clip_data["clip_id"],
+                    "asset_id": clip_data["asset_ref"],
+                    "in_point": clip_data["src_in"],
+                    "out_point": clip_data["src_out"],
+                    "at": clip_data["tl_in"],
+                    "source_duration": None,
+                })
+            instance.tracks.append(track)
+        instance._persisted = True
+        return instance
+
+    def to_project(self, project):
+        new_tracks = []
+        for track in self.tracks:
+            new_clips = []
+            for clip in track["clips"]:
+                tl_out = clip["at"] + (clip["out_point"] - clip["in_point"])
+                new_clips.append({
+                    "clip_id": clip["id"],
+                    "asset_ref": clip["asset_id"],
+                    "src_in": clip["in_point"],
+                    "src_out": clip["out_point"],
+                    "tl_in": clip["at"],
+                    "tl_out": tl_out,
+                })
+                if clip["asset_id"] not in project["asset_refs"]:
+                    project["asset_refs"].append(clip["asset_id"])
+            new_tracks.append({"track_id": track["id"], "kind": track["kind"], "clips": new_clips})
+        project["tracks"] = new_tracks
+        return project
 
     def add_clip(self, track, asset_id, in_point, out_point, at):
         self._validate_range(in_point, out_point)
@@ -94,9 +143,49 @@ class TimelineProject:
             "edl_version": self.edl_version,
             "tracks": self.tracks,
         }
+        if self._persisted:
+            summary = self._readable_summary()
+        else:
+            lines = ["{}x{} edl v{}".format(self.width, self.height, self.edl_version)]
+            lines.extend("{}: {} clips".format(track["id"], len(track["clips"])) for track in self.tracks)
+            summary = "\n".join(lines)
+        return {"edl": edl, "summary": summary}
+
+    def _readable_summary(self):
+        def fmt(seconds):
+            total_ms = int(round(seconds * 1000))
+            minutes, ms = divmod(total_ms, 60_000)
+            secs, ms = divmod(ms, 1000)
+            return "{:02d}:{:02d}.{:03d}".format(minutes, secs, ms)
+
+        def asset_label(asset_ref):
+            if len(asset_ref) >= 8 and all(c in '0123456789abcdefABCDEF' for c in asset_ref[:8]):
+                return asset_ref[:8]
+            return Path(asset_ref).name
+
         lines = ["{}x{} edl v{}".format(self.width, self.height, self.edl_version)]
-        lines.extend("{}: {} clips".format(track["id"], len(track["clips"])) for track in self.tracks)
-        return {"edl": edl, "summary": "\n".join(lines)}
+        all_clips = []
+        for track in self.tracks:
+            for clip in track["clips"]:
+                tl_out = clip["at"] + (clip["out_point"] - clip["in_point"])
+                all_clips.append((track["id"], clip, tl_out))
+
+        for track_id, clip, tl_out in all_clips:
+            line = "{} | {} | src {}-{} | tl {}-{}".format(
+                track_id, asset_label(clip["asset_id"]),
+                fmt(clip["in_point"]), fmt(clip["out_point"]),
+                fmt(clip["at"]), fmt(tl_out),
+            )
+            for other_track_id, other_clip, other_tl_out in all_clips:
+                if other_track_id == track_id and other_clip is not clip:
+                    if clip["at"] < other_tl_out and other_clip["at"] < tl_out:
+                        line += " | OVERLAP"
+                        break
+            lines.append(line)
+
+        max_tl_out = max((tl_out for _, _, tl_out in all_clips), default=0.0)
+        lines.append("total {}".format(fmt(max_tl_out)))
+        return "\n".join(lines)
 
     def _find_track(self, track_id):
         for track in self.tracks:
