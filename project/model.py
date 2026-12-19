@@ -7,7 +7,9 @@ import json
 
 PROJECT_SCHEMA_VERSION = 1
 
-_PROJECT_KEYS = ("name", "preset", "version", "created_at", "tracks", "overlays", "asset_refs")
+RENDER_SETTING_KEYS = ("overlay", "duck", "loudness", "captions", "fit")
+
+_PROJECT_KEYS = ("name", "preset", "version", "created_at", "tracks", "overlays", "asset_refs", "schema_version", "render_settings")
 _TRACK_KEYS = ("track_id", "kind", "clips")
 _CLIP_KEYS = ("clip_id", "asset_ref", "src_in", "src_out", "tl_in", "tl_out")
 _OVERLAY_KEYS = ("overlay_id", "asset_ref", "in", "out", "transform")
@@ -38,6 +40,8 @@ def new_project(name: str, preset: str) -> dict:
         "tracks": [],
         "overlays": [],
         "asset_refs": [],
+        "schema_version": PROJECT_SCHEMA_VERSION,
+        "render_settings": {},
     }
 
 
@@ -63,9 +67,25 @@ def add_overlay(project: dict, overlay: dict) -> dict:
     return project
 
 
+def migrate_project(project: dict) -> dict:
+    """Migrate a legacy project dict to the current schema in place."""
+    if "schema_version" not in project:
+        project["schema_version"] = PROJECT_SCHEMA_VERSION
+    if "render_settings" not in project:
+        project["render_settings"] = {}
+    return project
+
+
 def validate_project(project: dict) -> None:
     """Raise ValueError if the project is structurally incomplete or has negative durations."""
     _require(project, _PROJECT_KEYS, "project")
+    if not isinstance(project["render_settings"], dict):
+        raise ValueError("render_settings must be a dict")
+    for key in project["render_settings"]:
+        if key not in RENDER_SETTING_KEYS:
+            raise ValueError(
+                "Unknown render_settings key: {}; allowed keys: overlay, duck, loudness, captions, fit".format(key)
+            )
     for track in project["tracks"]:
         _require(track, _TRACK_KEYS, "track")
         for clip in track["clips"]:

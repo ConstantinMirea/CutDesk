@@ -52,7 +52,7 @@ def create_project(name: str, preset: str, work_dir=None) -> dict:
 def open_project(name: str, work_dir=None) -> dict:
     current = _project_dir(name, work_dir) / "current.json"
     with current.open(encoding="utf-8") as project_file:
-        return json.load(project_file)
+        return model.migrate_project(json.load(project_file))
 
 
 def list_projects(work_dir=None) -> list[str]:
