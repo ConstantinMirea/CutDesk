@@ -30,11 +30,12 @@ def test_load_caption_style_placeholder_fallback(tmp_path):
     assert load_caption_style(tmp_path / "missing.json") is PUBLIC_PLACEHOLDER_STYLE
 
 
-def test_resolve_manifest_path_uses_config_local(tmp_path):
-    config = tmp_path / "config.local.json"
-    config.write_text('{"manifest_path": "brand/brand.json"}', encoding="utf-8")
+def test_resolve_manifest_path_uses_config_local_toml(tmp_path, _brand_manifest_config):
+    (tmp_path / "config.local.toml").write_text('brand_manifest = "brand/brand.json"\n', encoding="utf-8")
+    engine_config.reload()
     assert resolve_manifest_path(tmp_path) == tmp_path / "brand" / "brand.json"
-    config.unlink()
+    (tmp_path / "config.local.toml").unlink()
+    engine_config.reload()
     placeholder = resolve_manifest_path(tmp_path)
     assert placeholder.parts == ("brand-kits", "pc-flipper", "brand.json")
     assert ":" not in str(placeholder) and "//" not in str(placeholder)
@@ -58,6 +59,7 @@ def _brand_manifest_config(monkeypatch, tmp_path):
     original_local_config_path = engine_config.LOCAL_CONFIG_PATH
     monkeypatch.setattr(engine_config, "CONFIG_PATH", tmp_path / "config.toml")
     monkeypatch.setattr(engine_config, "LOCAL_CONFIG_PATH", tmp_path / "config.local.toml")
+    (tmp_path / "config.toml").write_text("", encoding="utf-8")
     try:
         yield tmp_path
     finally:
@@ -72,10 +74,12 @@ def test_resolve_manifest_path_prefers_toml_brand_manifest(tmp_path, _brand_mani
     assert resolve_manifest_path(tmp_path) == tmp_path / "brand" / "brand.json"
 
 
-def test_resolve_manifest_path_local_json_fallback_warns(tmp_path, _brand_manifest_config):
+def test_resolve_manifest_path_ignores_config_local_json(tmp_path, _brand_manifest_config):
+    # A1778: the legacy config.local.json source is gone; the placeholder wins.
     (tmp_path / "config.local.json").write_text('{"manifest_path": "brand/brand.json"}', encoding="utf-8")
-    with pytest.warns(DeprecationWarning, match="deprecated"):
-        assert resolve_manifest_path(tmp_path) == tmp_path / "brand" / "brand.json"
+    engine_config.reload()
+    placeholder = resolve_manifest_path(tmp_path)
+    assert placeholder.parts == ("brand-kits", "pc-flipper", "brand.json")
 
 
 def test_resolve_manifest_path_placeholder_without_any_config(tmp_path, _brand_manifest_config):
