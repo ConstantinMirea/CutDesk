@@ -50,12 +50,20 @@ def test_ffmpeg_version_parsed(monkeypatch):
 
 
 def test_load_config_defaults(tmp_path):
-    committed_config = Path(__file__).resolve().parents[1] / "config.toml"
+    # A1728: work_dir is machine-specific, so it is built from tmp_path here
+    # (a neutral placeholder under the temp dir) rather than a hardcoded
+    # drive-letter Dev path that the hygiene scan must never see in a tracked
+    # file. The committed config.toml intentionally carries no work_dir.
+    work_dir = tmp_path / "work"
     config_copy = tmp_path / "config.toml"
-    config_copy.write_bytes(committed_config.read_bytes())
+    config_copy.write_text(
+        '[server]\nport = 8003\nbind = "localhost"\nlan = false\n\n'
+        f'[paths]\nwork_dir = "{work_dir.as_posix()}"\n',
+        encoding="utf-8",
+    )
 
     config = ffmpeg.load_config(config_copy)
 
     assert config["server"]["port"] == 8003
     assert config["server"]["bind"] == "localhost"
-    assert config["paths"]["work_dir"] == "D:/Dev/cutdesk-work"
+    assert config["paths"]["work_dir"] == work_dir.as_posix()

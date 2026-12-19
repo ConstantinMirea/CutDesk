@@ -4,7 +4,10 @@ bind = "localhost"
 lan = false
 
 [paths]
-work_dir = "D:/Dev/cutdesk-work"
+# A1728: no machine-specific path here on purpose. Set work_dir in the
+# gitignored config.local.toml or via the CUTDESK_WORK_DIR environment
+# variable; engine.config.work_dir() falls back to %LOCALAPPDATA%\CutDesk\work
+# when neither is present.
 
 [whisper]
 model = "base"
