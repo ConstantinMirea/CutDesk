@@ -12,6 +12,7 @@ error message names what to fix.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Callable, Dict
 
 from cutdesk_mcp.tools_core import _dry, _dry_run_result, _require, _schema, _get_timeline
@@ -81,17 +82,70 @@ def _transcribe_caption(args: Job) -> Job:
     if _dry(args):
         return _dry_run_result("transcribe_caption", {"project_id": project_id},
                                "captions would be transcribed with word-level timestamps, then burned in")
-    # A1749 (review M2): resolve a real media file path, never pass the project id.
-    path = assets.resolve_project_media(project_id, asset_id=args.get("asset_id"),
-                                        track_kinds=("voice", "video"))
-    words = whisper_module.transcribe(path, whisper_module.DEFAULT_WHISPER_CONFIG)
-    from captions import burn as burn_module
+    # A1778: resolve a real media file path (first voice or video clip with an
+    # audio stream), never pass the project id. Errors name what to fix.
+    try:
+        path = assets.resolve_project_media(project_id, asset_id=args.get("asset_id"),
+                                            track_kinds=("voice", "video"), require_audio=True)
+    except ValueError as error:
+        return {"result": {"error": str(error)},
+                "note": "No audio stream in asset '{}'; add a voice or video clip with audio".format(project_id)}
 
-    filter_graph = burn_module.build_burn_filter_graph(burn_module.load_caption_style())
-    return {"result": {"project_id": project_id, "word_count": len(words), "words": words,
-                       "burn_filter": filter_graph,
-                       "exports": ["srt", "vtt"]},
-            "note": "Transcribed {} word(s) for project '{}'; burn-in filter built.".format(len(words), project_id)}
+    # A1778: the transcription runs as an asynchronous GPU job; the MCP call
+    # never blocks on whisper. Model/device/compute_type come from engine.config.
+    from jobqueue import jobs as jobs_module
+
+    config = whisper_module.resolve_whisper_config()
+    # The transcript file is named after the project (validated single path
+    # component); a full media path would not survive the transcripts/ join.
+    asset_id = str(args.get("asset_id") or project_id)
+
+    def _run_transcription() -> dict:
+        from captions import burn as burn_module
+        from project import store
+
+        words = whisper_module.transcribe(path, config)
+        project_dir = None
+        try:
+            project_dir = store._project_dir(project_id, None)  # noqa: SLF001 - internal helper
+        except Exception:
+            project_dir = None
+        transcript = whisper_module.write_transcript(project_dir, asset_id, words, [])
+        style = burn_module.load_caption_style()
+        font_path = str(style.get("font", ""))
+        font_present = bool(font_path) and Path(font_path).is_file()
+        ass_path = None
+        if project_dir is not None:
+            ass_dir = project_dir / "captions"
+            ass_dir.mkdir(parents=True, exist_ok=True)
+            ass_path = ass_dir / f"{asset_id}.ass"
+            burn_module.build_ass(words, style, output_path=ass_path)
+        else:
+            burn_module.build_ass(words, style)
+
+        project = store.open_project(project_id)
+        render_settings = project.setdefault("render_settings", {})
+        render_settings["captions"] = {"transcript": transcript,
+                                       "ass_path": str(ass_path) if ass_path else None,
+                                       "style": style}
+        store.save_project(project)
+
+        note = "Transcribed {} word(s) for project '{}'; timed captions queued.".format(
+            len(words), project_id)
+        if not font_present:
+            note += " Font missing; placeholder style used."
+        return {"word_count": len(words), "words": words, "note": note}
+
+    try:
+        job_id = jobs_module.submit(_run_transcription, needs_gpu=True)
+    except Exception as error:  # queue refused the job (e.g. no GPU backend)
+        return {"result": {"project_id": project_id, "asset_id": asset_id, "status": "queued",
+                           "error": str(error)},
+                "note": "GPU unavailable; transcription job stays queued"}
+
+    return {"result": {"project_id": project_id, "asset_id": asset_id, "job_id": job_id,
+                       "status": "queued"},
+            "note": "Transcription queued for project '{}'; poll get_job with job_id '{}'.".format(project_id, job_id)}
 
 
 # ---------------------------------------------------------------------------

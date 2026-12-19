@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import tomllib
 from typing import Any
 
 
 DEFAULT_WHISPER_CONFIG = {"model_name": "medium", "device": "cuda"}
+PUNCTUATION = ",.!?;:"
 
 
 def load_whisper_config(config_path: str | Path) -> dict[str, str]:
@@ -24,16 +26,52 @@ def load_whisper_config(config_path: str | Path) -> dict[str, str]:
     }
 
 
-def transcribe(audio_path: str | Path, config: dict[str, str]) -> list[dict[str, str | float]]:
+def _cuda_available() -> bool:
+    """True when faster-whisper's CUDA runtime is usable on this machine."""
+    try:
+        import ctranslate2
+
+        return int(ctranslate2.cuda_get_device_count()) > 0
+    except Exception:
+        return False
+
+
+def resolve_whisper_config() -> dict[str, Any]:
+    """Whisper settings from engine.config (model, device, compute_type) plus allow_cpu."""
+    from engine import config as engine_config
+
+    settings = dict(engine_config.whisper())
+    settings["allow_cpu"] = bool(engine_config.get_config().get("whisper", {}).get("allow_cpu", True))
+    return settings
+
+
+def transcribe(audio_path: str | Path, config: dict[str, Any]) -> list[dict[str, str | float]]:
     """Transcribe *audio_path* locally and return its timestamped words."""
     from faster_whisper import WhisperModel
 
-    model = WhisperModel(config["model_name"], device=config["device"])
+    model_name = str(config.get("model") or config.get("model_name") or DEFAULT_WHISPER_CONFIG["model_name"])
+    device = str(config.get("device") or DEFAULT_WHISPER_CONFIG["device"])
+    compute_type = config.get("compute_type")
+    kwargs: dict[str, Any] = {"device": device}
+    if compute_type is not None:
+        kwargs["compute_type"] = compute_type
+
+    if device.startswith("cuda") and not _cuda_available():
+        if not bool(config.get("allow_cpu", True)):
+            raise RuntimeError(
+                'CUDA device unavailable for Whisper; set [whisper] device = "cpu" '
+                'or allow_cpu = true in config.local.toml'
+            )
+        # No CUDA device on this machine: retry on the CPU with int8.
+        kwargs = {"device": "cpu", "compute_type": "int8"}
+
+    model = WhisperModel(model_name, **kwargs)
     segments, _info = model.transcribe(str(audio_path), word_timestamps=True)
     words: list[dict[str, str | float]] = []
     for segment in segments:
         for word in segment.words or []:
-            words.append({"text": str(word.word), "start": float(word.start), "end": float(word.end)})
+            words.append({"text": str(word.word), "start": float(word.start), "end": float(word.end),
+                          "prob": float(getattr(word, "probability", 1.0) or 1.0)})
     return sorted(words, key=lambda word: float(word["start"]))
 
 
@@ -58,10 +96,92 @@ def _cue_lines(words: list[dict[str, Any]], separator: str) -> list[str]:
 
 
 def export_srt(words: list[dict[str, Any]], path: str | Path) -> None:
-    """Write one uppercased word per classic SRT cue."""
-    Path(path).write_text("\n".join(_cue_lines(words, ",")), encoding="utf-8")
+    """Write phrase cues (grouped words) to a classic SRT file; one word stays one cue."""
+    Path(path).write_text("\n".join(_cue_lines(group_cues(words), ",")), encoding="utf-8")
 
 
 def export_vtt(words: list[dict[str, Any]], path: str | Path) -> None:
-    """Write one uppercased word per WebVTT cue."""
-    Path(path).write_text("WEBVTT\n\n" + "\n".join(_cue_lines(words, ".")), encoding="utf-8")
+    """Write phrase cues (grouped words) to a WebVTT file; one word stays one cue."""
+    Path(path).write_text("WEBVTT\n\n" + "\n".join(_cue_lines(group_cues(words), ".")), encoding="utf-8")
+
+
+def group_cues(words: list[dict[str, Any]], uppercase: bool = True, max_gap: float = 0.6,
+                max_chars: int = 32, max_lines: int = 2) -> list[dict[str, Any]]:
+    """Group word dicts into phrase cues: max 2 lines, ~32 chars per line.
+
+    A cue breaks on punctuation at the end of a word, on a gap of more than
+    *max_gap* seconds between two words, when the line would exceed
+    *max_chars* characters and when *max_lines* lines are already open.
+    Each cue carries text, start, end and lines.
+    """
+    cues: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    prev_end: float | None = None
+
+    def close_cue() -> None:
+        nonlocal current
+        current = None
+
+    for word in words or []:
+        text = str(word["text"]).strip()
+        if not text:
+            continue
+        start = float(word["start"])
+        end = float(word["end"])
+
+        # Start a new cue on a punctuation break, a gap > max_gap or when the
+        # open cue is already at its maximum number of lines.
+        break_here = False
+        if current is not None:
+            if prev_end is not None and start - prev_end > max_gap:
+                break_here = True
+            elif len(current["lines"]) >= max_lines:
+                break_here = True
+
+        if break_here:
+            close_cue()
+
+        if current is None:
+            current = {"text": "", "start": start, "end": end, "lines": []}
+            cues.append(current)
+        current["end"] = max(current["end"], end)
+
+        lines = current["lines"]
+        if lines and len(lines[-1]) + 1 + len(text) > max_chars:
+            # The next word cannot fit on the current line: open a second line.
+            lines.append(text)
+        else:
+            lines.append(text)
+
+        if text and text[-1] in PUNCTUATION:
+            # Punctuation ends the cue; the next word opens a fresh one.
+            close_cue()
+
+        prev_end = end
+
+    for cue in cues:
+        joined = " ".join(cue["lines"]).strip()
+        cue["text"] = joined.upper() if uppercase else joined
+    return cues
+
+
+def write_transcript(project_dir: str | Path | None, asset_id: str, words: list[dict[str, Any]],
+                     segments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Write <project_dir>/transcripts/<asset_id>.json (words with prob) plus .srt and .vtt."""
+    root = Path(str(project_dir))
+    folder = root / "transcripts"
+    folder.mkdir(parents=True, exist_ok=True)
+
+    payload = {
+        "asset_id": str(asset_id),
+        "words": [{"text": str(word["text"]), "start": float(word["start"]),
+                   "end": float(word["end"]), "prob": float(word.get("prob", 1.0))}
+                  for word in words or []],
+        "segments": segments or [],
+    }
+    json_path = folder / f"{asset_id}.json"
+    json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    export_srt(words, folder / f"{asset_id}.srt")
+    export_vtt(words, folder / f"{asset_id}.vtt")
+    return payload
