@@ -16,6 +16,11 @@ from typing import Any, Callable, Dict
 Job = Dict[str, Any]
 Handler = Callable[[Job], Job]
 
+#: The shared in-memory timeline cache, keyed by project id. mcp.tools imports
+#: this name, so it must stay exported: the aggregator and its tests assert that
+#: both module attributes are the very same dict.
+_TIMELINES: Dict[str, Any] = {}
+
 
 def _require(args: Job, key: str, tool: str) -> Any:
     """Return args[key] or raise a message naming the missing input."""
@@ -100,19 +105,46 @@ def _list_projects(args: Job) -> Job:
 
 def _import_asset(args: Job) -> Job:
     path = str(_require(args, "path", "import_asset"))
-    from engine import probe
+    measure_loudness = bool(args.get("measure_loudness", False))
+    from project import assets
 
-    meta = probe.probe_asset(path)
+    if _dry(args):
+        # The allow-list is still validated on a dry run; nothing is written.
+        assets.check_allowed_path(path)
+        return _dry_run_result("import_asset", {"path": path, "measure_loudness": measure_loudness},
+                               "asset '<path>' would be imported and registered in the asset index")
+    entry = assets.register_asset(path, measure_loudness=measure_loudness, imported_by="mcp")
+    probe = entry.get("probe", {})
     result = {
-        "asset_id": meta["sha256"],
-        "duration": meta["duration"],
-        "fps": meta["fps"],
-        "resolution": "{}x{}".format(meta["width"], meta["height"]),
-        "codecs": {"video": meta["video_codec"], "audio": meta["audio_codec"]},
-        "audio_channels": meta["audio_channels"],
-        "sha256": meta["sha256"],
+        "asset_id": entry["asset_id"],
+        "path": entry.get("path"),
+        "duration": probe.get("duration"),
+        "fps": probe.get("fps"),
+        "resolution": "{}x{}".format(probe.get("width"), probe.get("height")),
+        "codecs": {"video": probe.get("video_codec"), "audio": probe.get("audio_codec")},
+        "audio_channels": probe.get("audio_channels"),
+        "sha256": probe.get("sha256"),
     }
-    return {"result": result, "note": "Imported asset {}.".format(result["asset_id"][:12])}
+    if "loudness" in entry:
+        result["loudness"] = entry["loudness"]
+    return {"result": result, "note": "Imported asset {}.".format(entry["asset_id"][:12])}
+
+
+def _list_assets(args: Job) -> Job:
+    filter_text = str(args.get("filter", ""))
+    from project import assets
+
+    entries = assets.list_assets(filter=filter_text)
+    return {"result": {"assets": entries, "count": len(entries)},
+            "note": "Found {} registered asset(s).".format(len(entries))}
+
+
+def _get_asset_info(args: Job) -> Job:
+    asset_id = str(_require(args, "asset_id", "get_asset_info"))
+    from project import assets
+
+    entry = assets.get_asset_info(asset_id)
+    return {"result": entry, "note": "Asset '{}' info returned.".format(asset_id)}
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +354,15 @@ def register(registry) -> None:
                  _schema({}, []), _list_projects)
     registry.add("import_asset",
                  "Import a media file and register it as a timeline asset.",
-                 _schema({"path": {"type": "string"}}, ["path"]), _import_asset)
+                 _schema({"path": {"type": "string"},
+                         "measure_loudness": {"type": "boolean", "default": False}},
+                        ["path"]), _import_asset, write=True)
+    registry.add("list_assets",
+                 "List the assets registered in the asset index.",
+                 _schema({"filter": {"type": "string", "default": ""}}, []), _list_assets)
+    registry.add("get_asset_info",
+                 "Return the full registry entry for one asset id.",
+                 _schema({"asset_id": {"type": "string"}}, ["asset_id"]), _get_asset_info)
     registry.add("add_clip",
                  "Add a clip from an imported asset to a project timeline track.",
                  _schema({"project_id": {"type": "string"}, "track": {"type": "string"},

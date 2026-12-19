@@ -57,13 +57,17 @@ def _duck_music(args: Job) -> Job:
 def _loudness(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "loudness"))
     from audio import loudness as loudness_module
+    from project import assets
 
     if _dry(args):
         return _dry_run_result("loudness", {"project_id": project_id,
                                             "target": "loudnorm=I=-14:TP=-1"},
                                "audio would be normalised to -14 LUFS integrated / -1 dBTP true peak")
-    report = loudness_module.measure_loudness(project_id)
-    return {"result": {"project_id": project_id,
+    # A1749 (review M2): resolve a real media file path, never pass the project id.
+    path = assets.resolve_project_media(project_id, asset_id=args.get("asset_id"),
+                                        track_kinds=("voice", "audio"), require_audio=True)
+    report = loudness_module.measure_loudness(path)
+    return {"result": {"project_id": project_id, "path": path,
                        "target_integrated_lufs": -14.0, "target_true_peak_dbtp": -1.0,
                        "filter": loudness_module.loudnorm_filter(), "measurement": report},
             "note": "Loudness measured for project '{}'.".format(project_id)}
@@ -72,11 +76,15 @@ def _loudness(args: Job) -> Job:
 def _transcribe_caption(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "transcribe_caption"))
     from captions import whisper as whisper_module
+    from project import assets
 
     if _dry(args):
         return _dry_run_result("transcribe_caption", {"project_id": project_id},
                                "captions would be transcribed with word-level timestamps, then burned in")
-    words = whisper_module.transcribe(project_id, whisper_module.DEFAULT_WHISPER_CONFIG)
+    # A1749 (review M2): resolve a real media file path, never pass the project id.
+    path = assets.resolve_project_media(project_id, asset_id=args.get("asset_id"),
+                                        track_kinds=("voice", "video"))
+    words = whisper_module.transcribe(path, whisper_module.DEFAULT_WHISPER_CONFIG)
     from captions import burn as burn_module
 
     filter_graph = burn_module.build_burn_filter_graph(burn_module.load_caption_style())
@@ -104,8 +112,12 @@ def register(registry) -> None:
                  _schema({"project_id": {"type": "string"}}, ["project_id"]), _duck_music, write=True)
     registry.add("loudness",
                  "Measure a project's loudness and build its loudnorm filter.",
-                 _schema({"project_id": {"type": "string"}}, ["project_id"]), _loudness, write=True)
+                 _schema({"project_id": {"type": "string"},
+                         "asset_id": {"type": "string", "default": ""}},
+                        ["project_id"]), _loudness, write=True)
     registry.add("transcribe_caption",
                  "Transcribe a project's speech and build the caption burn-in filter.",
-                 _schema({"project_id": {"type": "string"}}, ["project_id"]),
+                 _schema({"project_id": {"type": "string"},
+                         "asset_id": {"type": "string", "default": ""}},
+                        ["project_id"]),
                  _transcribe_caption, write=True)
