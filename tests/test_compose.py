@@ -95,6 +95,11 @@ def isolated_config(monkeypatch, tmp_path):
     monkeypatch.setattr(engine_config, "CONFIG_PATH", tmp_path / "config.toml")
     monkeypatch.setattr(engine_config, "LOCAL_CONFIG_PATH", tmp_path / "config.local.toml")
     monkeypatch.setenv("CUTDESK_WORK_DIR", str(tmp_path / "work"))
+    # A1826 (test isolation): visual.overlay.load_brand_manifest reads
+    # <repo>/config.local.toml directly (not engine_config.LOCAL_CONFIG_PATH),
+    # so an operator brand_manifest there added a logo -i input to every plan
+    # built under this fixture. The tmp config has no brand manifest.
+    monkeypatch.setattr(compose, "load_brand_manifest", lambda *args, **kwargs: None)
     engine_config.reload()
     yield
     # A1810: monkeypatch already restored the paths; leave the genuine

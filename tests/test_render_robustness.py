@@ -91,6 +91,12 @@ def nvenc_preferred_config(monkeypatch, tmp_path):
     monkeypatch.setattr(engine_config, "LOCAL_CONFIG_PATH", tmp_path / "config.local.toml")
     monkeypatch.delenv("CUTDESK_WORK_DIR", raising=False)
     monkeypatch.delenv("CUTDESK_MCP_TOKEN", raising=False)
+    # A1826 (test isolation): visual.overlay.load_brand_manifest reads
+    # <repo>/config.local.toml directly (not engine_config.LOCAL_CONFIG_PATH),
+    # so an operator brand_manifest there added a logo -i input to the render
+    # argv. The tmp config has no brand manifest; patch the compose module
+    # render actually uses.
+    monkeypatch.setattr(render_module.compose, "load_brand_manifest", lambda *args, **kwargs: None)
     engine_config.reload()
     yield
     engine_config.reload()

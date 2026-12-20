@@ -115,6 +115,23 @@ def _load_index(index_file: Path) -> Dict[str, dict]:
     return raw
 
 
+def registry_path(work_dir=None) -> Path:
+    """Path of ``<work_dir>/assets/index.json`` (never creates the folder)."""
+    root = Path(str(config.work_dir() if work_dir is None else work_dir)).resolve()
+    return root / "assets" / "index.json"
+
+
+def load_registry(work_dir=None) -> Dict[str, dict]:
+    """A1826: return the asset registry {asset_id: entry} for *work_dir*.
+
+    The render path uses this to resolve a project's clip ``asset_ref`` ids:
+    project JSON only stores the ids, the registry is the source of truth for
+    each asset's path and probe. A missing index is an empty registry; the
+    folder is not created (rendering never writes the registry).
+    """
+    return _load_index(registry_path(work_dir))
+
+
 def _save_index(index: Dict[str, dict], index_file: Path) -> None:
     """Atomic write: index.json.tmp in the same folder, then os.replace onto it."""
     temporary = index_file.with_name(index_file.name + ".tmp")

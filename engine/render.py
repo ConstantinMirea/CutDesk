@@ -153,7 +153,13 @@ def render(project: dict, preset: Preset) -> str:
     # fail, the job fails with both stderr texts logged.
     requested_codec = str(preset.video_codec)
     fallback_codec = "libx264" if requested_codec.endswith("_nvenc") else None
-    inputs = _input_files(project)
+    # A1826: project JSON only stores clip asset_ref ids; the asset registry
+    # (<work_dir>/assets/index.json) is loaded here and merged under any
+    # explicit project["assets"], so the live render path resolves imported
+    # assets. The same mapping feeds the plan, the loudness pass media lookup,
+    # the input-file guard and the manifest's input_assets.
+    render_assets = _resolve_render_assets(project)
+    inputs = _input_files(render_assets)
     fallback_used = False
 
     def _mark_fallback():
@@ -175,7 +181,8 @@ def render(project: dict, preset: Preset) -> str:
         # A1781 STEPS 3: a clip-less project fails loudly with compose's
         # ValueError('project has no clips to render'); there is no fallback
         # command path any more (the bare scale= stretch is gone for good).
-        plan = compose.build_render_plan(project, preset, project.get("assets") or {})
+        _require_registered_refs(project, render_assets)
+        plan = compose.build_render_plan(project, preset, render_assets)
         # The compose plan's -c:v comes from the [encoder] table; override it
         # with the preset's codec so the NVENC preference stays the primary.
         primary = _retarget(plan, requested_codec, output_path)
@@ -185,7 +192,7 @@ def render(project: dict, preset: Preset) -> str:
         measured: dict = {}
         if primary:
             media = next(
-                (str(Path(str(entry.get("path")))) for entry in (project.get("assets") or {}).values()
+                (str(Path(str(entry.get("path")))) for entry in render_assets.values()
                  if isinstance(entry, dict) and entry.get("path")),
                 None,
             )
@@ -223,16 +230,92 @@ def render(project: dict, preset: Preset) -> str:
         if video_codec != requested_codec:
             result["video_codec"] = video_codec
             result["requested_video_codec"] = requested_codec
-        _write_render_manifest(project, preset, output_path, primary, video_codec, result, measured)
+        _write_render_manifest(project, preset, output_path, primary, video_codec, result, measured,
+                               render_assets)
         return result
 
     return jobs.submit(work)
 
 
-def _input_files(project: dict) -> list[Path]:
-    """Source media paths referenced by the project's assets (best effort)."""
+def _is_hex64(ref: str) -> bool:
+    return len(ref) == 64 and all(char in "0123456789abcdefABCDEF" for char in ref)
+
+
+def _clip_refs(project: dict) -> list[tuple[str, str]]:
+    """(clip_id, asset ref) for every clip, in track then clip order."""
+    refs: list[tuple[str, str]] = []
+    for track in project.get("tracks", []) or []:
+        if not isinstance(track, dict):
+            continue
+        for clip in track.get("clips", []) or []:
+            if not isinstance(clip, dict):
+                continue
+            ref = str(clip.get("asset_ref") or clip.get("asset_id") or "")
+            if ref:
+                refs.append((str(clip.get("clip_id", "?")), ref))
+    return refs
+
+
+def _registry_work_dir(project: dict):
+    """The work dir whose asset registry backs *project* (None -> config)."""
+    return project.get("work_dir") or None
+
+
+def _load_asset_registry(project: dict) -> dict:
+    """Load the asset registry for *project*'s work dir (A1826)."""
+    from project import assets as asset_registry
+
+    return asset_registry.load_registry(_registry_work_dir(project))
+
+
+def _resolve_render_assets(project: dict) -> dict:
+    """Return the {asset_id: entry} mapping used for every render lookup.
+
+    Explicit ``project["assets"]`` entries are kept as given (and first, so
+    their order is unchanged); every clip asset_ref they do not cover is
+    filled in from the asset registry. Only assets referenced by clips are
+    taken from the registry, so unrelated registered files are never
+    re-hashed by compose's asset verification. Registry entries get a
+    top-level ``sha256`` (the registry keeps it under ``probe``) so the
+    manifest's input_assets records it.
+    """
+    resolved = compose._resolve_assets(project.get("assets") or {})
+    missing = [ref for _, ref in _clip_refs(project) if ref not in resolved]
+    if not missing:
+        return resolved
+    registry = _load_asset_registry(project) or {}
+    for ref in missing:
+        entry = registry.get(ref)
+        if not isinstance(entry, dict) or ref in resolved:
+            continue
+        entry = dict(entry)
+        probe = entry.get("probe") if isinstance(entry.get("probe"), dict) else {}
+        entry.setdefault("sha256", str(probe.get("sha256") or ref))
+        resolved[ref] = entry
+    return resolved
+
+
+def _require_registered_refs(project: dict, render_assets: dict) -> None:
+    """Fail clearly when a clip's 64-hex asset id is absent from the registry.
+
+    Non-hex refs are legacy relative media paths and are left to compose's
+    path resolution, as before.
+    """
+    for clip_id, ref in _clip_refs(project):
+        if _is_hex64(ref) and ref not in render_assets:
+            from project import assets as asset_registry
+
+            index_file = asset_registry.registry_path(_registry_work_dir(project))
+            raise ValueError(
+                f"clip '{clip_id}' references asset_ref '{ref}' which is not registered "
+                f"in the assets mapping (asset registry {index_file}); import the asset first"
+            )
+
+
+def _input_files(render_assets: dict) -> list[Path]:
+    """Source media paths referenced by the resolved render assets (best effort)."""
     paths: list[Path] = []
-    for entry in (project.get("assets") or {}).values():
+    for entry in (render_assets or {}).values():
         if isinstance(entry, dict) and entry.get("path"):
             paths.append(Path(str(entry["path"])))
         elif isinstance(entry, (str, Path)):
@@ -241,7 +324,8 @@ def _input_files(project: dict) -> list[Path]:
 
 
 def _write_render_manifest(project: dict, preset: Preset, output_path: Path, argv: list[str],
-                           video_codec: str, result: dict, measured: dict) -> None:
+                           video_codec: str, result: dict, measured: dict,
+                           render_assets: dict | None = None) -> None:
     """Write the <output>.render.json sidecar (project, argv, encoder, loudness)."""
     try:
         project_sha = hashlib.sha256(
@@ -255,7 +339,8 @@ def _write_render_manifest(project: dict, preset: Preset, output_path: Path, arg
         "project_sha256": project_sha,
         "input_assets": {
             str(key): str(entry.get("sha256", "")) if isinstance(entry, dict) else ""
-            for key, entry in (project.get("assets") or {}).items()
+            for key, entry in (render_assets if render_assets is not None
+                               else (project.get("assets") or {})).items()
         },
         "argv": list(argv),
         "ffmpeg_version": str(result.get("encoder_version", "")),
