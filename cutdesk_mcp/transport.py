@@ -101,6 +101,12 @@ def _handle_request(message: Dict[str, Any], sessions: Dict[str, Any]) -> Option
             arguments["dry_run"] = False
         try:
             result = handler(arguments)
+        except FileExistsError as error:
+            return {"jsonrpc": "2.0", "id": request_id,
+                    "result": {"content": [{"type": "text", "text": str(error)}], "isError": True}}
+        except FileNotFoundError as error:
+            return {"jsonrpc": "2.0", "id": request_id,
+                    "result": {"content": [{"type": "text", "text": str(error)}], "isError": True}}
         except ValueError as error:
             return {"jsonrpc": "2.0", "id": request_id,
                     "result": {"content": [{"type": "text", "text": str(error)}], "isError": True}}

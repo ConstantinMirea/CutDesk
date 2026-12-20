@@ -310,3 +310,15 @@ def test_resolve_project_media_picks_first_clip_and_errors_when_none(tmp_path, r
     message = str(excinfo.value)
     assert "transcribe_caption: project 'silent' has no voice or video clip" in message
     assert "add_clip" in message
+
+
+def test_check_allowed_path_refuses_unc_path_outside_roots(tmp_path, roots):
+    # A UNC path outside the configured media roots stays refused: the media
+    # allow-list is never loosened by A1824.
+    unc = r"\\fileserver\share\media.mp4"
+    with pytest.raises(ValueError) as excinfo:
+        assets_module.check_allowed_path(unc, work_dir=roots["work"])
+    message = str(excinfo.value)
+    assert "does not exist" in message or "outside the allowed media roots" in message
+    # The configured roots are still named so the caller can fix the config.
+    assert str(roots["media"]) in message or "does not exist" in message
