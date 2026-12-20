@@ -324,3 +324,58 @@ def test_gpu_codec_path_requires_lease(monkeypatch, tmp_path, nvenc_preferred_co
     if job.status == "failed":
         # The loud lease warning names the failing acquisition.
         assert "GPU lock busy" in joined
+
+
+def test_render_plan_forces_48000_and_whitelist_protocol(monkeypatch, tmp_path):
+    captured = []
+    def fake_ffmpeg(command, progress_callback, cancel_callback):
+        captured.append(list(command))
+        Path(command[-1]).write_bytes(b"payload")
+        return {"encoder_version": "ffmpeg"}
+    monkeypatch.setattr(render_module, "run_ffmpeg", fake_ffmpeg)
+    job_id = render_module.render(make_registered_project(tmp_path, "ar48000"), get_preset("shorts"))
+    assert _wait_for_terminal(job_id).status == "done"
+    argv = captured[-1]
+    graph = argv[argv.index("-filter_complex") + 1]
+    assert "aresample=48000" in graph
+    assert argv[argv.index("-ar") + 1] == "48000"
+    assert "-async" in argv
+    for index, item in enumerate(argv):
+        if item == "-i":
+            assert argv[index - 2:index] == ["-protocol_whitelist", "file"]
+
+
+def test_render_ducked_voice_music_keeps_audio_only_out_of_video(monkeypatch, tmp_path):
+    import hashlib
+    def asset(name, audio=True):
+        path = tmp_path / name
+        path.write_bytes(b"bytes-" + name.encode())
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        return digest, {digest: {"path": str(path), "sha256": digest,
+                                  "probe": {"duration": 2.0, "width": 1920 if name.endswith(".mp4") else None,
+                                            "height": 1080 if name.endswith(".mp4") else None,
+                                            "audio_codec": "aac" if audio else None, "audio_channels": 2}}}
+    v_digest, assets = asset("v.mp4")
+    w_digest, voice_assets = asset("v.wav")
+    m_digest, music_assets = asset("m.wav")
+    assets.update(voice_assets); assets.update(music_assets)
+    def clip(cid, ref):
+        return {"clip_id": cid, "asset_ref": ref, "src_in": 0.0, "src_out": 2.0, "tl_in": 0.0, "tl_out": 2.0}
+    project = {"name": "ducked", "work_dir": str(tmp_path),
+               "tracks": [{"track_id": "v0", "kind": "video", "clips": [clip("c1", v_digest)]},
+                          {"track_id": "voice", "kind": "voice", "clips": [clip("c2", w_digest)]},
+                          {"track_id": "music", "kind": "music", "clips": [clip("c3", m_digest)]}],
+               "assets": assets,
+               "render_settings": {"duck": {"threshold_db": -20, "ratio": 6, "attack_ms": 10, "release_ms": 100}}}
+    captured = []
+    def fake_ffmpeg(command, progress_callback, cancel_callback):
+        captured.append(list(command))
+        Path(command[-1]).write_bytes(b"payload")
+        return {"encoder_version": "ffmpeg"}
+    monkeypatch.setattr(render_module, "run_ffmpeg", fake_ffmpeg)
+    job_id = render_module.render(project, get_preset("shorts"))
+    assert _wait_for_terminal(job_id).status == "done"
+    graph = _filtergraph_of(captured[-1])
+    assert "sidechaincompress" in graph
+    assert "[1:v]" not in graph and "[2:v]" not in graph
+    assert captured[-1][captured[-1].index("-ar") + 1] == "48000"

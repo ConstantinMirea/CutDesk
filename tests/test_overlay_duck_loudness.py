@@ -187,3 +187,20 @@ def test_placeholder_logo():
     logo = Path(__file__).parent / "fixtures" / "placeholder-logo.png"
     assert logo.exists()
     assert logo.read_bytes().startswith(b"\x89PNG")
+
+
+def test_duck_amount_maps_to_ratio_when_ratio_absent():
+    assert "ratio=9" in build_duck_filter("[0:a]", "[1:a]", amount=9)
+    assert "ratio=6" in build_duck_filter("[0:a]", "[1:a]", ratio=6, amount=9)
+
+
+def test_duck_custom_speech_music_buses():
+    fragment = build_duck_filter("[speech_0]", "[music_0]", threshold_db=-20, ratio=6,
+                                 attack_ms=10, release_ms=100)
+    assert fragment == (
+        "[speech_0]asplit[v1][vsc];[music_0][vsc]sidechaincompress="
+        "threshold=0.1:ratio=6:attack=10:release=100[mduck];"
+        "[v1][mduck]amix=inputs=2:normalize=0[ducked]"
+    )
+    assert build_duck_filter("[speech_0]", "[music_0]") == build_duck_filter(
+        "[speech_0]", "[music_0]", **DEFAULT_DUCK)

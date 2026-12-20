@@ -2,7 +2,18 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
+
+_CLIP_ID_SUFFIX = re.compile(r"^clip-(\d+)$")
+
+
+def _clip_id_number(clip_id):
+    """Return the numeric suffix of a ``clip-N`` id, else None (A1823)."""
+    if not isinstance(clip_id, str):
+        return None
+    match = _CLIP_ID_SUFFIX.match(clip_id)
+    return int(match.group(1)) if match else None
 
 
 class TimelineProject:
@@ -14,6 +25,7 @@ class TimelineProject:
         self.engine = engine
         self.edl_version = 0
         self._next_clip_number = 1
+        self._existing_clip_ids = set()
         self._persisted = False
         self.tracks = [
             {"id": kind, "kind": kind, "clips": []}
@@ -31,11 +43,18 @@ class TimelineProject:
         instance = cls(width=1080, height=1920, engine=engine)
         instance.edl_version = project["version"]
         instance.tracks = []
+        highest_number = 0
+        existing_ids = set()
         for track_data in project["tracks"]:
             track = {"id": track_data["track_id"], "kind": track_data["kind"], "clips": []}
             for clip_data in track_data["clips"]:
+                clip_id = clip_data["clip_id"]
+                existing_ids.add(clip_id)
+                number = _clip_id_number(clip_id)
+                if number is not None:
+                    highest_number = max(highest_number, number)
                 track["clips"].append({
-                    "id": clip_data["clip_id"],
+                    "id": clip_id,
                     "asset_id": clip_data["asset_ref"],
                     "in_point": clip_data["src_in"],
                     "out_point": clip_data["src_out"],
@@ -43,6 +62,19 @@ class TimelineProject:
                     "source_duration": None,
                 })
             instance.tracks.append(track)
+        # A1823: never reset the counter to 1 after a reload. A persisted
+        # counter names the next id to mint (clip-N -> id clip-N), and the
+        # counter is otherwise placed one past the highest numeric clip-N
+        # suffix found on any track, so new ids never collide with existing
+        # ones (duplicate ids in the saved project do not raise).
+        persisted_counter = project.get("next_clip_number")
+        if isinstance(persisted_counter, str):
+            match = _CLIP_ID_SUFFIX.match(persisted_counter.strip())
+            persisted_counter = int(match.group(1)) if match else None
+        if isinstance(persisted_counter, bool) or not isinstance(persisted_counter, (int, float)):
+            persisted_counter = 0
+        instance._next_clip_number = max(highest_number + 1, int(persisted_counter), 1)
+        instance._existing_clip_ids = existing_ids
         instance._persisted = True
         return instance
 
@@ -74,7 +106,7 @@ class TimelineProject:
         if target_track is None:
             raise ValueError("unknown track id: {!r}".format(track))
         clip = {
-            "id": "clip-{}".format(self._next_clip_number),
+            "id": self._unique_clip_id(),
             "asset_id": asset_id,
             "in_point": float(in_point),
             "out_point": float(out_point),
@@ -82,7 +114,6 @@ class TimelineProject:
             "source_duration": self.engine.probe(asset_id) if self.engine is not None else None,
         }
         target_track["clips"].append(clip)
-        self._next_clip_number += 1
         self.edl_version += 1
         return clip["id"]
 
@@ -109,7 +140,7 @@ class TimelineProject:
         original_out = clip["out_point"]
         clip["out_point"] = clip["in_point"] + offset
         second_clip = {
-            "id": "clip-{}".format(self._next_clip_number),
+            "id": self._unique_clip_id(),
             "asset_id": clip["asset_id"],
             "in_point": clip["in_point"] + offset,
             "out_point": original_out,
@@ -118,7 +149,6 @@ class TimelineProject:
         }
         clips = track["clips"]
         clips.insert(clips.index(clip) + 1, second_clip)
-        self._next_clip_number += 1
         self.edl_version += 1
         return second_clip["id"]
 
@@ -186,6 +216,20 @@ class TimelineProject:
         max_tl_out = max((tl_out for _, _, tl_out in all_clips), default=0.0)
         lines.append("total {}".format(fmt(max_tl_out)))
         return "\n".join(lines)
+
+    def _unique_clip_id(self):
+        """A clip id that collides with no existing id on any track (A1823).
+
+        The counter normally advances by one per clip; when the saved project
+        already carries duplicate ids or a counter that is behind the loaded
+        clips, the number is bumped past every id already in use.
+        """
+        while True:
+            candidate = "clip-{}".format(self._next_clip_number)
+            self._next_clip_number += 1
+            if candidate not in self._existing_clip_ids:
+                self._existing_clip_ids.add(candidate)
+                return candidate
 
     def _find_track(self, track_id):
         for track in self.tracks:
