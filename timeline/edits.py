@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 
@@ -43,6 +44,25 @@ class TimelineProject:
                     "source_duration": None,
                 })
             instance.tracks.append(track)
+        # Resume numbering past the highest clip-N id on any track (and past
+        # any persisted counter) so add_clip/split never reissue an id that
+        # already exists, even after a reload or a delete. Existing duplicate
+        # ids are left untouched and do not raise.
+        highest = 0
+        for track in instance.tracks:
+            for clip in track["clips"]:
+                match = re.fullmatch(r"clip-(\d+)", str(clip.get("id", "")))
+                if match:
+                    highest = max(highest, int(match.group(1)))
+        next_number = highest + 1
+        for key in ("_next_clip_number", "next_clip_number", "next_clip_id_number", "clip_counter"):
+            persisted = project.get(key) if isinstance(project, dict) else None
+            if isinstance(persisted, str):
+                match = re.fullmatch(r"clip-(\d+)", persisted.strip())
+                persisted = int(match.group(1)) if match else None
+            if isinstance(persisted, (int, float)) and not isinstance(persisted, bool):
+                next_number = max(next_number, int(persisted))
+        instance._next_clip_number = next_number
         instance._persisted = True
         return instance
 
@@ -66,6 +86,17 @@ class TimelineProject:
         project["tracks"] = new_tracks
         return project
 
+    def _allocate_clip_id(self):
+        """Return the next unused clip-N id, skipping ids already present."""
+        existing = {
+            clip["id"] for track in self.tracks for clip in track.get("clips", [])
+        }
+        while "clip-{}".format(self._next_clip_number) in existing:
+            self._next_clip_number += 1
+        clip_id = "clip-{}".format(self._next_clip_number)
+        self._next_clip_number += 1
+        return clip_id
+
     def add_clip(self, track, asset_id, in_point, out_point, at):
         self._validate_range(in_point, out_point)
         if at < 0:
@@ -74,7 +105,7 @@ class TimelineProject:
         if target_track is None:
             raise ValueError("unknown track id: {!r}".format(track))
         clip = {
-            "id": "clip-{}".format(self._next_clip_number),
+            "id": self._allocate_clip_id(),
             "asset_id": asset_id,
             "in_point": float(in_point),
             "out_point": float(out_point),
@@ -82,7 +113,6 @@ class TimelineProject:
             "source_duration": self.engine.probe(asset_id) if self.engine is not None else None,
         }
         target_track["clips"].append(clip)
-        self._next_clip_number += 1
         self.edl_version += 1
         return clip["id"]
 
@@ -109,7 +139,7 @@ class TimelineProject:
         original_out = clip["out_point"]
         clip["out_point"] = clip["in_point"] + offset
         second_clip = {
-            "id": "clip-{}".format(self._next_clip_number),
+            "id": self._allocate_clip_id(),
             "asset_id": clip["asset_id"],
             "in_point": clip["in_point"] + offset,
             "out_point": original_out,
@@ -118,7 +148,6 @@ class TimelineProject:
         }
         clips = track["clips"]
         clips.insert(clips.index(clip) + 1, second_clip)
-        self._next_clip_number += 1
         self.edl_version += 1
         return second_clip["id"]
 
