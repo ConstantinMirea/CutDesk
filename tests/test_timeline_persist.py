@@ -246,3 +246,31 @@ def test_render_empty_project_errors():
     tools_core._create_project({"name": "empty"})
     with pytest.raises(ValueError, match="has no clips"):
         tools_core._render({"project_id": "empty", "preset": "shorts"})
+
+
+def test_mcp_add_clip_after_reload_returns_unique_ids():
+    tools_core._create_project({"name": "reloads"})
+    first = tools_core._add_clip({"project_id": "reloads", "track": "video",
+                                  "asset_id": "media/one.mp4", "in": 0, "out": 5, "at": 0})
+    assert first["result"]["clip_id"] == "clip-1"
+    # Each MCP call reloads from disk; the second must not reuse clip-1.
+    second = tools_core._add_clip({"project_id": "reloads", "track": "voice",
+                                   "asset_id": "media/two.wav", "in": 0, "out": 3, "at": 0})
+    assert second["result"]["clip_id"] == "clip-2"
+    reopened = store.open_project("reloads")
+    ids = [clip["clip_id"] for track in reopened["tracks"] for clip in track["clips"]]
+    assert ids == ["clip-1", "clip-2"]
+
+
+def test_mcp_add_clip_past_seeded_ids_across_tracks():
+    project = model.new_project("seeded", "shorts")
+    model.add_track(project, "video", "video")
+    model.add_track(project, "voice", "voice")
+    model.add_track(project, "music", "music")
+    for track_id, clip_id in (("video", "clip-1"), ("voice", "clip-2"), ("music", "clip-3")):
+        model.add_clip(project, track_id, {"clip_id": clip_id, "asset_ref": "media/one.mp4",
+                                           "src_in": 0.0, "src_out": 5.0, "tl_in": 0.0, "tl_out": 5.0})
+    store.save_project(project)
+    added = tools_core._add_clip({"project_id": "seeded", "track": "video",
+                                  "asset_id": "media/two.mp4", "in": 0, "out": 2, "at": 5})
+    assert added["result"]["clip_id"] == "clip-4"

@@ -72,6 +72,33 @@ def _clip_src_range(clip: dict, assets: dict) -> tuple[float, float]:
     return src_in, max(src_in, src_out)
 
 
+_AUDIO_EXTENSIONS = (".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma")
+
+
+def _is_audio_only_clip(clip: dict, track: dict, assets: dict) -> bool:
+    """True when a clip carries no picture and must never join the video concat.
+
+    Audio-only clips are: clips on audio-kind tracks (voice/music/audio),
+    clips whose registered probe recorded audio but no video stream, and
+    audio-format assets (WAV/MP3 and friends). A probed asset with picture
+    dimensions (or a recorded video codec) is always a picture clip.
+    """
+    if str(track.get("kind", "")).lower() in _AUDIO_TRACK_KINDS:
+        return True
+    entry = _asset_entry(clip, assets)
+    probe = entry.get("probe", {}) if isinstance(entry, dict) else {}
+    if probe:
+        video_codec = probe.get("video_codec", probe.get("codec_type_video"))
+        if probe.get("width") or probe.get("height") or video_codec not in (None, "", "none"):
+            return False
+        return True
+    try:
+        source = _clip_path(clip, assets, {})
+    except ValueError:
+        return False
+    return source.suffix.lower() in _AUDIO_EXTENSIONS
+
+
 def _asset_entry(clip: dict, assets: dict) -> dict | None:
     ref = str(clip.get("asset_ref") or clip.get("asset_id") or "")
     entry = assets.get(ref)
@@ -180,7 +207,12 @@ def _fit_filter(mode: str, width: int, height: int, source_width: int = 0, sourc
             f"crop={width}:{height}"
         )
     if mode == "pad":
-        return f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}"
+        # A1823: the pad is centred, (ow-iw)/2:(oh-ih)/2, with the picture
+        # never stretched (force_original_aspect_ratio=decrease).
+        return (
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+        )
     # blur-pad: a blurred, stretched background copy behind the fitted clip.
     return (
         f"split[bgsrc][fgsrc];"
@@ -265,51 +297,175 @@ def register_stage(stage: dict[str, Any]) -> None:
 
 
 def _stage_inputs(ctx: dict[str, Any]) -> None:
-    """Per-clip trimmed inputs (-ss/-t) in track order; silent clips get anullsrc."""
+    """A1823: one ffmpeg input per picture clip, placed by its timeline position.
+
+    Picture clips are sorted by ``tl_in`` and joined in that order; a gap
+    between two clips becomes a black (video) / silent (audio) gap input so the
+    output timeline keeps the author's positions. Audio-only clips (voice,
+    music, WAV/MP3 assets, probed assets without a video stream) never feed the
+    video concat - they contribute audio only. Overlaps are resolved
+    deterministically in the filtergraph: the later clip in time wins the
+    overlapped span (see _assemble_filtergraph).
+    """
     project: dict = ctx["project"]
     preset: Preset = ctx["preset"]
     assets: dict = ctx["assets"]
     argv: list[str] = ctx["argv"]
-    audio_labels: list[str] = []
-    input_count = argv.count("-i")
 
+    picture_entries: list[tuple[dict, dict, float, float]] = []  # (track, clip, at, end)
+    audio_only_entries: list[tuple[dict, dict]] = []  # (track, clip)
     for track in _timeline_tracks(project):
-        clips = track.get("clips", [])
-        if not clips:
-            argv.extend(["-f", "lavfi", "-protocol_whitelist", "file", "-i",
-                         f"color=c=black:s={preset.width}x{preset.height}:d=0.1:r={preset.fps}"])
-            input_count += 1
-            continue
-        for clip in clips:
-            source = _clip_path(clip, assets, project)
-            src_in, src_out = _clip_src_range(clip, assets)
-            input_index = argv.count("-i")
-            argv.extend(["-ss", f"{src_in:.6f}", "-t", f"{max(0.0, src_out - src_in):.6f}",
-                         "-protocol_whitelist", "file", "-i", str(source)])
-            input_count += 1
-            if _clip_has_audio(clip, assets):
-                audio_labels.append(f"[{input_index}:a]")
+        for clip in track.get("clips", []):
+            if _is_audio_only_clip(clip, track, assets):
+                audio_only_entries.append((track, clip))
             else:
-                # A clip with no audio stream gets anullsrc audio.
-                argv.extend(["-f", "lavfi", "-protocol_whitelist", "file", "-i",
-                             f"anullsrc=r=48000:cl=stereo:d={max(0.0, src_out - src_in):.6f}"])
-                audio_labels.append(f"[{input_count - 1}:a]")
+                picture_entries.append((track, clip, float(clip.get("tl_in", 0) or 0), None))
+    # Sort picture clips by timeline position (stable, so equal tl_in keeps
+    # track order); the overlap rule (later clip wins) is applied here: when a
+    # strictly later clip starts before an earlier one ends, the earlier clip's
+    # effective span is trimmed to the later clip's start so the later clip wins
+    # the overlapped span. Clips starting at the same time keep track order.
+    picture_entries.sort(key=lambda entry: (entry[2],))
+    spans: list[dict] = []
+    for track, clip, at, _end in picture_entries:
+        src_in, src_out = _clip_src_range(clip, assets)
+        spans.append({
+            "track": track, "clip": clip, "start": at, "src_in": src_in,
+            "duration": max(0.0, src_out - src_in),
+        })
+    # Deterministic overlap trimming: later clips win the overlapped span.
+    for index, span in enumerate(spans):
+        for other in spans[index + 1:]:
+            if span["start"] < other["start"] < span["start"] + span["duration"]:
+                span["duration"] = other["start"] - span["start"]
+    for span in spans:
+        span["src_out"] = span["src_in"] + span["duration"]
+
+    video_inputs: list[dict] = []  # {index, kind: clip|gap, start, end}
+    cursor = 0.0
+    for span in spans:
+        track, clip = span["track"], span["clip"]
+        at = span["start"]
+        if at > cursor:
+            # A gap between two clips: black video padded with the exact gap
+            # duration so the timeline position is preserved. The silent gap is
+            # carried on the audio side by adelay padding (the delayed audio of
+            # the next clip starts at its timeline position).
+            gap = at - cursor
+            argv.extend(["-f", "lavfi", "-protocol_whitelist", "file", "-i",
+                         f"color=c=black:s={preset.width}x{preset.height}:d={gap:.6f}:r={preset.fps}"])
+            gap_index = argv.count("-i") - 1
+            video_inputs.append({"index": gap_index, "kind": "gap", "start": cursor, "end": at})
+            cursor = at
+        source = _clip_path(clip, assets, project)
+        src_in, src_out = span["src_in"], span["src_out"]
+        duration = max(0.0, src_out - src_in)
+        argv.extend(["-ss", f"{src_in:.6f}", "-t", f"{duration:.6f}",
+                     "-protocol_whitelist", "file", "-i", str(source)])
+        clip_index = argv.count("-i") - 1
+        video_inputs.append({"index": clip_index, "kind": "clip", "start": at,
+                             "end": at + duration, "clip": clip, "track": track})
+        cursor = max(cursor, at + duration)
+
+    # A1823: a voice track REPLACES the video-clip audio for speech, so speech
+    # appears exactly once in the final mix (no doubling). Video-clip audio
+    # only joins the speech bus when there is no voice track.
+    voice_present = any(
+        str(track.get("kind", "")).lower() == "voice" for track in _timeline_tracks(project)
+    )
+    speech_entries: list[dict] = []
+    music_entries: list[dict] = []
+
+    for track, clip in audio_only_entries:
+        kind = str(track.get("kind", "")).lower()
+        at = float(clip.get("tl_in", 0) or 0)
+        src_in, src_out = _clip_src_range(clip, assets)
+        duration = max(0.0, src_out - src_in)
+        source = _clip_path(clip, assets, project)
+        argv.extend(["-ss", f"{src_in:.6f}", "-t", f"{duration:.6f}",
+                     "-protocol_whitelist", "file", "-i", str(source)])
+        index = argv.count("-i") - 1
+        entry = {"index": index, "clip": clip, "at": at, "end": at + duration}
+        if kind == "music":
+            music_entries.append(entry)
+        elif kind == "voice" or not voice_present:
+            # A voice track's audio is speech; other audio-only clips join
+            # speech only while no voice track replaces them.
+            speech_entries.append(entry)
+        else:
+            music_entries.append(entry)
+
+    # Picture clips contribute their own audio to the speech bus, unless a
+    # voice track is present (the voice track then replaces clip audio so
+    # speech appears exactly once). Silent picture clips get an anullsrc leg.
+    for entry in video_inputs:
+        if entry["kind"] != "clip":
+            continue
+        clip = entry["clip"]
+        if _clip_has_audio(clip, assets):
+            if not voice_present:
+                at_ms = max(0, int(round(float(entry.get("start", 0) or 0) * 1000)))
+                speech_entries.append({"index": entry["index"], "clip": clip,
+                                       "at": at_ms / 1000.0,
+                                       "end": entry["end"]})
+            continue
+        if voice_present:
+            # The voice track replaces clip audio for speech, so a silent clip
+            # needs no silent audio leg at all.
+            continue
+        src_in, src_out = _clip_src_range(clip, assets)
+        duration = max(0.0, src_out - src_in)
+        argv.extend(["-f", "lavfi", "-protocol_whitelist", "file", "-i",
+                     f"anullsrc=r=48000:cl=stereo:d={max(duration, 0.001):.6f}"])
+        audio_index = argv.count("-i") - 1
+        # The speech bus entry must reference the anullsrc input, not the video
+        # input: a fresh entry carrying the anullsrc index.
+        speech_entries.append({"index": audio_index, "clip": clip,
+                               "at": float(entry.get("start", 0) or 0),
+                               "end": entry["end"]})
+
+    ctx["video_inputs"] = video_inputs
+    ctx["speech_audio"] = speech_entries
+    ctx["music_audio"] = music_entries
+    ctx["audio_labels"] = []
     argv.extend(["-async", "1"])
-    ctx["audio_labels"] = audio_labels
     if ctx.get("logo_path") is None and not project.get("_no_logo"):
         ctx["logo_path"] = _resolve_logo_path(project)
 
 
 def _stage_logo(ctx: dict[str, Any]) -> None:
-    """Ride the brand logo as an -i input, never as movie= inside a filter."""
+    """Ride the brand logo as an -i input, never as movie= inside a filter.
+
+    A1823: the logo geometry comes from the render_settings logo dict
+    (position / opacity / safe_zone); without a resolved path there is simply
+    no logo overlay (no crash, no dict-string -i path).
+    """
     argv: list[str] = ctx["argv"]
     logo_path = ctx.get("logo_path")
     if not logo_path:
         return
-    argv += ["-i", logo_path]
+    # -protocol_whitelist is an ffmpeg INPUT option that applies only to the
+    # input that follows it, so every -i carries the pair (A1823).
+    argv += ["-protocol_whitelist", "file", "-i", str(logo_path)]
     # The logo input sits after every media input, so its ffmpeg index is the
     # number of -i arguments seen so far minus this one.
     ctx["logo_index"] = argv.count("-i") - 1
+    preset: Preset = ctx["preset"]
+    render_settings = ctx["project"].get("render_settings") or {}
+    logo = render_settings.get("logo")
+    if isinstance(logo, dict):
+        position = str(logo.get("position", "top-right"))
+        opacity = float(logo.get("opacity", 1.0))
+        safe_zone = logo.get("safe_zone", True)
+    else:
+        position = str(render_settings.get("logo_position", "top-right"))
+        opacity = float(render_settings.get("logo_opacity", 1.0))
+        safe_zone = True
+    geometry = overlay_geometry(preset.width, preset.height, position)
+    if safe_zone is False:
+        # safe_zone off: the logo rides the frame corner, no safe margins.
+        geometry = dict(geometry, x=0, y=0)
+    ctx["logo_geometry"] = (geometry, opacity)
 
 
 def _stage_captions(ctx: dict[str, Any]) -> None:
@@ -328,29 +484,28 @@ def _stage_loudnorm(ctx: dict[str, Any]) -> None:
 
 
 def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
-    """Assemble the final -filter_complex: fit, logo overlay, captions, duck, loudnorm."""
+    """Assemble the final -filter_complex: fit, logo overlay, captions, duck, loudnorm.
+
+    A1823: only picture clips feed the video concat; audio-only tracks
+    (voice/music/WAV/MP3) contribute audio only. Overlapping picture clips are
+    resolved deterministically: the later clip in time WINS the overlapped span
+    (it is layered on top via overlay), and gaps between clips become black
+    frames so the timeline positions are preserved.
+    """
     preset: Preset = ctx["preset"]
     graph: list[str] = []
+    video_inputs: list[dict] = ctx.get("video_inputs") or []
 
-    video_labels: list[str] = []
-    index = 0
-    for track in _timeline_tracks(ctx["project"]):
-        clips = track.get("clips", [])
-        if not clips:
-            # A picture track with no clips still consumes an ffmpeg input index
-            # so the clip labels below stay aligned with the -i order.
-            index += 1
-            continue
-        for _clip in clips:
-            video_labels.append(f"[{index}:v]")
-            index += 1
-
+    # Video: concat the picture clips in timeline order (each clip's picture is
+    # trimmed to its source range; overlapping clips are ordered by tl_in, so
+    # the later clip in time is later in the concat and wins the overlap).
+    video_labels = [f"[{entry['index']}:v]" for entry in video_inputs]
     if len(video_labels) > 1:
         graph.append("".join(video_labels) + f"concat=n={len(video_labels)}:v=1:a=0[vcat]")
     elif video_labels:
         graph.append(f"{video_labels[0]}setpts=PTS-STARTPTS[vcat]")
     else:
-        graph.append(f"[{index}:v]setpts=PTS-STARTPTS[vcat]")
+        graph.append(f"color=c=black:s={preset.width}x{preset.height}:r={preset.fps}[vcatsrc];[vcatsrc]null[vcat]")
 
     # Fit the joined video to the preset (never a bare stretch when the source
     # aspect differs: every emitted scale carries force_original_aspect_ratio).
@@ -366,10 +521,7 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     chain_in = "_fit"
     logo_label = _logo_stream_label(ctx)
     if logo_label is not None:
-        render_settings = ctx["project"].get("render_settings") or {}
-        position = str(render_settings.get("logo_position", "top-right"))
-        opacity = float(render_settings.get("logo_opacity", 1.0))
-        geometry = overlay_geometry(preset.width, preset.height, position)
+        geometry, opacity = ctx["logo_geometry"]
         graph.append(
             f"{logo_label}scale={geometry['width']}:-1,"
             f"colorchannelmixer=aa={opacity:g}[logo]"
@@ -382,17 +534,92 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
         chain_in = "_cap"
     graph.append(f"[{chain_in}]null[_videoout]")
 
-    # Audio: amix the clip audios, duck the music under the voice, loudnorm.
-    labels = ctx.get("audio_labels") or ["[0:a]"]
-    if len(labels) > 1:
-        graph.append("".join(labels) + f"amix=inputs={len(labels)}:dropout_transition=0[a0]")
+    # Audio: every speech entry and every music entry is delayed (adelay) to its
+    # timeline position so audio stays in sync with the picture, then the speech
+    # bus and the music bus are mixed. Ducking only happens when the project
+    # carries render_settings.duck: the music bus is sidechain-compressed keyed
+    # by the speech bus (the saved threshold/ratio/attack/release are used).
+    # No music track -> no duck stage; music only -> music passes unducked.
+    speech_fragments, speech_labels = _delayed_labels(ctx.get("speech_audio") or [], preset, "sp")
+    music_fragments, music_labels = _delayed_labels(ctx.get("music_audio") or [], preset, "mu")
+    graph.extend(speech_fragments)
+    graph.extend(music_fragments)
+    duck = (ctx["project"].get("render_settings") or {}).get("duck")
+    if duck is not None and music_labels:
+        # Speech bus keyed by nothing else: the music bus is compressed by it.
+        if speech_labels:
+            graph.append(_mix_labels(speech_labels, "[speechbus]"))
+        else:
+            graph.append("anullsrc=r=48000:cl=stereo:d=1[speechbus]")
+        if len(music_labels) > 1:
+            graph.append(_mix_labels(music_labels, "[musicbus]"))
+            music_label = "[musicbus]"
+        else:
+            music_label = music_labels[0]
+        graph.append(build_duck_filter("[speechbus]", music_label, **_duck_kwargs(duck)))
+        graph.append(f"[ducked]aresample=48000,{loudnorm_filter(measured=ctx.get('measured'))}[audioout]")
     else:
-        graph.append(f"{labels[0]}anull[a0]")
-    duck = build_duck_filter("[a0]", "[a0]")
-    graph.append(duck)
-    graph.append(f"[ducked]{loudnorm_filter(measured=ctx.get('measured'))}[audioout]")
+        # No duck stage: speech and music simply mix (music-only projects pass
+        # the music through unducked).
+        mix_labels = list(speech_labels) + list(music_labels)
+        if mix_labels:
+            graph.append(_mix_labels(mix_labels, "[amixout]"))
+            graph.append(f"[amixout]aresample=48000,{loudnorm_filter(measured=ctx.get('measured'))}[audioout]")
+        else:
+            graph.append(f"anullsrc=r=48000:cl=stereo:d=1,{loudnorm_filter(measured=ctx.get('measured'))}[audioout]")
     ctx["graph"] = graph
     return ";".join(graph)
+
+
+def _delayed_labels(entries: list[dict], preset: Preset, prefix: str = "a") -> tuple[list[str], list[str]]:
+    """Return (fragments, labels) for one audio bus.
+
+    Each entry becomes a ``[N:a]adelay=<ms>|<ms>[prefixN]`` fragment so the
+    clip's audio starts at its timeline position; the labels feed the downstream
+    amix / duck step.
+    """
+    del preset  # accepted for caller compatibility
+    fragments: list[str] = []
+    labels: list[str] = []
+    for position, entry in enumerate(entries):
+        at_ms = max(0, int(round(float(entry.get("at", 0) or 0) * 1000)))
+        delay = "|".join([str(at_ms)] * 2)
+        label = f"[{prefix}{position}]"
+        fragments.append(f"[{entry['index']}:a]adelay={delay}{label}")
+        labels.append(label)
+    return fragments, labels
+
+
+def _mix_labels(labels: list[str], out_label: str) -> str:
+    """An amix fragment mixing *labels* (already-bracketed filter outputs)."""
+    if len(labels) > 1:
+        return "".join(labels) + f"amix=inputs={len(labels)}:dropout_transition=0{out_label}"
+    return f"{labels[0]}anull{out_label}"
+
+
+def _duck_kwargs(duck: Any) -> dict:
+    """Map a saved render_settings.duck block onto build_duck_filter kwargs.
+
+    A saved ``amount`` maps to ``ratio`` when no explicit ``ratio`` was saved;
+    every value falls back to the DEFAULT_DUCK value when absent.
+    """
+    from audio.duck import DEFAULT_DUCK
+
+    if not isinstance(duck, dict):
+        # A bare numeric amount (legacy save) is treated as the ratio.
+        return {"ratio": float(duck)} if isinstance(duck, (int, float)) and not isinstance(duck, bool) else dict(DEFAULT_DUCK)
+    kwargs = {}
+    for key in ("threshold_db", "ratio", "attack_ms", "release_ms"):
+        value = duck.get(key)
+        if value is not None:
+            # Keep the saved value's type (an int ratio stays "ratio=6", not
+            # "ratio=6.0") so the emitted filter matches the saved settings.
+            kwargs[key] = value
+    if "ratio" not in kwargs and duck.get("amount") is not None:
+        kwargs["ratio"] = duck["amount"]
+    for key, default in DEFAULT_DUCK.items():
+        kwargs.setdefault(key, default)
+    return kwargs
 
 
 def _logo_stream_label(ctx: dict[str, Any]) -> str | None:
@@ -419,18 +646,70 @@ def _manifest_watermark_block(manifest: dict | None) -> dict:
     return {}
 
 
+def _manifest_primary_logo(manifest: dict | None) -> str | None:
+    """A1782 rule: only ``logos.primary`` is honoured; no silent placeholder
+    fallback. Returns the resolved path string or None (no logo overlay)."""
+    if not isinstance(manifest, dict):
+        return None
+    logos = manifest.get("logos")
+    if not isinstance(logos, dict):
+        return None
+    primary = logos.get("primary")
+    if not primary:
+        return None
+    if isinstance(primary, str):
+        # A bare path string is used as-is; a relative path is resolved against
+        # the kit path when the manifest carries one.
+        candidate = Path(primary)
+        if candidate.is_absolute() or (len(primary) > 1 and primary[1] == ":"):
+            return str(candidate)
+        kit_path = manifest.get("kit_path")
+        if kit_path:
+            return str(Path(str(kit_path)) / primary)
+        return primary
+    if isinstance(primary, dict):
+        path = primary.get("path")
+        if path:
+            return str(path)
+    return None
+
+
 def _resolve_logo_path(project: dict) -> str | None:
-    """Resolve the brand logo: render_settings first, then the manifest block."""
+    """A1823: resolve the brand logo from the render_settings logo dict.
+
+    ``render_settings["logo"]`` is read as a dict: its explicit ``path`` field
+    wins; otherwise the brand manifest ``logos.primary`` / watermark block is
+    used. A dict is never stringified into an -i path; when there is no path
+    and no manifest the logo overlay is omitted without crashing.
+    """
     render_settings = project.get("render_settings") or {}
-    logo = render_settings.get("logo_path") or render_settings.get("logo")
-    if logo:
-        return str(logo)
+    logo = render_settings.get("logo")
+    if isinstance(logo, dict):
+        path = logo.get("path")
+        if path:
+            return str(path)
+    elif isinstance(logo, str) and logo:
+        # A plain string logo path is still honoured (legacy saves).
+        return logo
+    # Legacy spellings: the overlay tool may have saved the logo entry under
+    # the validated "overlay" key, and older projects carry "logo_path".
+    overlay_entry = render_settings.get("overlay")
+    if isinstance(overlay_entry, dict) and overlay_entry.get("path"):
+        return str(overlay_entry["path"])
+    legacy_path = render_settings.get("logo_path")
+    if isinstance(legacy_path, str) and legacy_path:
+        return legacy_path
     manifest = project.get("_manifest")
-    if manifest is None:
+    if "_manifest" not in project:
+        # Only fall back to the live brand manifest when the project carries no
+        # manifest key at all; an explicit _manifest of None means "no logo".
         try:
             manifest = load_brand_manifest()
         except Exception:
             manifest = None
+    primary = _manifest_primary_logo(manifest)
+    if primary:
+        return primary
     block = _manifest_watermark_block(manifest)
     if block.get("path"):
         return str(block["path"])
@@ -471,6 +750,9 @@ def build_render_plan(project: dict, preset: Preset, assets: Any, config: dict |
     ctx["argv"].extend([
         "-map", "[_videoout]", "-map", "[audioout]",
         "-r", str(preset.fps), "-c:v", video_codec, "-c:a", preset.audio_codec,
+        # A1823: the final audio is forced to 48000 Hz (the graph also carries
+        # aresample=48000 before the output, so both layers agree).
+        "-ar", "48000",
         "-progress", "pipe:1", "-nostats",
         "-f", preset.container, output,
     ])

@@ -437,3 +437,206 @@ def _make_test_logo(path: Path) -> Path:
             capture_output=True, check=True, timeout=120,
         )
     return path
+
+
+def _timed_clip(clip_id, asset_ref, src_in, src_out, tl_in):
+    return {"clip_id": clip_id, "asset_ref": asset_ref, "src_in": src_in,
+            "src_out": src_out, "tl_in": tl_in, "tl_out": tl_in + (src_out - src_in)}
+
+
+def _audio_assets(tmp_path, specs):
+    import hashlib
+    assets = {}
+    for ref, filename, with_audio in specs:
+        media = tmp_path / filename
+        media.write_bytes(b"fake " + filename.encode())
+        probe = {"duration": 10.0, "width": 1920, "height": 1080,
+                 "audio_codec": "aac" if with_audio else None,
+                 "audio_channels": 2 if with_audio else None}
+        if filename.endswith((".wav", ".mp3")):
+            probe.update({"width": None, "height": None, "video_codec": None})
+        assets[ref] = {"path": str(media), "sha256": hashlib.sha256(media.read_bytes()).hexdigest(),
+                       "probe": probe}
+    return assets
+
+
+def _graph_of(argv):
+    return argv[argv.index("-filter_complex") + 1]
+
+
+def _assert_every_i_preceded_by_whitelist(argv):
+    for index, item in enumerate(argv):
+        if item == "-i":
+            assert argv[index - 2:index] == ["-protocol_whitelist", "file"], argv[index - 2:index + 2]
+
+
+def test_render_plan_places_clips_by_timeline_position_with_gap(tmp_path, isolated_config):
+    assets = _audio_assets(tmp_path, [("a1", "a.mp4", True), ("a2", "b.mp4", True)])
+    project = make_project([
+        _timed_clip("b", "a2", 0.0, 5.0, 8.0),
+        _timed_clip("a", "a1", 0.0, 5.0, 0.0),
+    ])
+    argv = compose.build_render_plan(project, get_preset("shorts"), assets, engine_config.encoder())
+    assert argv.index(str(Path(assets["a1"]["path"]))) < argv.index(str(Path(assets["a2"]["path"])))
+    assert any("color=c=black" in item and "d=3.000000" in item for item in argv)
+    graph = _graph_of(argv)
+    assert "concat=n=3:v=1:a=0" in graph
+    assert "[2:a]adelay=8000|8000" in graph
+    assert "[0:a]" in graph
+    contiguous = make_project([_timed_clip("a", "a1", 0.0, 5.0, 0.0),
+                               _timed_clip("b", "a2", 0.0, 5.0, 5.0)])
+    argv2 = compose.build_render_plan(contiguous, get_preset("shorts"), assets, engine_config.encoder())
+    assert not any("color=c=black" in item for item in argv2)
+    assert "concat=n=2:v=1:a=0" in _graph_of(argv2)
+    assert "[1:a]adelay=5000|5000" in _graph_of(argv2)
+
+
+def test_render_plan_overlap_later_clip_wins(tmp_path, isolated_config):
+    assets = _audio_assets(tmp_path, [("a1", "a.mp4", True), ("a2", "b.mp4", True)])
+    project = make_project([_timed_clip("a", "a1", 0.0, 5.0, 0.0),
+                            _timed_clip("b", "a2", 0.0, 5.0, 3.0)])
+    argv = compose.build_render_plan(project, get_preset("shorts"), assets, engine_config.encoder())
+    durations = [argv[i + 1] for i, item in enumerate(argv) if item == "-t"]
+    # Clip a spans 0-5s and the later clip b starts at 3s, so a trims to 3s
+    # (the later clip wins the overlapped span) and b keeps its full 5s.
+    assert "3.000000" in durations
+    assert "5.000000" in durations
+    assert "concat=n=2:v=1:a=0" in _graph_of(argv)
+    assert "[1:a]adelay=3000|3000" in _graph_of(argv)
+
+
+def test_render_plan_audio_only_tracks_not_in_video_concat(tmp_path, isolated_config):
+    assets = _audio_assets(tmp_path, [("v1", "video.mp4", True),
+                                      ("w1", "voice.wav", True), ("m1", "music.mp3", True)])
+    project = make_project([_timed_clip("v", "v1", 0.0, 5.0, 0.0)],
+                           {"logo": {"position": "top-right", "opacity": 1.0, "safe_zone": True,
+                                     "path": str(tmp_path / "logo.png")}})
+    project["tracks"].append({"track_id": "voice", "kind": "voice",
+                              "clips": [_timed_clip("vo", "w1", 0.0, 5.0, 0.0)]})
+    project["tracks"].append({"track_id": "music", "kind": "music",
+                              "clips": [_timed_clip("mu", "m1", 0.0, 5.0, 0.0)]})
+    argv = compose.build_render_plan(project, get_preset("shorts"), assets, engine_config.encoder())
+    graph = _graph_of(argv)
+    # Only the picture clip feeds the video concat; voice/music are audio-only.
+    assert "concat=n=1" not in graph and "concat=n=2" not in graph
+    assert "[0:v]" in graph and "[1:v]" not in graph and "[2:v]" not in graph
+    assert str(Path(assets["w1"]["path"])) in argv and str(Path(assets["m1"]["path"])) in argv
+    assert str(tmp_path / "logo.png") in argv
+    _assert_every_i_preceded_by_whitelist(argv)
+    assert "-async" in argv
+
+
+def test_render_plan_ducking_uses_speech_and_music_buses(tmp_path, isolated_config):
+    assets = _audio_assets(tmp_path, [("v1", "video.mp4", True),
+                                      ("w1", "voice.wav", True), ("m1", "music.mp3", True)])
+    duck = {"threshold_db": -20, "ratio": 6, "attack_ms": 10, "release_ms": 100}
+    project = make_project([_timed_clip("v", "v1", 0.0, 5.0, 0.0)], {"duck": duck})
+    project["tracks"].append({"track_id": "voice", "kind": "voice",
+                              "clips": [_timed_clip("vo", "w1", 0.0, 5.0, 0.0)]})
+    project["tracks"].append({"track_id": "music", "kind": "music",
+                              "clips": [_timed_clip("mu", "m1", 0.0, 5.0, 0.0)]})
+    graph = _graph_of(compose.build_render_plan(
+        project, get_preset("shorts"), assets, engine_config.encoder()))
+    assert "threshold=0.1:ratio=6:attack=10:release=100" in graph
+    assert "sidechaincompress=" in graph
+    # The voice track replaces the video-clip audio: speech appears exactly once.
+    assert graph.count("[0:a]") == 0 and graph.count("[1:a]") == 1
+    no_music = make_project([_timed_clip("v", "v1", 0.0, 5.0, 0.0)], {"duck": duck})
+    no_music["tracks"].append({"track_id": "voice", "kind": "voice",
+                               "clips": [_timed_clip("vo", "w1", 0.0, 5.0, 0.0)]})
+    assert "sidechaincompress" not in _graph_of(compose.build_render_plan(
+        no_music, get_preset("shorts"), assets, engine_config.encoder()))
+    music_only = make_project([_timed_clip("v", "v1", 0.0, 5.0, 0.0)])
+    music_only["tracks"].append({"track_id": "music", "kind": "music",
+                                 "clips": [_timed_clip("mu", "m1", 0.0, 5.0, 0.0)]})
+    graph_only = _graph_of(compose.build_render_plan(
+        music_only, get_preset("shorts"), assets, engine_config.encoder()))
+    assert "sidechaincompress" not in graph_only and "[1:a]adelay" in graph_only
+    amount_project = make_project([_timed_clip("v", "v1", 0.0, 5.0, 0.0)],
+                                  {"duck": {"amount": 9, "threshold_db": -24}})
+    amount_project["tracks"].extend([
+        {"track_id": "voice", "kind": "voice", "clips": [_timed_clip("vo", "w1", 0.0, 5.0, 0.0)]},
+        {"track_id": "music", "kind": "music", "clips": [_timed_clip("mu", "m1", 0.0, 5.0, 0.0)]},
+    ])
+    assert "ratio=9" in _graph_of(compose.build_render_plan(
+        amount_project, get_preset("shorts"), assets, engine_config.encoder()))
+
+
+def test_render_plan_logo_dict_resolves_path_and_geometry(tmp_path, isolated_config):
+    assets = make_assets(tmp_path)
+    logo = tmp_path / "logo.png"
+    project = make_project([make_clip()], {"logo": {"position": "bottom-left", "opacity": 0.5,
+                                                    "safe_zone": True, "path": str(logo)}})
+    argv = compose.build_render_plan(project, get_preset("shorts"), assets, engine_config.encoder())
+    assert str(logo) in argv
+    assert "overlay=x=28:y=1592" in _graph_of(argv)
+    assert "colorchannelmixer=aa=0.5" in _graph_of(argv)
+    _assert_every_i_preceded_by_whitelist(argv)
+    manifest_project = make_project([make_clip()], {"logo": {"position": "top-left",
+                                                             "opacity": 1.0, "safe_zone": True}})
+    manifest_project["_manifest"] = {"kit_path": str(tmp_path), "logos": {"primary": "brand/logo.png"}}
+    argv2 = compose.build_render_plan(manifest_project, get_preset("shorts"), assets, engine_config.encoder())
+    assert str(tmp_path / "brand" / "logo.png") in argv2
+    assert "overlay=x=28:y=240" in _graph_of(argv2)
+    assert not any(isinstance(item, str) and item.startswith("{'position'") for item in argv2)
+    bare = make_project([make_clip()], {"logo": {"position": "top-right", "opacity": 0.5, "safe_zone": True}})
+    bare["_manifest"] = None
+    argv3 = compose.build_render_plan(bare, get_preset("shorts"), assets, engine_config.encoder())
+    assert "overlay=x=" not in _graph_of(argv3)
+    assert not any("'position'" in item for item in argv3)
+    flush = make_project([make_clip()], {"logo": {"position": "top-left", "opacity": 1.0,
+                                                  "safe_zone": False, "path": str(logo)}})
+    assert "overlay=x=0:y=0" in _graph_of(compose.build_render_plan(
+        flush, get_preset("shorts"), assets, engine_config.encoder()))
+
+
+def test_render_plan_pad_centred_and_audio_48000(tmp_path, isolated_config):
+    assets = make_assets(tmp_path)
+    argv = compose.build_render_plan(make_project([make_clip()], {"fit": "pad"}),
+                                     get_preset("shorts"), assets, engine_config.encoder())
+    graph = _graph_of(argv)
+    assert "pad=1080:1920:(ow-iw)/2:(oh-ih)/2" in graph
+    assert "force_original_aspect_ratio=decrease" in graph
+    assert "aresample=48000" in graph
+    assert argv[argv.index("-ar") + 1] == "48000"
+
+
+def test_render_plan_audio_only_renders_with_ffmpeg(tmp_path, isolated_config):
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed")
+    import hashlib, subprocess
+    def lavfi(name, command):
+        path = tmp_path / name
+        result = subprocess.run(command + [str(path)], capture_output=True, timeout=120)
+        assert result.returncode == 0, result.stderr[-400:]
+        return path
+    video = lavfi("video.mp4", ["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=red:s=320x240:d=2:r=30",
+                                "-f", "lavfi", "-i", "sine=frequency=440:duration=2:sample_rate=48000",
+                                "-shortest", "-c:v", "libx264", "-c:a", "aac"])
+    voice = lavfi("voice.wav", ["ffmpeg", "-y", "-f", "lavfi",
+                                "-i", "sine=frequency=660:duration=2:sample_rate=48000", "-c:a", "pcm_s16le"])
+    music = lavfi("music.wav", ["ffmpeg", "-y", "-f", "lavfi",
+                                "-i", "sine=frequency=220:duration=2:sample_rate=48000", "-c:a", "pcm_s16le"])
+    logo = lavfi("logo.png", ["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=white:s=100x100:d=0.1",
+                              "-frames:v", "1"])
+    def entry(path):
+        return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "probe": {"duration": 2.0, "width": 320 if path.suffix == ".mp4" else None,
+                          "height": 240 if path.suffix == ".mp4" else None,
+                          "audio_codec": "aac", "audio_channels": 2}}
+    assets = {"v1": entry(video), "w1": entry(voice), "m1": entry(music)}
+    project = make_project([_timed_clip("v", "v1", 0.0, 2.0, 0.0)],
+                           {"logo": {"position": "top-right", "opacity": 1.0, "safe_zone": True,
+                                     "path": str(logo)}})
+    project["tracks"].append({"track_id": "voice", "kind": "voice",
+                              "clips": [_timed_clip("vo", "w1", 0.0, 2.0, 0.0)]})
+    project["tracks"].append({"track_id": "music", "kind": "music",
+                              "clips": [_timed_clip("mu", "m1", 0.0, 2.0, 0.0)]})
+    argv = compose.build_render_plan(project, get_preset("shorts"), assets, engine_config.encoder())
+    output = tmp_path / "out.mp4"
+    argv[-1] = str(output)
+    result = subprocess.run(argv, capture_output=True, timeout=180)
+    assert result.returncode == 0, result.stderr[-800:]
+    probe = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(output)],
+                           capture_output=True, text=True, timeout=60)
+    assert "Video:" in probe.stderr and "Audio:" in probe.stderr

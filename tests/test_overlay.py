@@ -107,3 +107,27 @@ def test_overlay_opacity_bounds():
         build_overlay_filter(1080, 1920, "logo.png", opacity=1.5)
     with pytest.raises(ValueError):
         build_overlay_filter(1080, 1920, "logo.png", opacity=-0.1)
+
+
+def test_overlay_geometry_all_positions():
+    assert overlay_geometry(1080, 1920, "top-left") == {"width": 300, "x": 28, "y": 240}
+    assert overlay_geometry(1080, 1920, "bottom-left") == {"width": 300, "x": 28, "y": 1592}
+    assert overlay_geometry(1080, 1920, "bottom-right") == {"width": 300, "x": 752, "y": 1592}
+    assert "overlay=x=28:y=1592" in build_overlay_filter(1080, 1920, "logo.png", "bottom-left")
+
+
+_compose = _real_module("engine.compose")
+_resolve_logo_path = _compose._resolve_logo_path
+
+
+def test_compose_logo_dict_explicit_path_and_manifest_primary():
+    project = {"render_settings": {"logo": {"position": "bottom-left", "opacity": 0.5,
+                                            "safe_zone": True, "path": "C:/brand/logo.png"}}}
+    assert _resolve_logo_path(project) == "C:/brand/logo.png"
+    manifest_project = {"render_settings": {"logo": {"position": "top-left", "opacity": 1.0,
+                                                     "safe_zone": True}},
+                        "_manifest": {"kit_path": "C:/kit", "logos": {"primary": "logo.png"}}}
+    assert _resolve_logo_path(manifest_project) == str(Path("C:/kit") / "logo.png")
+    bare = {"render_settings": {"logo": {"position": "top-right", "opacity": 0.5, "safe_zone": True}},
+            "_manifest": None}
+    assert _resolve_logo_path(bare) is None  # no dict-string fallback, no crash

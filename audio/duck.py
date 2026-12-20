@@ -22,12 +22,26 @@ def _linear_threshold(threshold_db: float) -> str:
 def build_duck_filter(
     voice_label: str,
     music_label: str,
-    threshold_db: float = DEFAULT_DUCK["threshold_db"],
-    ratio: float = DEFAULT_DUCK["ratio"],
-    attack_ms: float = DEFAULT_DUCK["attack_ms"],
-    release_ms: float = DEFAULT_DUCK["release_ms"],
+    threshold_db: float | None = None,
+    ratio: float | None = None,
+    attack_ms: float | None = None,
+    release_ms: float | None = None,
+    amount: float | None = None,
 ) -> str:
-    """Build the sidechain compressor which ducks *music* under *voice*."""
+    """Build the sidechain compressor which ducks *music* under *voice*.
+
+    Any parameter left as None falls back to DEFAULT_DUCK; ``amount`` maps
+    to ``ratio`` when ``ratio`` is not given explicitly (A1823: the saved
+    render_settings duck block may carry ``amount`` instead of ``ratio``).
+    """
+    if threshold_db is None:
+        threshold_db = DEFAULT_DUCK["threshold_db"]
+    if ratio is None:
+        ratio = amount if amount is not None else DEFAULT_DUCK["ratio"]
+    if attack_ms is None:
+        attack_ms = DEFAULT_DUCK["attack_ms"]
+    if release_ms is None:
+        release_ms = DEFAULT_DUCK["release_ms"]
     voice = _label(voice_label)
     if not music_label:
         return f"{voice}anull[ducked]"

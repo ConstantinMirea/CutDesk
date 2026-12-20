@@ -123,3 +123,55 @@ def test_engine_seam():
     no_engine = TimelineProject()
     no_engine.add_clip("video", "a2", 0.0, 1.0, 0.0)
     assert no_engine.get_timeline()["edl"]["tracks"][0]["clips"][0]["source_duration"] is None
+
+
+def _saved_project(clips_by_track, **extra):
+    tracks = []
+    for track_id, clips in clips_by_track.items():
+        tracks.append({
+            "track_id": track_id, "kind": track_id,
+            "clips": [
+                {"clip_id": clip_id, "asset_ref": "media/one.mp4", "src_in": 0.0,
+                 "src_out": 5.0, "tl_in": float(index * 5), "tl_out": float(index * 5 + 5)}
+                for index, clip_id in enumerate(clips)
+            ],
+        })
+    project = {"version": 1, "tracks": tracks, "asset_refs": ["media/one.mp4"]}
+    project.update(extra)
+    return project
+
+
+def test_from_project_initialises_next_clip_number_past_existing_ids():
+    project = _saved_project({"video": ["clip-1"], "voice": ["clip-2"], "music": ["clip-3"]})
+    timeline = TimelineProject.from_project(project)
+    assert timeline._next_clip_number == 4
+    assert timeline.add_clip("video", "media/two.mp4", 0.0, 2.0, 10.0) == "clip-4"
+    assert timeline.add_clip("voice", "media/three.mp4", 0.0, 2.0, 12.0) == "clip-5"
+
+
+def test_add_clip_after_reload_returns_unique_ids_across_tracks():
+    project = _saved_project({"video": ["clip-1", "clip-2"], "music": ["clip-3"]})
+    timeline = TimelineProject.from_project(project)
+    assert timeline.add_clip("video", "media/two.mp4", 0.0, 2.0, 10.0) == "clip-4"
+    second = timeline.add_clip("music", "media/three.mp4", 0.0, 2.0, 12.0)
+    assert second == "clip-5"
+    # split mints a fresh, unused id (clip-1 is 5s at 0, split inside it).
+    assert timeline.split("clip-1", 2.0) in {"clip-6"}
+    ids = [clip["id"] for track in timeline.tracks for clip in track["clips"]]
+    assert len(ids) == len(set(ids))
+    # Reloading the round-tripped project resumes past every existing id.
+    reloaded = TimelineProject.from_project(timeline.to_project(project))
+    assert reloaded.add_clip("video", "media/four.mp4", 0.0, 1.0, 20.0) == "clip-7"
+
+
+def test_from_project_duplicate_ids_and_persisted_counter_do_not_raise():
+    project = _saved_project({"video": ["clip-2", "clip-2"], "voice": ["clip-1"]})
+    timeline = TimelineProject.from_project(project)  # duplicates must not raise
+    assert timeline.add_clip("video", "media/two.mp4", 0.0, 1.0, 10.0) == "clip-3"
+    persisted = _saved_project({"video": ["clip-1"]}, next_clip_number=9)
+    assert TimelineProject.from_project(persisted).add_clip(
+        "video", "media/two.mp4", 0.0, 1.0, 10.0) == "clip-9"
+    # A counter below the highest existing id never reissues an existing id.
+    low = _saved_project({"video": ["clip-4"]}, next_clip_number=2)
+    assert TimelineProject.from_project(low).add_clip(
+        "video", "media/two.mp4", 0.0, 1.0, 10.0) == "clip-5"
