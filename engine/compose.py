@@ -271,27 +271,30 @@ def _stage_inputs(ctx: dict[str, Any]) -> None:
     assets: dict = ctx["assets"]
     argv: list[str] = ctx["argv"]
     audio_labels: list[str] = []
+    input_count = argv.count("-i")
 
     for track in _timeline_tracks(project):
         clips = track.get("clips", [])
         if not clips:
-            argv.extend(["-f", "lavfi", "-i",
+            argv.extend(["-f", "lavfi", "-protocol_whitelist", "file", "-i",
                          f"color=c=black:s={preset.width}x{preset.height}:d=0.1:r={preset.fps}"])
+            input_count += 1
             continue
         for clip in clips:
             source = _clip_path(clip, assets, project)
             src_in, src_out = _clip_src_range(clip, assets)
             input_index = argv.count("-i")
             argv.extend(["-ss", f"{src_in:.6f}", "-t", f"{max(0.0, src_out - src_in):.6f}",
-                         "-i", str(source)])
+                         "-protocol_whitelist", "file", "-i", str(source)])
+            input_count += 1
             if _clip_has_audio(clip, assets):
                 audio_labels.append(f"[{input_index}:a]")
             else:
                 # A clip with no audio stream gets anullsrc audio.
-                argv.extend(["-f", "lavfi", "-i",
+                argv.extend(["-f", "lavfi", "-protocol_whitelist", "file", "-i",
                              f"anullsrc=r=48000:cl=stereo:d={max(0.0, src_out - src_in):.6f}"])
-                audio_labels.append(f"[{argv.count('-i') - 1}:a]")
-    argv.extend(["-protocol_whitelist", "file", "-async", "1"])
+                audio_labels.append(f"[{input_count - 1}:a]")
+    argv.extend(["-async", "1"])
     ctx["audio_labels"] = audio_labels
     if ctx.get("logo_path") is None and not project.get("_no_logo"):
         ctx["logo_path"] = _resolve_logo_path(project)
