@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 from pathlib import Path
 import tomllib
@@ -26,6 +27,28 @@ def load_whisper_config(config_path: str | Path) -> dict[str, str]:
     }
 
 
+def _av_incompatibility_error(installed_version: str) -> RuntimeError:
+    return RuntimeError(
+        f"av {installed_version} is incompatible with faster-whisper 1.2.1: "
+        "av 19 refuses the metadata_errors argument; install av<19 "
+        f"(installed av version: {installed_version})"
+    )
+
+
+def _check_av_compatibility() -> None:
+    """Refuse av>=19: faster-whisper 1.2.1 passes metadata_errors, which av 19 rejects."""
+    try:
+        installed = importlib.metadata.version("av")
+    except importlib.metadata.PackageNotFoundError:
+        return
+    try:
+        major = int(str(installed).split(".")[0])
+    except (ValueError, IndexError):
+        return
+    if major >= 19:
+        raise _av_incompatibility_error(str(installed))
+
+
 def _cuda_available() -> bool:
     """True when faster-whisper's CUDA runtime is usable on this machine."""
     try:
@@ -47,6 +70,7 @@ def resolve_whisper_config() -> dict[str, Any]:
 
 def transcribe(audio_path: str | Path, config: dict[str, Any]) -> list[dict[str, str | float]]:
     """Transcribe *audio_path* locally and return its timestamped words."""
+    _check_av_compatibility()
     from faster_whisper import WhisperModel
 
     model_name = str(config.get("model") or config.get("model_name") or DEFAULT_WHISPER_CONFIG["model_name"])
@@ -66,7 +90,16 @@ def transcribe(audio_path: str | Path, config: dict[str, Any]) -> list[dict[str,
         kwargs = {"device": "cpu", "compute_type": "int8"}
 
     model = WhisperModel(model_name, **kwargs)
-    segments, _info = model.transcribe(str(audio_path), word_timestamps=True)
+    try:
+        segments, _info = model.transcribe(str(audio_path), word_timestamps=True)
+    except TypeError as error:
+        if "metadata_errors" in str(error):
+            try:
+                installed = importlib.metadata.version("av")
+            except Exception:
+                installed = "unknown"
+            raise _av_incompatibility_error(str(installed)) from error
+        raise
     words: list[dict[str, str | float]] = []
     for segment in segments:
         for word in segment.words or []:

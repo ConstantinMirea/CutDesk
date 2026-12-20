@@ -21,6 +21,31 @@ def _wait(job_id, status, timeout=2):
     raise AssertionError(f"{job_id} did not become {status}")
 
 
+def test_cpu_job_needs_gpu_false_skips_gpu_lease():
+    calls = []
+
+    class RaisingBackend:
+        def acquire(self, timeout=None, cancel_check=None, log=None):
+            calls.append("acquire")
+            raise RuntimeError("must not be called")
+
+        def release(self):
+            pass
+
+        def is_unavailable(self):
+            return False
+
+    backend = RaisingBackend()
+    jobs.set_gpu_backend(backend)
+    try:
+        job_id = jobs.submit(lambda: {"ok": True}, needs_gpu=False)
+        job = _wait(job_id, "done")
+        assert job.status == "done"
+        assert calls == []
+    finally:
+        jobs.set_gpu_backend(None)
+
+
 def test_submit_is_async_and_records_progress_eta_and_logs():
     def slow_task():
         jobs.log("started")
