@@ -121,7 +121,7 @@ def create_app() -> FastAPI:
         if entry is None:
             available = sorted(tools_module.TOOLS)
             return JSONResponse(
-                status_code=400,
+                status_code=404,
                 content={"error": "Unknown tool '{}'; known tools are {}".format(name, available)},
             )
         schema, handler = entry
@@ -131,6 +131,10 @@ def create_app() -> FastAPI:
             args["dry_run"] = False
         try:
             return JSONResponse(status_code=200, content=handler(args))
+        except FileExistsError as error:
+            return JSONResponse(status_code=409, content={"error": str(error)})
+        except FileNotFoundError as error:
+            return JSONResponse(status_code=404, content={"error": str(error)})
         except ValueError as error:
             return JSONResponse(status_code=400, content={"error": str(error)})
         except Exception as error:  # core-layer failure: say what to fix

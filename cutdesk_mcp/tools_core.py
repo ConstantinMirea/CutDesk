@@ -224,6 +224,29 @@ def _get_timeline(project_id: str):
     return TimelineProject.from_project(store.open_project(project_id))
 
 
+def _require_registered_asset(asset_id: str) -> None:
+    """A1824: refuse an asset id that is not in the asset registry.
+
+    add_clip would otherwise happily write a clip pointing at a media file that
+    was never imported, so the check runs before the project is opened or saved.
+
+    Only 64-hex registry ids are checked: a non-hex ``asset_id`` is a legacy
+    relative media path (e.g. ``media/one.mp4``), which project.assets already
+    treats as a path rather than a registry id (see ``_is_hex64`` there), so
+    pre-registry projects keep adding such clips as before.
+    """
+    if not (len(asset_id) == 64 and all(char in "0123456789abcdefABCDEF" for char in asset_id)):
+        return
+    from project import assets
+
+    try:
+        assets.get_asset_info(asset_id)
+    except ValueError:
+        raise ValueError(
+            "add_clip: asset_id '{}' is not a registered asset; run import_asset first".format(asset_id)
+        ) from None
+
+
 def _add_clip(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "add_clip"))
     track = str(_require(args, "track", "add_clip"))
@@ -236,6 +259,7 @@ def _add_clip(args: Job) -> Job:
                                {"project_id": project_id, "track": track, "asset_id": asset_id,
                                 "in": in_point, "out": out_point, "at": at},
                                "clip of asset '{}' would be added to track '{}'".format(asset_id, track))
+    _require_registered_asset(asset_id)
     from project import store
     from timeline.edits import TimelineProject
 
@@ -415,9 +439,23 @@ def _get_job(args: Job) -> Job:
         if output_path:
             result["output_path"] = str(output_path)
     elif job.status in ("failed", "cancelled"):
-        # Surface the failure loudly: the job error itself plus its log tail.
-        error_text = output.get("error") if isinstance(output, dict) else None
-        result["error"] = str(error_text) if error_text else "job '{}' is '{}'".format(job_id, job.status)
+        # Surface the failure loudly: the stored job error itself, then the
+        # output error, then the last meaningful log line.
+        _NOISE_LOGS = {"queued", "running", "waiting_gpu", "failed", "cancelled", "done"}
+        stored_error = getattr(job, "error", None)
+        error_text = None
+        if stored_error:
+            error_text = str(stored_error)
+        elif job.status == "failed":
+            output_error = output.get("error") if isinstance(output, dict) else None
+            if output_error:
+                error_text = str(output_error)
+            else:
+                meaningful = [line for line in logs if str(line) not in _NOISE_LOGS]
+                error_text = meaningful[-1] if meaningful else "job '{}' failed".format(job_id)
+        else:
+            error_text = "job '{}' was cancelled".format(job_id)
+        result["error"] = error_text
         result["logs_tail"] = logs[-20:]
     return {"result": result,
             "note": "Job '{}' is '{}'.".format(job_id, job.status)}
