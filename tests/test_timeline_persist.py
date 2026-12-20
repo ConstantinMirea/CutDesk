@@ -8,7 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from mcp import tools_core
+from cutdesk_mcp import tools_core
 from project import model, store
 from timeline.edits import TimelineProject
 
