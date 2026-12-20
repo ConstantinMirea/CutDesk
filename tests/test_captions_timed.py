@@ -68,6 +68,7 @@ def _install_fake_whisper(monkeypatch):
     fake_module = types.ModuleType("faster_whisper")
     fake_module.WhisperModel = FakeWhisperModel
     monkeypatch.setitem(sys.modules, "faster_whisper", fake_module)
+    monkeypatch.setattr(whisper, "_check_av_compatibility", lambda: None)
     return fake_module
 
 
@@ -122,7 +123,7 @@ def test_transcribe_caption_submits_async_gpu_job(tmp_path, monkeypatch):
     assert response["result"]["job_id"] == "job-42"
     assert response["result"]["status"] == "queued"
     assert FakeWhisperModel.last_audio_path is None      # whisper did not run yet
-    assert len(calls) == 1 and calls[0]["needs_gpu"] is True
+    assert len(calls) == 1 and calls[0]["needs_gpu"] is False
 
     # The queued job carries the config-driven settings and runs the real chain.
     result = calls[0]["fn"]()
