@@ -36,7 +36,7 @@ CORE_MODULES = [
 
 
 def _install_mocks() -> dict:
-    """Patch every cutdesk core module in sys.modules; return the patchers."""
+    """Patch every cutdesk core module in sys.modules; return the mocks dict."""
     mocks = {name: mock.MagicMock(name=name) for name in CORE_MODULES}
     mocks["project"].store = mocks["project.store"]
     mocks["project"].model = mocks["project.model"]
@@ -51,18 +51,21 @@ def _install_mocks() -> dict:
     mocks["audio"].loudness = mocks["audio.loudness"]
     mocks["captions"].whisper = mocks["captions.whisper"]
     mocks["captions"].burn = mocks["captions.burn"]
-    patches = {}
     for name, module in mocks.items():
-        patches[name] = mock.patch.dict(sys.modules, {name: module})
-    for patcher in patches.values():
-        patcher.start()
-    return patches
+        sys.modules[name] = module
+    return mocks
 
 
 _mock_patches: dict = {}
+_sys_modules_before: dict | None = None
+_TOKEN_MISSING = object()
+_token_before = _TOKEN_MISSING
 
 
 def setup_module() -> None:
+    global _sys_modules_before, _token_before
+    _sys_modules_before = dict(sys.modules)
+    _token_before = os.environ.get("CUTDESK_MCP_TOKEN", _TOKEN_MISSING)
     _mock_patches.update(_install_mocks())
     store = sys.modules["project.store"]
     store.create_project.return_value = {"name": "demo", "preset": "shorts", "version": 1}
@@ -120,9 +123,26 @@ def setup_module() -> None:
 
 
 def teardown_module() -> None:
-    for patcher in _mock_patches.values():
-        patcher.stop()
     _mock_patches.clear()
+    if _sys_modules_before is None:
+        return
+    sys.modules.clear()
+    sys.modules.update(_sys_modules_before)
+    if _token_before is _TOKEN_MISSING:
+        os.environ.pop("CUTDESK_MCP_TOKEN", None)
+    else:
+        os.environ["CUTDESK_MCP_TOKEN"] = _token_before
+    for name in CORE_MODULES:
+        assert sys.modules.get(name) is _sys_modules_before.get(name), \
+            "sys.modules['{}'] was not restored to its pre-setup object".format(name)
+        assert not isinstance(sys.modules.get(name), mock.MagicMock), \
+            "sys.modules still holds a MagicMock for '{}' after teardown".format(name)
+    if _token_before is _TOKEN_MISSING:
+        assert "CUTDESK_MCP_TOKEN" not in os.environ, \
+            "CUTDESK_MCP_TOKEN should be absent after teardown"
+    else:
+        assert os.environ.get("CUTDESK_MCP_TOKEN") == _token_before, \
+            "CUTDESK_MCP_TOKEN was not restored to its pre-setup value"
 
 
 def _client() -> TestClient:
