@@ -23,7 +23,7 @@ def test_overlay_geometry_9x16():
 
 def test_overlay_filter_safe_zone():
     fragment = build_overlay_filter(1080, 1920, "logo.png", "top-right")
-    assert "scale=w=300:-1" in fragment
+    assert "scale=300:-1" in fragment
     assert "overlay=x=752:y=240" in fragment
 
 

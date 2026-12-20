@@ -89,13 +89,21 @@ def isolated_config(monkeypatch, tmp_path):
     )
     real_config_path = engine_config.CONFIG_PATH
     real_local_config_path = engine_config.LOCAL_CONFIG_PATH
+    # Remember whether the sys.modules entry was a genuine module before this
+    # fixture ran (a MagicMock stand-in may be installed under the name).
+    was_real = _is_real(sys.modules.get("engine.config", engine_config))
     monkeypatch.setattr(engine_config, "CONFIG_PATH", tmp_path / "config.toml")
     monkeypatch.setattr(engine_config, "LOCAL_CONFIG_PATH", tmp_path / "config.local.toml")
     monkeypatch.setenv("CUTDESK_WORK_DIR", str(tmp_path / "work"))
     engine_config.reload()
     yield
-    # Restore the real paths and re-cache the real config so later test files
-    # (e.g. test_captions_timed) never see this fixture's tmp config.
+    # A1810: monkeypatch already restored the paths; leave the genuine
+    # engine.config module and the real config paths in place so later test
+    # files (e.g. test_burn, test_captions_timed, test_config, test_gpu_lock,
+    # test_no_internal_paths) never see this fixture's tmp config or a
+    # stand-in module object.
+    if was_real:
+        sys.modules["engine.config"] = engine_config
     engine_config.CONFIG_PATH = real_config_path
     engine_config.LOCAL_CONFIG_PATH = real_local_config_path
     engine_config.reload()
