@@ -64,6 +64,52 @@ def _capture_genuine() -> None:
     _GENUINE.setdefault("engine.config", genuine_config)
 
 
+def _unify_engine_config() -> None:
+    """Collapse engine.config to ONE module object for this session.
+
+    tests/test_compose.py loads private copies of engine.config / engine.compose
+    / engine.render with ``_load_from_file`` and keeps module-level references
+    (``engine_config``); tests/test_config.py and tests/test_gpu_lock.py may
+    bind their module-level ``engine_config`` (and their ``ConfigError``
+    import) to such a private copy while engine/gpu_lock.py does ``from engine
+    import config`` and sees the genuine sys.modules one. The patched
+    CONFIG_PATH / LOCAL_CONFIG_PATH then win on the private copy only, so the
+    config/gpu_lock tests failed on module and exception-class identity. Point
+    sys.modules['engine.config'], the engine.config attribute on the engine
+    package and EVERY holder attribute that references an engine.config module
+    (or its ConfigError class) at the one genuine object here, before each test.
+    """
+    genuine = _GENUINE.get("engine.config")
+    if genuine is None:
+        return
+    if sys.modules.get("engine.config") is not genuine:
+        sys.modules["engine.config"] = genuine
+    engine = sys.modules.get("engine")
+    if engine is not None and _is_real(engine) and getattr(engine, "config", None) is not genuine:
+        engine.config = genuine
+    # Rebind every module-level holder that references a DIFFERENT engine.config
+    # module object (the private copies tests/test_compose.py and
+    # tests/test_render.py load) or its ConfigError class, so one object wins
+    # everywhere: test_config.engine_config, test_gpu_lock.engine_config,
+    # gpu_lock.config, engine.compose.engine_config and friends.
+    genuine_config_error = genuine.ConfigError
+    for module in list(sys.modules.values()):
+        if not _is_real(module) or module is genuine:
+            continue
+        for attr in ("engine_config", "config", "ConfigError"):
+            try:
+                value = getattr(module, attr, None)
+            except Exception:
+                continue
+            if (isinstance(value, type(sys)) and value.__name__ == "engine.config"
+                    and value is not genuine):
+                setattr(module, attr, genuine)
+            elif (isinstance(value, type) and value is not genuine_config_error
+                    and getattr(value, "__module__", None) == "engine.config"
+                    and value.__name__ == "ConfigError"):
+                setattr(module, attr, genuine_config_error)
+
+
 def _restore_sys_modules(snapshot: dict) -> None:
     """Put the five guarded sys.modules entries back as they were pre-test.
 
@@ -95,6 +141,7 @@ def _restore_sys_modules(snapshot: dict) -> None:
 def _module_state_isolation():
     """Undo cross-file module/config leakage after every test."""
     _capture_genuine()
+    _unify_engine_config()
     snapshot = {}
     for name in _GUARDED_NAMES:
         if name in sys.modules:
