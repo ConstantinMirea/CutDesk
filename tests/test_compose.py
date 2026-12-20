@@ -233,9 +233,12 @@ def test_escaped_logo_quote_colon_space_unc(tmp_path, isolated_config):
     escaped = compose.escape_filter_path(awkward)
     assert "\\\\" in escaped and "\\'" in escaped and "\\:" in escaped
     assert " " not in escaped.replace("\\ ", "")  # every space escaped
-    # The overlay builder emits the escaped path, not the raw one.
+    # The overlay builder emits the quoted escaped path, not the raw one; the
+    # embedded quote closes/reopens the single-quoting ('\'').
     fragment = build_overlay_filter(1080, 1920, awkward, "top-right")
-    assert escaped in fragment
+    quoted = "'" + escaped.replace("'", "'\\''") + "'"
+    assert f"movie={quoted}," in fragment
+    assert awkward not in fragment
 
 
 def test_ass_caption_burning_escaped(tmp_path, isolated_config):
@@ -248,7 +251,8 @@ def test_ass_caption_burning_escaped(tmp_path, isolated_config):
         project, get_preset("shorts"), assets, engine_config.encoder()
     )
     graph = argv[argv.index("-filter_complex") + 1]
-    assert f"ass={compose.escape_filter_path(str(captions))}" in graph
+    quoted = "'" + compose.escape_filter_path(str(captions)).replace("'", "'\\''") + "'"
+    assert f"ass={quoted}" in graph
 
 
 def test_anullsrc_for_silent_clips(tmp_path, isolated_config):
@@ -645,3 +649,60 @@ def test_render_plan_audio_only_renders_with_ffmpeg(tmp_path, isolated_config):
     probe = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(output)],
                            capture_output=True, text=True, timeout=60)
     assert "Video:" in probe.stderr and "Audio:" in probe.stderr
+
+def test_ass_caption_path_is_single_quoted_with_logo(tmp_path, isolated_config):
+    """CutDesk P1 FAT regression: a Windows drive caption path is burned as
+    ass='<escaped>' (quoted) even when a logo overlay rides along. Unquoted,
+    FFmpeg's filtergraph parser ate one escaping level and split the path at
+    the drive colon (Unable to parse "original_size")."""
+    assets = make_assets(tmp_path)
+    project = make_project([make_clip()], {
+        "ass_path": r"E:\Media\work\captions\x.ass",
+        "logo_path": str(tmp_path / "logo.png"),
+    })
+    argv = compose.build_render_plan(
+        project, get_preset("shorts"), assets, engine_config.encoder()
+    )
+    graph = argv[argv.index("-filter_complex") + 1]
+    assert r"ass='E\:\\Media\\work\\captions\\x.ass'" in graph
+    assert r"ass=E\:" not in graph  # never the unquoted form
+    assert "overlay" in graph  # the logo overlay is still in the same graph
+
+
+def test_quote_filter_path_forms():
+    """quote_filter_path wraps the one-level escaped path in single quotes and
+    closes/reopens the quoting around an embedded quote."""
+    quote = _overlay.quote_filter_path
+    assert quote(r"D:\a\x.ass") == r"'D\:\\a\\x.ass'"
+    assert quote(r"\\SRV\share\l.png") == r"'\\\\SRV\\share\\l.png'"
+    assert quote(r"C:\it's.ass") == "'C\\:\\\\it\\'\\''s.ass'"
+    assert compose.quote_filter_path(r"C:\it's.ass") == quote(r"C:\it's.ass")
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not on PATH")
+def test_quoted_paths_parse_in_real_ffmpeg(tmp_path):
+    """Real ffmpeg accepts the quoted ass= and movie= paths, including a
+    directory with spaces, a comma, a semicolon and single quotes."""
+    import subprocess
+    awkward = tmp_path / "it's a dir, x;y"
+    awkward.mkdir()
+    ass = awkward / "c'aps.ass"
+    ass.write_text(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 64\nPlayResY: 64\n\n"
+        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,20\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:01.00,Default,hi\n",
+        encoding="utf-8",
+    )
+    logo = awkward / "lo'go.png"
+    shutil.copy(Path(__file__).parent / "fixtures" / "placeholder-logo.png", logo)
+    graph = (
+        _overlay.build_overlay_filter(64, 64, str(logo))
+        + f"[lv];[lv]ass={_overlay.quote_filter_path(str(ass))}"
+    )
+    result = subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:d=0.1",
+         "-filter_complex", graph, "-f", "null", "-"],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr

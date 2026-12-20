@@ -16,13 +16,15 @@ TOP_MARGIN_FRACTION = 0.125
 
 
 def escape_filter_path(path: str) -> str:
-    """Escape a path for use inside an FFmpeg filter string (A1781).
+    """Escape a path for an FFmpeg filter *option value* (A1781).
 
-    Backslashes are doubled, single quotes become a backslash-quote and every
-    remaining metacharacter (colon, comma, semicolon, bracket, percent, space)
-    is backslash-escaped, so UNC paths, spaces, quotes and colons survive.
+    Backslashes are doubled and every option-level metacharacter (colon,
+    comma, semicolon, bracket, equals, percent, quote, space) is
+    backslash-escaped exactly once. This is one escaping level only; the
+    filtergraph parser strips another level, so a filter string must embed
+    the result via ``quote_filter_path`` (CutDesk P1 FAT fix).
     """
-    text = str(path).replace("\\", "\\\\").replace("'", "\\'")
+    text = str(path).replace("\\", "\\\\")
     escaped: list[str] = []
     for char in text:
         if char in ":;[]=%',\" \t":
@@ -30,6 +32,18 @@ def escape_filter_path(path: str) -> str:
         else:
             escaped.append(char)
     return "".join(escaped)
+
+
+def quote_filter_path(path: str) -> str:
+    """Return a filtergraph-safe, single-quoted, option-escaped path.
+
+    FFmpeg unescapes a filter argument twice (filtergraph level, then option
+    level). The single quotes protect the option-level escaping from the
+    filtergraph level; a quote inside the path closes the quoting, emits a
+    graph-escaped quote and reopens it (``'\\''``). Verified with ffmpeg
+    9.0.1 for drive paths, UNC paths, spaces, commas, semicolons and quotes.
+    """
+    return "'" + escape_filter_path(path).replace("'", "'\\''") + "'"
 
 
 def load_brand_manifest(manifest_path=None) -> dict | None:
@@ -87,7 +101,7 @@ def build_overlay_filter(
     if not 0 <= opacity <= 1:
         raise ValueError("opacity must be between 0 and 1")
     geometry = overlay_geometry(frame_width, frame_height, position)
-    escaped_logo = escape_filter_path(logo_path)
+    escaped_logo = quote_filter_path(logo_path)
     return (
         f"movie={escaped_logo},scale={geometry['width']}:-1,"
         f"colorchannelmixer=aa={opacity:g}[logo];[0:v][logo]overlay="
@@ -113,7 +127,7 @@ def build_render_filtergraph(
     loudnorm_params = {} if loudnorm_params is None else loudnorm_params
     voice_label, music_label = audio_labels
     geometry = overlay_geometry(frame_width, frame_height, position)
-    escaped_logo = escape_filter_path(logo_path)
+    escaped_logo = quote_filter_path(logo_path)
     overlay = (
         f"movie={escaped_logo},scale={geometry['width']}:-1,"
         f"colorchannelmixer=aa={opacity:g}[logo];{video_label}[logo]overlay="

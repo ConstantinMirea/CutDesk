@@ -6,8 +6,8 @@ input segment (per-clip -ss/-t) joined with the concat filter in track order,
 clips without an audio stream get anullsrc audio, audio-track clips are ducked
 and amix-ed, the fit mode (crop / pad / blur-pad) never stretches the picture,
 the logo rides as an ``-i`` input referenced by its stream label (never as
-movie= inside a filter), ASS captions are burned with the escaped ``ass``
-filter and loudness is normalised with the CutDesk loudnorm filter.
+movie= inside a filter), ASS captions are burned with the quoted, escaped
+``ass`` filter path and loudness is normalised with the CutDesk loudnorm filter.
 ``resolve_encoder`` auto-detects the GPU vendor (AMD -> h264_amf,
 Nvidia -> h264_nvenc, otherwise libx264) while honouring ``[encoder] prefer``
 and ``allow_cpu_fallback``.
@@ -27,28 +27,16 @@ from presets.platforms import Preset
 from audio.duck import build_duck_filter
 from audio.loudness import loudnorm_filter, measure_loudness
 from engine import config as engine_config
-from visual.overlay import load_brand_manifest, overlay_geometry
+from visual.overlay import (  # noqa: F401 - escape_filter_path re-exported
+    escape_filter_path,
+    load_brand_manifest,
+    overlay_geometry,
+    quote_filter_path,
+)
 
 FIT_MODES = ("crop", "pad", "blur-pad")
 _VENDOR_ENCODERS = {"amd": "h264_amf", "nvidia": "h264_nvenc"}
 _AUDIO_TRACK_KINDS = ("audio", "voice", "music")
-
-
-def escape_filter_path(path: str) -> str:
-    """Escape a Windows path for use inside an FFmpeg filter string.
-
-    Backslashes are doubled, single quotes become a backslash-quote and every
-    remaining metacharacter (colon, comma, semicolon, bracket, percent, space)
-    is backslash-escaped, so UNC paths, spaces, quotes and colons survive.
-    """
-    text = str(path).replace("\\", "\\\\").replace("'", "\\'")
-    escaped: list[str] = []
-    for char in text:
-        if char in ":;[]=%',\" \t":
-            escaped.append("\\" + char)
-        else:
-            escaped.append(char)
-    return "".join(escaped)
 
 
 def _asset_sha256(path: str) -> str:
@@ -474,7 +462,7 @@ def _stage_captions(ctx: dict[str, Any]) -> None:
     render_settings = project.get("render_settings") or {}
     caption_path = render_settings.get("caption_path") or render_settings.get("ass_path")
     if caption_path:
-        ctx["caption_filter"] = f"ass={escape_filter_path(str(caption_path))}"
+        ctx["caption_filter"] = f"ass={quote_filter_path(str(caption_path))}"
 
 
 def _stage_loudnorm(ctx: dict[str, Any]) -> None:

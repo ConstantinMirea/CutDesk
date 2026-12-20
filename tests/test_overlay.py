@@ -97,7 +97,9 @@ def test_overlay_filter_escapes_movie_path():
     assert escaped.startswith("\\\\\\\\")
     assert "\\'" in escaped and "\\:" in escaped and "\\ " in escaped
     fragment = build_overlay_filter(1080, 1920, awkward, "top-right")
-    assert f"movie={escaped}," in fragment
+    quoted = "'" + escaped.replace("'", "'\\''") + "'"
+    assert quoted == _overlay.quote_filter_path(awkward)
+    assert f"movie={quoted}," in fragment
     assert r"share\my" not in fragment  # the raw path never appears
 
 
@@ -131,3 +133,13 @@ def test_compose_logo_dict_explicit_path_and_manifest_primary():
     bare = {"render_settings": {"logo": {"position": "top-right", "opacity": 0.5, "safe_zone": True}},
             "_manifest": None}
     assert _resolve_logo_path(bare) is None  # no dict-string fallback, no crash
+
+def test_movie_paths_are_single_quoted_in_both_builders():
+    """CutDesk P1 FAT regression: both overlay builders embed the logo as
+    movie='<escaped>' so a UNC path survives FFmpeg's filtergraph parser."""
+    unc = r"\\FILESRV\Share\brand\shield-primary.png"
+    expected = r"movie='\\\\FILESRV\\Share\\brand\\shield-primary.png',"
+    assert expected in build_overlay_filter(1080, 1920, unc)
+    graph = _overlay.build_render_filtergraph("[v0]", ("[voice]", "[music]"), 1080, 1920, unc)
+    assert expected in graph
+    assert r"movie=\\" not in graph  # never the unquoted form
