@@ -34,11 +34,19 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 #: Modules tests/test_compose.py can install privately; the five leaf names
-#: named in the job spec plus the parent packages they hang under.
+#: named in the job spec plus the parent packages they hang under. A1813
+#: extends the guard with every CORE_MODULES name so a MagicMock stand-in
+#: installed by tests/test_mcp_server.py can never resolve for a later file.
 _GUARDED_NAMES = (
     "engine.config", "engine.compose", "engine.render",
     "presets.platforms", "visual.overlay",
     "engine", "presets", "visual",
+    "project", "project.store", "project.model", "project.assets",
+    "timeline", "timeline.edits",
+    "engine.probe", "engine.ffmpeg",
+    "jobqueue", "jobqueue.jobs",
+    "audio", "audio.duck", "audio.loudness",
+    "captions", "captions.whisper", "captions.burn",
 )
 
 #: The genuine module objects, captured at session start by _capture_genuine().
