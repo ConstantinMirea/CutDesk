@@ -77,7 +77,9 @@ def _overlay_logo(args: Job) -> Job:
     logo_path = overlay_module.resolve_logo_path(manifest, "logos.primary")
     fragment = overlay_module.build_overlay_filter(timeline.width, timeline.height, logo_path,
                                                   position=position, opacity=opacity)
-    _save_render_settings(project_id, "logo", {"position": position, "opacity": opacity, "safe_zone": safe_zone})
+    _save_render_settings(project_id, "logo",
+                          {"position": position, "opacity": opacity, "safe_zone": safe_zone,
+                           "path": str(logo_path)})
     settings = _saved_render_settings(project_id)
     return {"result": {"project_id": project_id, "render_settings": settings,
                        "filter": fragment},
@@ -300,6 +302,9 @@ def _transcribe_caption(args: Job) -> Job:
             render_settings["captions"] = {"transcript": transcript,
                                            "ass_path": str(ass_path),
                                            "style": style}
+            # A1822: compose reads the caption script from the top-level
+            # render_settings, so the ass path is mirrored there too.
+            render_settings["ass_path"] = str(ass_path)
             store.save_project(project)
         except Exception:
             pass
@@ -311,7 +316,10 @@ def _transcribe_caption(args: Job) -> Job:
         return {"word_count": len(words), "words": words, "note": note}
 
     try:
-        job_id = jobs_module.submit(_run_transcription, needs_gpu=True)
+        # A1822: only a GPU whisper device needs a GPU lease; a CPU config
+        # submits without one so the queue never waits for a GPU lock.
+        needs_gpu = str(config.get("device", "")).lower().startswith("cuda")
+        job_id = jobs_module.submit(_run_transcription, needs_gpu=needs_gpu)
     except Exception as error:  # queue refused the job (e.g. no GPU backend)
         return {"result": {"project_id": project_id, "asset_id": asset_id, "status": "queued",
                            "error": str(error)},

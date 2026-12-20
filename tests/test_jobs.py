@@ -66,3 +66,29 @@ def test_cancel_uses_checkpoints_and_retry_requeues_failure():
     assert jobs.retry_job(failed_id)
     assert _wait(failed_id, "done").status == "done"
     assert len(attempts) == 2
+
+
+def test_cpu_job_needs_gpu_false_skips_gpu_lease():
+    """A1822: a needs_gpu=False job never takes a GPU lease: the queue backend
+    is not consulted, even when a GPU backend that would fail is installed."""
+    calls = []
+
+    class ExplodingBackend:
+        def acquire(self, timeout=None, cancel_check=None, log=None):
+            calls.append("acquire")
+            raise RuntimeError("must not be called")
+
+        def release(self):
+            calls.append("release")
+
+        def is_unavailable(self):
+            return False
+
+    jobs.set_gpu_backend(ExplodingBackend())
+    try:
+        job_id = jobs.submit(lambda: {"ok": True}, needs_gpu=False)
+        completed = _wait(job_id, "done")
+        assert completed.status == "done"
+    finally:
+        jobs.set_gpu_backend(None)
+    assert calls == []

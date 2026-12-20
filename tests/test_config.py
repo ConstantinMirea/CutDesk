@@ -122,6 +122,17 @@ def test_encoder_auto_uses_software(monkeypatch, tmp_path):
     assert engine_config.encoder()["vcodec"] == "h264_nvenc"
 
 
+def test_media_roots_and_output_dir_defaults_empty_config(monkeypatch, tmp_path):
+    """A1822: with an empty config media_roots() == [str(work_dir())] and the
+    default output_dir() (<work_dir>/renders) sits inside that default root."""
+    _write_base("")
+    engine_config.reload()
+    assert engine_config.media_roots() == [str(engine_config.work_dir())]
+    output_dir = engine_config.output_dir()
+    assert output_dir == engine_config.work_dir() / "renders"
+    assert output_dir.is_relative_to(Path(engine_config.media_roots()[0]))
+
+
 def test_accessor_defaults(monkeypatch, tmp_path):
     _write_base("[server]\nport = 8003\nbind = 'localhost'\nlan = false\n")
     engine_config.reload()

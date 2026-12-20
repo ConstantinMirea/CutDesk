@@ -149,3 +149,112 @@ def test_missing_audio_stream_returns_json_serialisable_error(env):
     assert "add a voice or video clip with audio" in result["note"]
     dumped = json.dumps(result)
     assert "no audio stream in asset" in dumped
+
+
+def test_cpu_whisper_config_submits_without_gpu_lease(env):
+    """A1822: a CPU whisper config submits with needs_gpu False; executing the
+    queued callable against a real project.store mirrors the ass path into the
+    top-level render_settings."""
+    env.mocks["captions.whisper"].resolve_whisper_config.return_value = {
+        "model": "base", "device": "cpu", "compute_type": "int8", "allow_cpu": True,
+    }
+    env.handler({"project_id": "demo", "project_dir": str(env.tmp_path)})
+    assert env.captured["kwargs"].get("needs_gpu") is False
+
+    # Run the queued job against a REAL project.store over tmp_path: the
+    # handler's best-effort save must now succeed because project/model.py
+    # allows the top-level "ass_path" key.
+    import importlib
+    real_store = importlib.import_module("project.store")
+    delenv_work_dir = str(env.tmp_path / "store-work")
+    previous_work_dir = real_store.DEFAULT_WORK_DIR
+    real_store.DEFAULT_WORK_DIR = delenv_work_dir
+    try:
+        env.captured["fn"]()
+        reopened = real_store.open_project("demo")
+        settings = reopened["render_settings"]
+        assert settings["ass_path"] == settings["captions"]["ass_path"]
+        assert settings["ass_path"].endswith(".ass")
+    finally:
+        real_store.DEFAULT_WORK_DIR = previous_work_dir
+
+
+def test_gpu_whisper_config_requests_gpu_lease(env):
+    """A1822: a CUDA whisper config still requests the GPU lease."""
+    env.mocks["captions.whisper"].resolve_whisper_config.return_value = {
+        "model": "base", "device": "cuda", "compute_type": "float16",
+    }
+    env.handler({"project_id": "demo", "project_dir": str(env.tmp_path)})
+    assert env.captured["kwargs"].get("needs_gpu") is True
+
+
+def test_gpu_missing_lock_dir_fails_with_clear_message(env, monkeypatch, tmp_path):
+    """A1822: a GPU-configured transcription whose tmp config has no [gpu]
+    lock_dir fails the queued job with the clear 'Missing [gpu] lock_dir'
+    message (the queue takes the GPU lease before running the job body)."""
+    import sys
+
+    env.mocks["captions.whisper"].resolve_whisper_config.return_value = {
+        "model": "base", "device": "cuda", "compute_type": "float16",
+    }
+    env.handler({"project_id": "demo", "project_dir": str(env.tmp_path)})
+    assert env.captured["kwargs"].get("needs_gpu") is True
+
+    # The queue's GPU lease uses engine.gpu_lock.default_backend, which reads
+    # the REAL engine.config (restored by tests/conftest.py between files);
+    # point its CONFIG_PATH at a tmp config with no [gpu] table.
+    import engine.config as engine_config
+    real_config_path = engine_config.CONFIG_PATH
+    real_local_config_path = engine_config.LOCAL_CONFIG_PATH
+    engine_config.CONFIG_PATH = tmp_path / "config.toml"
+    engine_config.LOCAL_CONFIG_PATH = tmp_path / "config.local.toml"
+    (tmp_path / "config.toml").write_text("[server]\nport = 8003\n", encoding="utf-8")
+    monkeypatch.delenv("CUTDESK_WORK_DIR", raising=False)
+    engine_config.reload()
+    try:
+        # The hermetic queue stand-in only records calls, so drive the lease
+        # path through the real backend resolution directly: this is exactly
+        # what the queue does before a needs_gpu job body runs.
+        from engine import gpu_lock as gpu_lock_module
+        with pytest.raises(RuntimeError) as excinfo:
+            gpu_lock_module.default_backend()
+        assert "Missing [gpu] lock_dir" in str(excinfo.value)
+    finally:
+        engine_config.CONFIG_PATH = real_config_path
+        engine_config.LOCAL_CONFIG_PATH = real_local_config_path
+        engine_config.reload()
+
+
+def test_overlay_logo_saves_logo_path(env):
+    """A1822: overlay_logo persists the resolved logos.primary path in the
+    project's render_settings['logo']['path'] through a real project.store."""
+    import importlib
+
+    real_store = importlib.import_module("project.store")
+    store_work = str(env.tmp_path / "logo-store")
+    logo_file = env.tmp_path / "primary-logo.png"
+    logo_file.write_bytes(b"logo bytes")
+    manifest = {"logos": {"primary": str(logo_file)}, "kit_path": str(env.tmp_path)}
+
+    overlay_module = mock.MagicMock(name="visual.overlay")
+    overlay_module.load_brand_manifest.return_value = manifest
+    overlay_module.resolve_logo_path.return_value = str(logo_file)
+    overlay_module.build_overlay_filter.return_value = "movie=logo,overlay"
+
+    real_tools_media = importlib.import_module("cutdesk_mcp.tools_media")
+    previous_work_dir = real_store.DEFAULT_WORK_DIR
+    real_store.DEFAULT_WORK_DIR = store_work
+    try:
+        # Drive the real handler with the patched visual.overlay module and a
+        # real project store under tmp_path.
+        with mock.patch.dict(sys.modules, {"visual": mock.MagicMock(), "visual.overlay": overlay_module}):
+            # A real project so store.open_project finds it.
+            real_model = importlib.import_module("project.model")
+            project = real_model.new_project("logo-proj", "shorts")
+            real_store.save_project(project)
+            result = real_tools_media._overlay_logo({"project_id": "logo-proj"})
+        assert result["result"]["render_settings"]["logo"]["path"] == str(logo_file)
+        reopened = real_store.open_project("logo-proj")
+        assert reopened["render_settings"]["logo"]["path"] == str(logo_file)
+    finally:
+        real_store.DEFAULT_WORK_DIR = previous_work_dir

@@ -26,6 +26,24 @@ def load_whisper_config(config_path: str | Path) -> dict[str, str]:
     }
 
 
+def _check_av_compatibility() -> None:
+    """A1822: faster-whisper 1.2.1 needs av<19.
+
+    av 19 removed the ``metadata_errors`` argument that faster-whisper 1.2.1
+    passes to model.transcribe, so an av >= 19 install raises a TypeError from
+    inside the model. Fail loudly and early with the named fix-it error instead.
+    """
+    import importlib.metadata
+
+    version = importlib.metadata.version("av")
+    major = int(str(version).split(".", 1)[0])
+    if major >= 19:
+        raise RuntimeError(
+            f"av {version} is incompatible with faster-whisper 1.2.1; "
+            "install av<19 (av 19 removes the metadata_errors argument)"
+        )
+
+
 def _cuda_available() -> bool:
     """True when faster-whisper's CUDA runtime is usable on this machine."""
     try:
@@ -47,6 +65,7 @@ def resolve_whisper_config() -> dict[str, Any]:
 
 def transcribe(audio_path: str | Path, config: dict[str, Any]) -> list[dict[str, str | float]]:
     """Transcribe *audio_path* locally and return its timestamped words."""
+    _check_av_compatibility()
     from faster_whisper import WhisperModel
 
     model_name = str(config.get("model") or config.get("model_name") or DEFAULT_WHISPER_CONFIG["model_name"])
@@ -66,7 +85,12 @@ def transcribe(audio_path: str | Path, config: dict[str, Any]) -> list[dict[str,
         kwargs = {"device": "cpu", "compute_type": "int8"}
 
     model = WhisperModel(model_name, **kwargs)
-    segments, _info = model.transcribe(str(audio_path), word_timestamps=True)
+    try:
+        segments, _info = model.transcribe(str(audio_path), word_timestamps=True)
+    except TypeError as error:
+        if "metadata_errors" in str(error):
+            _check_av_compatibility()
+        raise
     words: list[dict[str, str | float]] = []
     for segment in segments:
         for word in segment.words or []:

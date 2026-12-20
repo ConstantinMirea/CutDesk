@@ -154,7 +154,14 @@ def encoder() -> dict:
 
 
 def media_roots() -> list[str]:
-    """[paths] media_roots, else the work dir."""
+    """[paths] media_roots, else the work dir.
+
+    A1822 render-output rule: renders always go to output_dir(); the default
+    output_dir() (<work_dir>/renders) sits inside the default media root
+    [work_dir]. engine.render._refuse_bad_output allows outputs inside
+    output_dir() and its subfolders and refuses any output that lies inside
+    another media root or equals an input file.
+    """
     raw = get_config().get("paths", {}).get("media_roots")
     if raw:
         return [str(item) for item in raw]

@@ -7,7 +7,7 @@ import json
 
 PROJECT_SCHEMA_VERSION = 1
 
-RENDER_SETTING_KEYS = ("overlay", "duck", "loudness", "captions", "fit")
+RENDER_SETTING_KEYS = ("overlay", "duck", "loudness", "captions", "fit", "ass_path", "logo")
 
 _PROJECT_KEYS = ("name", "preset", "version", "created_at", "tracks", "overlays", "asset_refs", "schema_version", "render_settings")
 _TRACK_KEYS = ("track_id", "kind", "clips")
@@ -84,7 +84,7 @@ def validate_project(project: dict) -> None:
     for key in project["render_settings"]:
         if key not in RENDER_SETTING_KEYS:
             raise ValueError(
-                "Unknown render_settings key: {}; allowed keys: overlay, duck, loudness, captions, fit".format(key)
+                "Unknown render_settings key: {}; allowed keys: overlay, duck, loudness, captions, fit, ass_path, logo".format(key)
             )
     for track in project["tracks"]:
         _require(track, _TRACK_KEYS, "track")

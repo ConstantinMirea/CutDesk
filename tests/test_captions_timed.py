@@ -102,6 +102,10 @@ def test_transcribe_caption_submits_async_gpu_job(tmp_path, monkeypatch):
     FakeWhisperModel.last_audio_path = None
     FakeWhisperModel.last_init_kwargs = None
     FakeWhisperModel.last_model_name = None
+    # A1822: the test config sets device "cpu", so the submit now carries
+    # needs_gpu False; the av>=19 compatibility check itself is exercised by
+    # tests/test_whisper.py, so it is a no-op here.
+    monkeypatch.setattr(whisper, "_check_av_compatibility", lambda: None)
 
     def _fake_submit(fn, *args, needs_gpu=False, **kwargs):
         calls.append({"fn": fn, "needs_gpu": needs_gpu, "args": args})
@@ -122,7 +126,7 @@ def test_transcribe_caption_submits_async_gpu_job(tmp_path, monkeypatch):
     assert response["result"]["job_id"] == "job-42"
     assert response["result"]["status"] == "queued"
     assert FakeWhisperModel.last_audio_path is None      # whisper did not run yet
-    assert len(calls) == 1 and calls[0]["needs_gpu"] is True
+    assert len(calls) == 1 and calls[0]["needs_gpu"] is False
 
     # The queued job carries the config-driven settings and runs the real chain.
     result = calls[0]["fn"]()

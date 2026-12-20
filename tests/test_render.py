@@ -73,6 +73,117 @@ sys.modules.clear()
 sys.modules.update(_PRE_IMPORT_MODULES)
 
 
+@pytest.fixture(autouse=True)
+def _tmp_config(monkeypatch, tmp_path):
+    """A1822: every test in this file reads its engine.config from a tmp
+    config.toml with [paths] work_dir and output_dir under tmp_path, so no test
+    ever writes outside tmp_path. The real paths and the real config are
+    restored afterwards so later test files never see this config."""
+    work_dir = tmp_path / "work"
+    output_dir = tmp_path / "out"
+    config_text = (
+        "[paths]\n"
+        f"work_dir = {_q(str(work_dir))}\n"
+        f"output_dir = {_q(str(output_dir))}\n"
+    )
+    (tmp_path / "config.toml").write_text(config_text, encoding="utf-8")
+    real_config_path = engine_config.CONFIG_PATH
+    real_local_config_path = engine_config.LOCAL_CONFIG_PATH
+    monkeypatch.setattr(engine_config, "CONFIG_PATH", tmp_path / "config.toml")
+    monkeypatch.setattr(engine_config, "LOCAL_CONFIG_PATH", tmp_path / "config.local.toml")
+    monkeypatch.delenv("CUTDESK_WORK_DIR", raising=False)
+    monkeypatch.delenv("CUTDESK_MCP_TOKEN", raising=False)
+    engine_config.reload()
+    yield
+    engine_config.CONFIG_PATH = real_config_path
+    engine_config.LOCAL_CONFIG_PATH = real_local_config_path
+    engine_config.reload()
+
+
+def _q(value: str) -> str:
+    """Quote a string as a TOML basic string (Windows backslashes doubled)."""
+    return '"' + str(value).replace("\\", "\\\\") + '"'
+
+
+def test_default_config_render_writes_under_output_dir(monkeypatch, tmp_path):
+    """A1822: the default config (no media_roots, no output_dir) renders under
+    engine.config.output_dir() (= <work_dir>/renders), which sits inside the
+    default media root, so the guard accepts it."""
+    work_dir = tmp_path / "work2"
+    (tmp_path / "config.toml").write_text(
+        f"[paths]\nwork_dir = {_q(str(work_dir))}\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(engine_config, "CONFIG_PATH", tmp_path / "config.toml")
+    monkeypatch.setattr(engine_config, "LOCAL_CONFIG_PATH", tmp_path / "config.local.toml")
+    engine_config.reload()
+
+    project = make_registered_project(tmp_path, "demo-default")
+    project["work_dir"] = str(work_dir)
+
+    def fake_ffmpeg(command, progress_callback, cancel_callback):
+        Path(command[-1]).write_bytes(b"rendered by test")
+        progress_callback(2.0, None)
+        cancel_callback()
+        return {"encoder_version": "ffmpeg version test"}
+
+    monkeypatch.setattr(render_module, "run_ffmpeg", fake_ffmpeg)
+    job_id = render_module.render(project, get_preset("shorts"))
+    job = _wait_for_terminal(job_id)
+    assert job.status == "done"
+    output_dir = engine_config.output_dir()
+    assert output_dir == work_dir / "renders"
+    files = list(output_dir.glob("demo-default-*.mp4"))
+    assert len(files) == 1
+    assert files[0].is_file()
+    assert files[0].is_relative_to(output_dir)
+
+
+def test_explicit_output_dir_outside_work_dir_accepted(monkeypatch, tmp_path):
+    """A1822: an explicitly configured [paths] output_dir outside work_dir is
+    honoured and the guard accepts the render output there."""
+    output_dir = tmp_path / "out"
+    project = make_registered_project(tmp_path, "demo-out")
+
+    def fake_ffmpeg(command, progress_callback, cancel_callback):
+        Path(command[-1]).write_bytes(b"rendered by test")
+        progress_callback(2.0, None)
+        cancel_callback()
+        return {"encoder_version": "ffmpeg version test"}
+
+    monkeypatch.setattr(render_module, "run_ffmpeg", fake_ffmpeg)
+    job_id = render_module.render(project, get_preset("shorts"))
+    job = _wait_for_terminal(job_id)
+    assert job.status == "done"
+    assert engine_config.output_dir() == output_dir
+    files = list(output_dir.glob("demo-out-*.mp4"))
+    assert len(files) == 1
+    assert files[0].is_relative_to(output_dir)
+
+
+def test_output_equal_to_input_refused(tmp_path):
+    """A1822: a render output equal to an input file is refused."""
+    source = tmp_path / "input.mp4"
+    source.write_bytes(b"source bytes")
+    with pytest.raises(ValueError) as excinfo:
+        render_module._refuse_bad_output(source, [source])
+    assert "equal to the input" in str(excinfo.value)
+
+
+def test_output_inside_other_media_root_refused(tmp_path):
+    """A1822: an output inside another media root (not inside output_dir) is
+    refused with the 'inside the media root' message."""
+    media_root = tmp_path / "media"
+    (tmp_path / "config.toml").write_text(
+        f"[paths]\nmedia_roots = [{_q(str(media_root))}]\noutput_dir = {_q(str(tmp_path / 'out'))}\n",
+        encoding="utf-8",
+    )
+    engine_config.reload()
+    output = media_root / "renders" / "x.mp4"
+    with pytest.raises(ValueError) as excinfo:
+        render_module._refuse_bad_output(output, [])
+    assert "inside the media root" in str(excinfo.value)
+
+
 @pytest.fixture
 def nvenc_preferred_config(monkeypatch, tmp_path):
     """Config whose preferred encoder is h264_nvenc (encoder().vcodec == h264_nvenc)."""
