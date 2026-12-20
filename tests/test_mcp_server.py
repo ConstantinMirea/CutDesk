@@ -89,6 +89,73 @@ def _install_real_compose() -> None:
 _mock_patches: dict = {}
 
 
+#: Parent package -> child module names, used to re-bind package attributes
+#: after the session-wide MagicMock install is torn down (A1813).
+_PARENT_CHILDREN = {
+    "project": ("store", "model", "assets"),
+    "timeline": ("edits",),
+    "engine": ("probe", "ffmpeg", "render", "compose"),
+    "jobqueue": ("jobs",),
+    "presets": ("platforms",),
+    "visual": ("overlay",),
+    "audio": ("duck", "loudness"),
+    "captions": ("whisper", "burn"),
+}
+
+
+def _restore_core_modules() -> None:
+    """A1813: undo the session-wide MagicMock install completely.
+
+    After teardown_module() finishes, sys.modules holds the genuine repo
+    modules for every CORE_MODULES name again, every parent package's child
+    attribute points at the genuine submodule, and the cutdesk_mcp modules are
+    re-imported from disk so none of them keeps a MagicMock reference captured
+    while the core modules were patched. Later test files then see genuine
+    project/engine/timeline modules.
+    """
+    import importlib
+
+    # Drop the mocked module objects so the genuine ones can be re-imported.
+    for name in CORE_MODULES:
+        sys.modules.pop(name, None)
+    for name in ("cutdesk_mcp.tools", "cutdesk_mcp.tools_core",
+                 "cutdesk_mcp.tools_media", "cutdesk_mcp.server",
+                 "cutdesk_mcp.transport"):
+        sys.modules.pop(name, None)
+
+    # Re-import the genuine modules in dependency order. Importing a package
+    # first registers it in sys.modules, so later child imports see it; the
+    # explicit parent import also wires the package attribute that
+    # ``from engine import compose`` resolves via _handle_fromlist.
+    for parent, children in _PARENT_CHILDREN.items():
+        parent_module = importlib.import_module(parent)
+        for child in children:
+            full_name = "{}.{}".format(parent, child)
+            if full_name in sys.modules and not isinstance(sys.modules[full_name], mock.MagicMock):
+                continue
+            child_module = importlib.import_module(full_name)
+            setattr(parent_module, child, child_module)
+
+    # Re-wire any parent attribute that import machinery left as a MagicMock
+    # stand-in (auto-generated attribute access on the package mock).
+    for parent, children in _PARENT_CHILDREN.items():
+        parent_module = sys.modules.get(parent)
+        if parent_module is None or isinstance(parent_module, mock.MagicMock):
+            continue
+        for child in children:
+            child_module = sys.modules.get("{}.{}".format(parent, child))
+            if child_module is not None and not isinstance(child_module, mock.MagicMock):
+                setattr(parent_module, child, child_module)
+
+    # cutdesk_mcp.server imports cutdesk_mcp.tools at module level; import it
+    # first so the aggregator sees the freshly re-imported handler modules.
+    import cutdesk_mcp.tools as tools_module  # noqa: F401
+    tools_module._TIMELINES.clear()
+    # Drop the test token so later files use their own auth state; conftest's
+    # per-test fixture re-establishes the real config cache.
+    os.environ.pop("CUTDESK_MCP_TOKEN", None)
+
+
 def setup_module() -> None:
     _mock_patches.update(_install_mocks())
     _install_real_compose()
@@ -193,6 +260,7 @@ def teardown_module() -> None:
     for patcher in _mock_patches.values():
         patcher.stop()
     _mock_patches.clear()
+    _restore_core_modules()
 
 
 def _client() -> TestClient:

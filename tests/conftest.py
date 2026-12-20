@@ -34,11 +34,19 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 #: Modules tests/test_compose.py can install privately; the five leaf names
-#: named in the job spec plus the parent packages they hang under.
+#: named in the job spec plus the parent packages they hang under. A1813 also
+#: guards every CORE_MODULES name tests/test_mcp_server.py session-mocks, so a
+#: leaked MagicMock stand-in is restored to the genuine module after each test.
 _GUARDED_NAMES = (
     "engine.config", "engine.compose", "engine.render",
     "presets.platforms", "visual.overlay",
     "engine", "presets", "visual",
+    "project", "project.store", "project.model", "project.assets",
+    "timeline", "timeline.edits",
+    "engine.probe", "engine.ffmpeg",
+    "jobqueue", "jobqueue.jobs",
+    "audio", "audio.duck", "audio.loudness",
+    "captions", "captions.whisper", "captions.burn",
 )
 
 #: The genuine module objects, captured at session start by _capture_genuine().
@@ -57,7 +65,13 @@ def _capture_genuine() -> None:
     genuine_config = importlib.import_module("engine.config")
     for name in ("engine", "presets", "visual",
                  "engine.config", "engine.compose", "engine.render",
-                 "presets.platforms", "visual.overlay"):
+                 "presets.platforms", "visual.overlay",
+                 "project", "project.store", "project.model", "project.assets",
+                 "timeline", "timeline.edits",
+                 "engine.probe", "engine.ffmpeg",
+                 "jobqueue", "jobqueue.jobs",
+                 "audio", "audio.duck", "audio.loudness",
+                 "captions", "captions.whisper", "captions.burn"):
         module = sys.modules.get(name)
         if _is_real(module) and name not in _GENUINE:
             _GENUINE[name] = module
