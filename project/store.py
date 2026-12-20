@@ -43,6 +43,8 @@ def _write_project(project: dict, project_dir: Path) -> None:
 
 def create_project(name: str, preset: str, work_dir=None) -> dict:
     project_dir = _project_dir(name, work_dir)
+    if project_dir.exists():
+        raise FileExistsError("project '{}' already exists".format(name))
     project_dir.mkdir(parents=True, exist_ok=False)
     project = model.new_project(name, preset)
     _write_project(project, project_dir)
@@ -51,6 +53,8 @@ def create_project(name: str, preset: str, work_dir=None) -> dict:
 
 def open_project(name: str, work_dir=None) -> dict:
     current = _project_dir(name, work_dir) / "current.json"
+    if not current.is_file():
+        raise FileNotFoundError("project '{}' not found".format(name))
     with current.open(encoding="utf-8") as project_file:
         return model.migrate_project(json.load(project_file))
 
@@ -69,6 +73,8 @@ def duplicate_project(name: str, new_name: str, work_dir=None) -> dict:
     duplicate["version"] = model.PROJECT_SCHEMA_VERSION
     duplicate["created_at"] = model.new_project(new_name, duplicate["preset"])["created_at"]
     project_dir = _project_dir(new_name, work_dir)
+    if project_dir.exists():
+        raise FileExistsError("project '{}' already exists".format(new_name))
     project_dir.mkdir(parents=True, exist_ok=False)
     _write_project(duplicate, project_dir)
     return duplicate
@@ -76,8 +82,9 @@ def duplicate_project(name: str, new_name: str, work_dir=None) -> dict:
 
 def delete_project(name: str, work_dir=None) -> None:
     project_dir = _project_dir(name, work_dir)
-    if project_dir.exists():
-        shutil.rmtree(project_dir)
+    if not project_dir.exists():
+        raise FileNotFoundError("project '{}' not found".format(name))
+    shutil.rmtree(project_dir)
 
 
 def save_project(project: dict, work_dir=None) -> dict:

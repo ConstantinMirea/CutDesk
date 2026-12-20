@@ -961,3 +961,208 @@ def test_duck_music_unknown_track_lists_valid_track_ids():
         # No duck filter is built for an unknown voice track.
         assert sys.modules["audio.duck"].build_duck_filter.call_count == 0
 
+
+# ---------------------------------------------------------------------------
+# A1824: add_clip asset validation and clean HTTP error codes.
+# ---------------------------------------------------------------------------
+
+
+def test_add_clip_accepts_registered_asset():
+    client = _client()
+    assets = sys.modules["project.assets"]
+    store = sys.modules["project.store"]
+    timeline_edits = sys.modules["timeline.edits"]
+    saved = []
+    assets.get_asset_info.reset_mock()
+    assets.get_asset_info.side_effect = None
+    assets.get_asset_info.return_value = {
+        "asset_id": "a" * 64, "path": "C:/media/asset-one.wav",
+        "probe": {"duration": 12.5, "fps": 30.0, "width": 1080, "height": 1920,
+                  "video_codec": "h264", "audio_codec": "aac", "audio_channels": 2,
+                  "sha256": "a" * 64},
+    }
+    store.open_project.side_effect = None
+    store.open_project.return_value = {"name": "demo", "preset": "shorts", "version": 1,
+                                       "tracks": [], "render_settings": {}}
+    store.save_project.side_effect = None
+    store.save_project.side_effect = lambda p, work_dir=None: saved.append(p) or p
+    # The timeline class is a MagicMock stand-in here: give it the real shape so
+    # the response body stays JSON-serialisable for a registered asset.
+    fake_timeline = types.SimpleNamespace(_find_track=lambda track: {"track_id": track},
+                                          add_track=lambda track_id, kind: None,
+                                          add_clip=lambda *args: "clip-1",
+                                          to_project=lambda project: project)
+    original_timeline_class = timeline_edits.TimelineProject
+    timeline_edits.TimelineProject = types.SimpleNamespace(
+        from_project=lambda project, engine=None: fake_timeline)
+    try:
+        response = client.post("/tools/add_clip",
+                              json={"project_id": "demo", "track": "video",
+                                    "asset_id": "a" * 64, "in": 0.0, "out": 2.0, "at": 0.0},
+                              headers=AUTH_HEADER)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["result"]["asset_id"] == "a" * 64
+        assert body["result"]["clip_id"]
+        assert isinstance(body["note"], str) and body["note"]
+        # The registered asset keeps today's behaviour: the clip is written.
+        assert store.save_project.call_count >= 1
+        assert saved, "the project must have been saved for a registered asset"
+    finally:
+        timeline_edits.TimelineProject = original_timeline_class
+        assets.get_asset_info.return_value = dict(sys.modules["project.assets"].list_assets.return_value[0])
+        store.save_project.side_effect = None
+        store.save_project.return_value = None
+
+
+def test_add_clip_rejects_unregistered_asset():
+    client = _client()
+    assets = sys.modules["project.assets"]
+    store = sys.modules["project.store"]
+    unknown = "f" * 64
+    assets.get_asset_info.side_effect = ValueError("unknown asset_id '{}'".format(unknown))
+    store.save_project.reset_mock()
+    try:
+        response = client.post("/tools/add_clip",
+                              json={"project_id": "demo", "track": "video",
+                                    "asset_id": unknown, "in": 0.0, "out": 2.0},
+                              headers=AUTH_HEADER)
+        assert response.status_code == 400, response.text
+        error_body = response.json()
+        assert "error" in error_body
+        assert unknown in error_body["error"]
+        assert "import_asset" in error_body["error"]
+        # Nothing is written for an unregistered asset id.
+        assert store.save_project.call_count == 0
+    finally:
+        assets.get_asset_info.side_effect = None
+
+
+def test_create_project_duplicate_returns_409_clean():
+    client = _client()
+    store = sys.modules["project.store"]
+    store.create_project.side_effect = FileExistsError("project 'addsbot-fat-1' already exists")
+    try:
+        response = client.post("/tools/create_project",
+                              json={"name": "addsbot-fat-1", "preset": "shorts"},
+                              headers=AUTH_HEADER)
+        assert response.status_code == 409, response.text
+        error_body = response.json()
+        assert "error" in error_body
+        assert "addsbot-fat-1" in error_body["error"]
+        assert "already exists" in error_body["error"]
+        # No absolute OS path leaks into a project error body.
+        assert "D:\\" not in response.text
+        assert "\\" not in response.text
+    finally:
+        store.create_project.side_effect = None
+        store.create_project.return_value = {"name": "demo", "preset": "shorts", "version": 1}
+
+
+def test_missing_project_returns_404_clean():
+    client = _client()
+    store = sys.modules["project.store"]
+    store.open_project.side_effect = FileNotFoundError("project 'nope' not found")
+    store.duplicate_project.side_effect = FileNotFoundError("project 'nope' not found")
+    try:
+        response = client.post("/tools/open_project", json={"project_id": "nope"},
+                              headers=AUTH_HEADER)
+        assert response.status_code == 404, response.text
+        assert "project 'nope' not found" in response.json()["error"]
+        assert "D:\\" not in response.text
+        assert "\\" not in response.text
+
+        response = client.post("/tools/duplicate_project",
+                              json={"project_id": "nope", "new_id": "copy1"},
+                              headers=AUTH_HEADER)
+        assert response.status_code == 404, response.text
+        assert "project 'nope' not found" in response.json()["error"]
+        assert "D:\\" not in response.text
+        assert "\\" not in response.text
+
+        store.duplicate_project.side_effect = FileExistsError("project 'copy1' already exists")
+        response = client.post("/tools/duplicate_project",
+                              json={"project_id": "demo", "new_id": "copy1"},
+                              headers=AUTH_HEADER)
+        assert response.status_code == 409, response.text
+        assert "copy1" in response.json()["error"]
+        assert "already exists" in response.json()["error"]
+        assert "D:\\" not in response.text
+        assert "\\" not in response.text
+    finally:
+        store.open_project.side_effect = None
+        store.open_project.return_value = {"name": "demo", "preset": "shorts", "version": 1,
+                                           "tracks": [], "render_settings": {}}
+        store.duplicate_project.side_effect = None
+        store.duplicate_project.return_value = {"name": "demo-copy", "preset": "shorts",
+                                                "version": 1}
+
+
+def test_delete_missing_project_404_and_dry_run_unchanged():
+    client = _client()
+    store = sys.modules["project.store"]
+    store.delete_project.side_effect = FileNotFoundError("project 'nope' not found")
+    try:
+        response = client.post("/tools/delete_project", json={"project_id": "nope"},
+                              headers=AUTH_HEADER)
+        assert response.status_code == 404, response.text
+        assert "project 'nope' not found" in response.json()["error"]
+        assert "D:\\" not in response.text
+        assert "\\" not in response.text
+
+        # The dry run result is unchanged: 200 with deleted true.
+        response = client.post("/tools/delete_project",
+                              json={"project_id": "nope", "dry_run": True},
+                              headers=AUTH_HEADER)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["result"]["deleted"] is True
+        assert body["result"]["dry_run"] is True
+    finally:
+        store.delete_project.side_effect = None
+        store.delete_project.return_value = None
+
+
+def test_unknown_legacy_tool_returns_404():
+    client = _client()
+    response = client.post("/tools/no_such_tool_xyz", json={}, headers=AUTH_HEADER)
+    assert response.status_code == 404, response.text
+    error_body = response.json()
+    assert "error" in error_body
+    assert error_body["error"].startswith("Unknown tool 'no_such_tool_xyz'")
+
+
+def test_failed_job_error_is_real_reason():
+    client = _client()
+    jobs = sys.modules["jobqueue.jobs"]
+    reason = "output guard: clip runs past media end"
+    failed = types.SimpleNamespace(job_id="job-failed-1", status="failed", progress=0.0,
+                                   eta_seconds=None, output={},
+                                   logs=["queued", "running", reason], error=reason)
+    jobs.get_job.return_value = failed
+    try:
+        response = client.post("/tools/get_job", json={"job_id": "job-failed-1"},
+                              headers=AUTH_HEADER)
+        assert response.status_code == 200, response.text
+        result = response.json()["result"]
+        assert result["status"] == "failed"
+        assert result["error"] == reason
+        assert result["logs_tail"] == ["queued", "running", reason]
+
+        cancelled = types.SimpleNamespace(job_id="job-cancelled-1", status="cancelled",
+                                         progress=0.0, eta_seconds=None, output={},
+                                         logs=["queued", "cancelled"], error=None)
+        jobs.get_job.return_value = cancelled
+        response = client.post("/tools/get_job", json={"job_id": "job-cancelled-1"},
+                              headers=AUTH_HEADER)
+        assert response.status_code == 200, response.text
+        result = response.json()["result"]
+        assert result["status"] == "cancelled"
+        assert result["error"] == "job 'job-cancelled-1' was cancelled"
+        assert result["logs_tail"] == ["queued", "cancelled"]
+    finally:
+        jobs.get_job.return_value = types.SimpleNamespace(
+            job_id="job-abc123", status="queued", progress=0.0, eta_seconds=None,
+            output={}, logs=[])
+
+
