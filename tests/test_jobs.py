@@ -91,3 +91,26 @@ def test_cancel_uses_checkpoints_and_retry_requeues_failure():
     assert jobs.retry_job(failed_id)
     assert _wait(failed_id, "done").status == "done"
     assert len(attempts) == 2
+
+
+def test_failed_job_records_error_field_and_retry_clears_it():
+    reason = "output guard: clip runs past media end"
+
+    def guard_failure():
+        raise RuntimeError(reason)
+
+    failed_id = jobs.submit(guard_failure)
+    failed = _wait(failed_id, "failed")
+    assert failed.status == "failed"
+    assert failed.error == reason
+    assert reason in failed.logs
+
+    # retry_job clears the stored error and the second run succeeds.
+    assert jobs.retry_job(failed_id)
+    retried = jobs.get_job(failed_id)
+    assert retried is not None
+    assert retried.error is None
+    done = _wait(failed_id, "done")
+    assert done.status == "done"
+    assert done.error is None
+

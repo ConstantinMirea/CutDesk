@@ -87,3 +87,47 @@ def test_originals_never_modified(tmp_path):
 
     assert hashlib.sha256(original.read_bytes()).hexdigest() == before
     assert set(path.name for path in tmp_path.iterdir()) == {"media", "projects"}
+
+
+def test_create_duplicate_raises_clean_fileexistserror(tmp_path):
+    store.create_project("addsbot-fat-1", "blank", tmp_path)
+
+    with pytest.raises(FileExistsError) as excinfo:
+        store.create_project("addsbot-fat-1", "blank", tmp_path)
+
+    message = str(excinfo.value)
+    assert "addsbot-fat-1" in message
+    assert "already exists" in message
+    # The message names the project id only: no absolute OS path ever.
+    assert str(tmp_path) not in message
+    assert "projects" not in message
+
+
+def test_open_and_delete_missing_raise_clean_filenotfound(tmp_path):
+    with pytest.raises(FileNotFoundError) as excinfo:
+        store.open_project("nope", tmp_path)
+    message = str(excinfo.value)
+    assert message == "project 'nope' not found"
+    assert str(tmp_path) not in message
+
+    with pytest.raises(FileNotFoundError) as excinfo:
+        store.delete_project("nope", tmp_path)
+    message = str(excinfo.value)
+    assert message == "project 'nope' not found"
+    assert str(tmp_path) not in message
+
+    # duplicate_project with a missing source raises FileNotFoundError.
+    with pytest.raises(FileNotFoundError) as excinfo:
+        store.duplicate_project("nope", "copy1", tmp_path)
+    assert "project 'nope' not found" == str(excinfo.value)
+
+    # ... and an existing target raises FileExistsError.
+    store.create_project("demo", "blank", tmp_path)
+    store.create_project("copy1", "blank", tmp_path)
+    with pytest.raises(FileExistsError) as excinfo:
+        store.duplicate_project("demo", "copy1", tmp_path)
+    assert "copy1" in str(excinfo.value)
+    assert "already exists" in str(excinfo.value)
+    assert str(tmp_path) not in str(excinfo.value)
+    # The existing target is left untouched.
+    assert store.open_project("copy1", tmp_path)["name"] == "copy1"

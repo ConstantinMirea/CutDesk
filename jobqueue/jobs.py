@@ -25,6 +25,7 @@ class Job:
     eta_seconds: float | None = None
     logs: list[str] = field(default_factory=list)
     output: dict[str, Any] = field(default_factory=dict)
+    error: str | None = None
     _fn: Callable[..., Any] | None = field(default=None, repr=False, compare=False)
     _args: tuple[Any, ...] = field(default_factory=tuple, repr=False, compare=False)
     _kwargs: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
@@ -82,6 +83,7 @@ def _snapshot(job: Job) -> Job:
             eta_seconds=job.eta_seconds,
             logs=deepcopy(job.logs),
             output=deepcopy(job.output),
+            error=job.error,
             needs_gpu=job.needs_gpu,
         )
 
@@ -154,6 +156,7 @@ def _worker_loop() -> None:
         except Exception as error:  # jobs must retain failures for retry/inspection
             with job._lock:
                 job.status = "failed"
+                job.error = str(error)
                 job.log(str(error))
         finally:
             if lease is not None:
@@ -209,6 +212,7 @@ def retry_job(job_id: str) -> bool:
             job.progress = 0.0
             job.eta_seconds = None
             job.output = {}
+            job.error = None
             job._cancel_requested = False
             job._started_at = None
             job.log("retry queued")

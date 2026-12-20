@@ -311,3 +311,54 @@ def test_batch_request_returns_array_of_responses():
     assert isinstance(body, list) and len(body) == 2
     assert body[0]["result"]["serverInfo"]["name"] == "cutdesk"
     assert "tools" in body[1]["result"]
+
+
+def test_mcp_project_errors_are_clean_iserror():
+    client = _client()
+    store = sys.modules["project.store"]
+    store.create_project.side_effect = FileExistsError("project 'addsbot-fat-1' already exists")
+    try:
+        response = client.post(
+            "/mcp",
+            json=_rpc("tools/call", params={"name": "create_project",
+                                            "arguments": {"name": "addsbot-fat-1",
+                                                         "preset": "shorts"}}),
+            headers=AUTH_HEADER,
+        )
+        assert response.status_code == 200, response.text
+        result = response.json()["result"]
+        assert result["isError"] is True
+        text = result["content"][0]["text"]
+        assert "already exists" in text
+        assert "addsbot-fat-1" in text
+    finally:
+        store.create_project.side_effect = None
+        store.create_project.return_value = {"name": "demo", "preset": "shorts", "version": 1}
+
+    store.open_project.side_effect = FileNotFoundError("project 'nope' not found")
+    try:
+        response = client.post(
+            "/mcp",
+            json=_rpc("tools/call", params={"name": "open_project",
+                                            "arguments": {"project_id": "nope"}}),
+            headers=AUTH_HEADER,
+        )
+        assert response.status_code == 200, response.text
+        result = response.json()["result"]
+        assert result["isError"] is True
+        text = result["content"][0]["text"]
+        assert "not found" in text
+        assert "nope" in text
+    finally:
+        store.open_project.side_effect = None
+        store.open_project.return_value = {"name": "demo", "preset": "shorts", "version": 1}
+
+    # The tool-not-found branch stays a JSON-RPC error (-32601).
+    response = client.post(
+        "/mcp",
+        json=_rpc("tools/call", params={"name": "no_such_tool_xyz", "arguments": {}}),
+        headers=AUTH_HEADER,
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["error"]["code"] == -32601
