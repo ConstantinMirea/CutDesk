@@ -98,12 +98,43 @@ def nvenc_preferred_config(monkeypatch, tmp_path):
 
 @pytest.fixture
 def project(tmp_path):
-    return {
-        "name": "robustness",
-        "duration_seconds": 2,
-        "work_dir": str(tmp_path),
-        "input_path": "café-ü.mp4",
-    }
+    """A project that renders through compose.build_render_plan.
+
+    Post-A1781 render() composes the argv with build_render_plan, which raises
+    ValueError('project has no clips to render') for a clip-less project. Build
+    the fixture the way project.model new_project/add_track/add_clip do (the
+    shape tests/test_timeline_persist.py relies on), then let compose build the
+    plan once and keep the resolved assets on the project so render() can
+    re-compose it. work_dir stays str(tmp_path), duration_seconds 2,
+    input_path 'café-ü.mp4'.
+    """
+    from engine import compose
+    from project import model
+
+    proj = model.new_project("robustness", "shorts")
+    model.add_track(proj, "video", "video")
+    source = tmp_path / "cafe-ue.mp4"
+    source.write_bytes(b"fake video bytes")
+    model.add_clip(
+        proj,
+        "video",
+        {"clip_id": "c1", "asset_ref": "a1", "src_in": 0.0, "src_out": 2.0,
+         "tl_in": 0.0, "tl_out": 2.0},
+    )
+    assets = {"a1": {
+        "path": str(source),
+        "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        "probe": {"duration": 10.0, "width": 1920, "height": 1080,
+                  "audio_codec": None, "audio_channels": None},
+    }}
+    # Prove the project really renders through the compose layer before the
+    # test patches run_ffmpeg: a clip-less or malformed project raises here.
+    compose.build_render_plan(proj, get_preset("shorts"), assets)
+    proj["assets"] = assets
+    proj["work_dir"] = str(tmp_path)
+    proj["duration_seconds"] = 2
+    proj["input_path"] = "café-ü.mp4"
+    return proj
 
 
 def test_cancel_mid_encode_kills_and_deletes_partial_output(monkeypatch, tmp_path, project):
