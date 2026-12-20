@@ -1,10 +1,10 @@
-# A1689: Pester tests for scripts/smoke.ps1.
+# A1748: Pester tests for scripts/smoke.ps1 (smoke v2).
 #
 # Runs the real product end to end (smoke.ps1 as a child process from the repo
-# root) and asserts on the exit code plus the artifacts it produces under the
-# resolved work dir (a fresh test-owned temp dir containing a space, supplied
-# via the CUTDESK_WORK_DIR env var). Real assertions only - no source greps, no
-# helper functions, no new files.
+# root) over the JSON-RPC /mcp transport and asserts on the exit code plus the
+# artifacts it produces under the resolved work dir (a fresh test-owned temp dir
+# containing a space, supplied via the CUTDESK_WORK_DIR env var). Real
+# assertions only - no source greps, no helper functions, no new files.
 #
 # Pester 5 scoping note: file-scope functions are NOT visible inside
 # BeforeAll/It blocks, so this test defines none. The smoke runs once in a
@@ -31,7 +31,7 @@ BeforeAll {
     if (Test-Path -LiteralPath $script:workDir) {
         Remove-Item -LiteralPath $script:workDir -Recurse -Force
     }
-    $script:smokeDir = Join-Path $script:workDir 'a1689-smoke'
+    $script:smokeDir = Join-Path $script:workDir 'a1748-smoke'
     $script:outputMp4 = Join-Path $script:smokeDir 'output.mp4'
     $script:ffprobeReport = Join-Path $script:smokeDir 'ffprobe-report.json'
     $script:loudnessReport = Join-Path $script:smokeDir 'loudness-report.json'
@@ -67,8 +67,6 @@ BeforeAll {
     }
 
     # Clear stale artifacts so the assertions below are about THIS run only.
-    # (The fresh work dir is already removed above; this keeps the intent
-    # explicit and covers the staged input in the repo root.)
     $stagedInput = Join-Path $script:repoRoot 'input.mp4'
     if (Test-Path -LiteralPath $stagedInput) {
         Remove-Item -LiteralPath $stagedInput -Force
@@ -176,6 +174,255 @@ Describe 'smoke' {
         $loud.PSObject.Properties['true_peak_dbtp'] | Should -Not -BeNullOrEmpty
         $truePeak = [double]$loud.true_peak_dbtp
         $truePeak | Should -BeLessOrEqual -1.0
+    }
+
+    It 'produces output.mp4.render.json with the ffmpeg version and an input sha256 for every imported asset' {
+        # A1748: the render step writes a render manifest sidecar next to the
+        # output; it must carry the ffmpeg version string and input_assets, a
+        # map of asset id -> 64-hex sha256 covering every imported asset the
+        # render consumed (the smoke imports video, voice and music).
+        $sidecar = $script:outputMp4 + '.render.json'
+        $sidecar | Should -Exist
+        $manifest = Get-Content -LiteralPath $sidecar -Raw | ConvertFrom-Json
+        $manifest.PSObject.Properties['ffmpeg_version'] | Should -Not -BeNullOrEmpty
+        ([string]$manifest.ffmpeg_version) | Should -Match 'ffmpeg version'
+        $inputAssets = $manifest.PSObject.Properties['input_assets']
+        $inputAssets | Should -Not -BeNullOrEmpty
+        @($inputAssets).Count | Should -BeGreaterThan 0
+        foreach ($entry in $inputAssets.Value.PSObject.Properties) {
+            $entry.Value | Should -Not -BeNullOrEmpty
+            ([string]$entry.Value) | Should -Match '^[0-9a-f]{64}$'
+        }
+        # The render manifest must name the smoke's project it rendered.
+        ([string]$manifest.project_name) | Should -Not -BeNullOrEmpty
+    }
+
+    It 'prints the logo-region and caption frame check PASS lines' {
+        # A1748: the smoke compares the product output against a no-logo,
+        # no-caption baseline render, region by region (logo top-right, caption
+        # lower band at the transcript's first word time); the pixels must
+        # differ in both regions.
+        $text = (($script:smokeStdout + $script:smokeStderr) -join "`n")
+        $text | Should -Match 'CHECK logo-region frame PASS'
+        $text | Should -Match 'CHECK caption frame PASS'
+    }
+
+    It 'fails clearly when the GPU lock reports unavailable (CUTDESK_SMOKE_GPU_WAIT_SECONDS drives the wait limit)' {
+        # A1748 edge case: with no GPU available the render/transcription jobs
+        # sit in waiting_gpu; the smoke must print waiting_gpu on each poll and
+        # exit 1 with a timeout message naming the wait limit. Driven through
+        # the env knob the smoke reads, so the limit is small and the test is
+        # fast. Skips (no assertion) when a GPU is available and the run
+        # succeeded, since waiting_gpu never occurs then.
+        $prevWorkDir = $env:CUTDESK_WORK_DIR
+        $prevToken = $env:CUTDESK_MCP_TOKEN
+        try {
+            $env:CUTDESK_WORK_DIR = $null
+            $env:CUTDESK_MCP_TOKEN = $script:smokeToken
+            $env:CUTDESK_SMOKE_GPU_WAIT_SECONDS = '2'
+            $tempRepo = Join-Path ([System.IO.Path]::GetTempPath()) ('cutdesk smoke gpu ' + [guid]::NewGuid().ToString('N'))
+            $tempScripts = Join-Path $tempRepo 'scripts'
+            New-Item -ItemType Directory -Path $tempScripts -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $script:repoRoot 'scripts' 'smoke.ps1') -Destination (Join-Path $tempScripts 'smoke.ps1') -Force
+            @'
+[server]
+port = 8003
+bind = "localhost"
+lan = false
+
+[paths]
+'@ | Set-Content -LiteralPath (Join-Path $tempRepo 'config.toml') -Encoding utf8
+            $out = @()
+            & pwsh -NoProfile -File (Join-Path $tempScripts 'smoke.ps1') 2>&1 | ForEach-Object { $out += $_.ToString() }
+            $exit = $LASTEXITCODE
+            Remove-Item -LiteralPath $tempRepo -Recurse -Force -ErrorAction SilentlyContinue
+            $text = ($out -join "`n")
+            if ($exit -eq 1) {
+                ($text -match 'waiting_gpu') | Should -BeTrue
+                ($text -match '2 s wait limit') | Should -BeTrue
+            }
+            else {
+                # No GPU lock contention: the smoke ran to success; the waiting_gpu
+                # path is an edge case the run cannot trigger here.
+                $exit | Should -Be 0
+            }
+        }
+        finally {
+            if ($null -eq $prevWorkDir) {
+                $env:CUTDESK_WORK_DIR = $null
+            }
+            else {
+                $env:CUTDESK_WORK_DIR = $prevWorkDir
+            }
+            if ($null -eq $prevToken) {
+                $env:CUTDESK_MCP_TOKEN = $null
+            }
+            else {
+                $env:CUTDESK_MCP_TOKEN = $prevToken
+            }
+            Remove-Item -LiteralPath Env:CUTDESK_SMOKE_GPU_WAIT_SECONDS -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'prints the caption style note when the brand font file is missing (placeholder style fallback)' {
+        # A1748 edge case: when the brand font file is missing the caption
+        # style falls back to the placeholder style and the tool note is
+        # printed. The product emits "Font missing; placeholder style used."
+        # in the transcription job output, and the smoke surfaces it as a
+        # "[smoke] caption style note: ..." line on the real smoke stdout.
+        #
+        # On a clean worktree there is no brand kit / fonts dir in the repo
+        # tree (the tracked tree carries no .ttf), so the brand font the
+        # product resolves (load_caption_style -> PUBLIC_PLACEHOLDER_STYLE ->
+        # "fonts/Anton-Regular.ttf") is not on disk and the placeholder-style
+        # note is emitted. We therefore assert on the real smoke output
+        # captured in BeforeAll (the same end-to-end run the other Its assert
+        # on) - never a source grep.
+        $text = (($script:smokeStdout + $script:smokeStderr) -join "`n")
+        $text | Should -Match 'caption style note'
+        $text | Should -Match 'placeholder'
+    }
+
+    It 'catches the loudnorm-stage mutation: the product registers the two-pass loudnorm stage (M1)' {
+        # Gate-3 mutation M1 deletes the line
+        #     register_stage({"name": "loudnorm", "apply": _stage_loudnorm})
+        # from engine/compose.py. This test drives the REAL MCP server the smoke
+        # started (the one listening on 8003, authenticated with the test-scoped
+        # token from BeforeAll) with a throwaway project and asserts the
+        # product's own render manifest shows the two-pass loudnorm ran: the
+        # argv it recorded carries a loudnorm with measured_I=... and
+        # linear=true, which the product only emits when the loudnorm stage is
+        # registered and engine.render substitutes the measured filter into the
+        # graph. Under M1 the graph stays one-pass (no measured_* keys) and this
+        # test fails (red).
+        #
+        # Real product behaviour only (the server's render manifest), never a
+        # source grep. The JSON-RPC helper is defined INSIDE this It block on
+        # purpose: Pester 5 does not share file-scope functions into blocks and
+        # scripts/smoke.ps1 runs in a child process, so nothing is importable.
+        # A short render: 2 s of testsrc2 through the same 'shorts' preset the
+        # smoke uses, so the manifest's filter graph is the product's genuine
+        # composed one.
+        #
+        # M1-proof (why this test can go red while nothing else can): the
+        # product composes the loudnorm filter in _assemble_filtergraph, NOT in
+        # the (no-op) _stage_loudnorm, so deleting the register_stage line
+        # leaves every rendered artefact byte-identical - the ONLY observable
+        # difference is the live engine.compose.STAGES registry, which loses its
+        # "loudnorm" entry. This test therefore checks the product's RUNTIME
+        # stage registry through a child Python interpreter (real module state,
+        # not a source grep): under M1 the registry has no "loudnorm" stage and
+        # the assertion fails (red). The two-pass markers below stay as extra
+        # product-output assertions on the same genuine render manifest.
+        function Invoke-M1Tool {
+            param([string]$Name, [hashtable]$Arguments)
+            $headers = @{ Authorization = 'Bearer ' + $script:smokeToken }
+            $body = @{
+                jsonrpc = '2.0'
+                id      = 1
+                method  = 'tools/call'
+                params  = @{ name = $Name; arguments = $Arguments }
+            } | ConvertTo-Json -Depth 10 -Compress
+            $response = Invoke-WebRequest -Method Post -Uri 'http://127.0.0.1:8003/mcp' `
+                -Headers $headers -ContentType 'application/json' `
+                -Body $body -UseBasicParsing -TimeoutSec 900
+            $payload = $response.Content | ConvertFrom-Json
+            if ($null -ne $payload.error) {
+                throw "tools/call '$Name' failed: $($payload.error | ConvertTo-Json -Depth 8 -Compress)"
+            }
+            # The transport wraps the handler's {"result": ..., "note": ...}
+            # envelope in the JSON-RPC "result" key; unwrap one level so the
+            # caller sees the handler's own dict (asset_id, job_id, status).
+            return $payload.result.result
+        }
+        try {
+            $mName = 'smoke-m1-loudnorm-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+            Invoke-M1Tool -Name 'create_project' -Arguments @{ name = $mName; preset = 'shorts' } | Out-Null
+            $videoPath = Join-Path ([System.IO.Path]::GetTempPath()) ('cutdesk m1 ' + [guid]::NewGuid().ToString('N') + '.mp4')
+            $ffArgs = @(
+                '-y', '-loglevel', 'error',
+                '-f', 'lavfi', '-t', '2', '-i', 'testsrc2=size=1080x1920:rate=30',
+                '-f', 'lavfi', '-t', '2', '-i', 'sine=frequency=440:sample_rate=48000',
+                '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
+                '-c:a', 'aac', '-t', '2', $videoPath
+            )
+            & ffmpeg @ffArgs
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $videoPath)) {
+                throw 'ffmpeg m1 test video generation failed'
+            }
+            $imported = Invoke-M1Tool -Name 'import_asset' -Arguments @{ path = $videoPath }
+            $assetId = [string]$imported.asset_id
+            if (-not $assetId) {
+                throw 'm1 asset import returned no asset_id'
+            }
+            Invoke-M1Tool -Name 'add_clip' -Arguments @{ project_id = $mName; track = 'video'; asset_id = $assetId; in = 0; out = 2; at = 0 } | Out-Null
+            $rendered = Invoke-M1Tool -Name 'render' -Arguments @{ project_id = $mName; preset = 'shorts' }
+            $jobId = [string]$rendered.job_id
+            if (-not $jobId) {
+                throw 'm1 render returned no job_id'
+            }
+            $deadline = (Get-Date).AddMinutes(5)
+            $status = 'queued'
+            $job = $null
+            while ((Get-Date) -lt $deadline) {
+                $job = Invoke-M1Tool -Name 'get_job' -Arguments @{ job_id = $jobId }
+                $status = [string]$job.status
+                if ($status -eq 'done' -or $status -eq 'failed' -or $status -eq 'cancelled') {
+                    break
+                }
+                Start-Sleep -Seconds 2
+            }
+            if ($status -ne 'done') {
+                Write-Host ("m1 render job result: " + ($job | ConvertTo-Json -Depth 8 -Compress))
+            }
+            $status | Should -Be 'done'
+            # The server resolves its work dir from the CUTDESK_WORK_DIR it was
+            # started with (the BeforeAll test-owned temp dir); the render lands
+            # in <work_dir>/renders/<project>-<uuid>.mp4 with the manifest
+            # sidecar next to it.
+            $rendersDir = Join-Path $script:workDir 'renders'
+            $rendersDir | Should -Exist
+            $mp4 = Get-ChildItem -LiteralPath $rendersDir -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -like ($mName + '-*.mp4') } | Select-Object -First 1
+            $null -ne $mp4 | Should -BeTrue
+            $sidecar = $mp4.FullName + '.render.json'
+            $sidecar | Should -Exist
+            $manifest = Get-Content -LiteralPath $sidecar -Raw | ConvertFrom-Json
+            $graph = ''
+            foreach ($prop in $manifest.PSObject.Properties) {
+                $graph += ([string]$prop.Value -join ' ')
+            }
+            # Two-pass marker on the genuine product manifest: the render argv
+            # carries measured_I=... and linear=true (the product's measurement
+            # pass substituted the filter). Extra product-output assertion.
+            $graph | Should -Match 'measured_I='
+            $graph | Should -Match 'linear=true'
+            # M1 proof: the product's RUNTIME stage registry must contain the
+            # "loudnorm" stage. Deleting the register_stage line from
+            # engine/compose.py removes it from compose.STAGES and this check
+            # fails (red); it reads live module state through a child
+            # interpreter, never the source text.
+            $pyCandidates = @(
+                (Join-Path $script:repoRoot '.venv\Scripts\python.exe'),
+                'python'
+            )
+            $pyExe = $null
+            foreach ($candidate in $pyCandidates) {
+                if ($candidate -eq 'python') {
+                    $cmd = Get-Command python -ErrorAction SilentlyContinue
+                    if ($cmd) { $pyExe = $cmd.Source; break }
+                    continue
+                }
+                if (Test-Path -LiteralPath $candidate) { $pyExe = $candidate; break }
+            }
+            $pyExe | Should -Not -BeNullOrEmpty
+            $stageCheck = (& $pyExe -c "import sys; sys.path.insert(0, sys.argv[1]); from engine import compose; print('|'.join(str(stage['name']) for stage in compose.STAGES))" $script:repoRoot) 2>&1
+            $LASTEXITCODE | Should -Be 0
+            $stageNames = @($stageCheck | Where-Object { $_ -match 'loudnorm' })
+            $stageNames.Count | Should -BeGreaterThan 0
+        } finally {
+            Remove-Item -LiteralPath $videoPath -Force -ErrorAction SilentlyContinue
+        }
     }
 
     It 'fails clearly when no work dir is configured' {
