@@ -83,7 +83,8 @@ def test_whatif_install_prints_json(tmp_repo):
     assert data["pidFile"].endswith("cutdesk.pid") or data["pidFile"].endswith(os.path.join("cutdesk.pid"))
     assert data["idempotent"] is True
     assert data["launch"]["executable"] == sys.executable
-    assert "mcp/server.py" in data["launch"]["arguments"]
+    assert "cutdesk_mcp/server.py" in data["launch"]["arguments"]
+    assert all(arg != "mcp/server.py" for arg in data["launch"]["arguments"])
     assert isinstance(data["plannedActions"], list) and data["plannedActions"]
     assert TOKEN not in result.stdout
     assert TOKEN not in result.stderr

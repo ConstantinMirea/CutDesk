@@ -104,7 +104,7 @@ if ($WhatIf) {
         venvPath        = $PythonPath
         launch          = [ordered]@{
             executable       = $PythonPath
-            arguments        = @('mcp/server.py')
+            arguments        = @('cutdesk_mcp/server.py')
             workingDirectory = $RepoRoot
         }
         logDir          = $logDir
@@ -123,7 +123,7 @@ if ($WhatIf) {
 switch ($Action) {
     'install' {
         New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-        $taskAction = New-ScheduledTaskAction -Execute $PythonPath -Argument 'mcp/server.py' -WorkingDirectory $RepoRoot
+        $taskAction = New-ScheduledTaskAction -Execute $PythonPath -Argument 'cutdesk_mcp/server.py' -WorkingDirectory $RepoRoot
         $trigger = New-ScheduledTaskTrigger -AtStartup
         $settings = New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
         $principal = New-ScheduledTaskPrincipal -UserId $RunAsAccount -LogonType S4U
@@ -134,7 +134,7 @@ switch ($Action) {
         Start-ScheduledTask -TaskName $taskName
         Start-Sleep -Seconds 2
         $server = Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" |
-            Where-Object { $_.CommandLine -match 'mcp/server\.py' } |
+            Where-Object { $_.CommandLine -match 'cutdesk_mcp/server\.py' } |
             Select-Object -First 1
         if ($server) {
             Set-Content -LiteralPath $pidFile -Value ([string]$server.ProcessId) -Encoding ascii -NoNewline
