@@ -63,9 +63,40 @@ def _load_from_file(name):
     return module
 
 
+def _load_real_fresh(name):
+    """Import a real module, leaving it installed in sys.modules.
+
+    Unlike _real_module, the fresh module is NOT swapped back for a stale
+    MagicMock that a previous test file left under the same name: loading
+    engine.config first and then engine.render against it makes
+    ``from engine import config`` inside engine.render bind this exact
+    instance, so the fixtures below drive the config render actually reads
+    (module-instance split, A1822 attempt 3)."""
+    sys.modules.pop(name, None)
+    try:
+        module = importlib.import_module(name)
+    except Exception:
+        module = None
+    if module is None or not _is_real(module):
+        module = _load_from_file(name)
+    sys.modules[name] = module
+    return module
+
+
 _PRE_IMPORT_MODULES = dict(sys.modules)
-engine_config = _real_module("engine.config")
-render_module = _real_module("engine.render")
+# Drop any stale/mock engine package and submodules so engine.render
+# imports fresh, real dependencies and binds the fresh engine.config.
+for _stale in [key for key in list(sys.modules) if key == "engine" or key.startswith("engine.")]:
+    sys.modules.pop(_stale, None)
+engine_config = _load_real_fresh("engine.config")
+render_module = _load_real_fresh("engine.render")
+if getattr(render_module, "config", None) is not engine_config:
+    # Render bound a different config instance; reload it against the fresh one.
+    sys.modules["engine.config"] = engine_config
+    sys.modules.pop("engine.render", None)
+    render_module = _load_real_fresh("engine.render")
+# The fixture/_write_render_config must drive the instance render reads.
+engine_config = render_module.config
 _real_jobs = _real_module("jobqueue.jobs")
 _presets_platforms = _real_module("presets.platforms")
 get_preset = _presets_platforms.get_preset
@@ -73,10 +104,34 @@ sys.modules.clear()
 sys.modules.update(_PRE_IMPORT_MODULES)
 
 
+@pytest.fixture(autouse=True)
+def _tmp_render_config(monkeypatch, tmp_path):
+    """Point engine.config at a tmp config with work/output dirs under tmp_path."""
+    real_config_path = engine_config.CONFIG_PATH
+    real_local_config_path = engine_config.LOCAL_CONFIG_PATH
+    monkeypatch.setattr(engine_config, "CONFIG_PATH", tmp_path / "config.toml")
+    monkeypatch.setattr(engine_config, "LOCAL_CONFIG_PATH", tmp_path / "config.local.toml")
+    monkeypatch.delenv("CUTDESK_WORK_DIR", raising=False)
+    monkeypatch.delenv("CUTDESK_MCP_TOKEN", raising=False)
+    (tmp_path / "config.toml").write_text(
+        f"[paths]\nwork_dir = '{tmp_path}'\noutput_dir = '{tmp_path / 'renders'}'\n",
+        encoding="utf-8",
+    )
+    engine_config.reload()
+    yield
+    engine_config.CONFIG_PATH = real_config_path
+    engine_config.LOCAL_CONFIG_PATH = real_local_config_path
+    engine_config.reload()
+
+
 @pytest.fixture
 def nvenc_preferred_config(monkeypatch, tmp_path):
     """Config whose preferred encoder is h264_nvenc (encoder().vcodec == h264_nvenc)."""
-    (tmp_path / "config.toml").write_text('[encoder]\nprefer = "h264_nvenc"\n', encoding="utf-8")
+    (tmp_path / "config.toml").write_text(
+        '[encoder]\nprefer = "h264_nvenc"\n'
+        f"[paths]\nwork_dir = '{tmp_path}'\noutput_dir = '{tmp_path / 'renders'}'\n",
+        encoding="utf-8",
+    )
     real_config_path = engine_config.CONFIG_PATH
     real_local_config_path = engine_config.LOCAL_CONFIG_PATH
     monkeypatch.setattr(engine_config, "CONFIG_PATH", tmp_path / "config.toml")
@@ -379,3 +434,77 @@ def test_render_ducked_voice_music_keeps_audio_only_out_of_video(monkeypatch, tm
     assert "sidechaincompress" in graph
     assert "[1:v]" not in graph and "[2:v]" not in graph
     assert captured[-1][captured[-1].index("-ar") + 1] == "48000"
+
+
+def _write_render_config(tmp_path, text):
+    engine_config.CONFIG_PATH.write_text(text, encoding="utf-8")
+    engine_config.reload()
+
+
+def test_default_config_render_writes_under_output_dir(monkeypatch, tmp_path):
+    work = tmp_path / "work"
+    _write_render_config(tmp_path, f"[paths]\nwork_dir = '{work}'\n")
+    assert "media_roots" not in engine_config.get_config().get("paths", {})
+    assert "output_dir" not in engine_config.get_config().get("paths", {})
+    captured = []
+
+    def fake_ffmpeg(command, progress_callback, cancel_callback):
+        captured.append(list(command))
+        Path(command[-1]).write_bytes(b"rendered")
+        return {"encoder_version": "ffmpeg"}
+
+    monkeypatch.setattr(render_module, "run_ffmpeg", fake_ffmpeg)
+    project = make_registered_project(tmp_path, "default-out")
+    project["work_dir"] = str(work)
+    job_id = render_module.render(project, get_preset("shorts"))
+    job = _wait_for_terminal(job_id)
+    assert job.status == "done"
+    output = Path(captured[-1][-1])
+    assert output.is_file()
+    assert output.is_relative_to(Path(engine_config.output_dir()))
+    assert output.is_relative_to(work)
+
+
+def test_explicit_output_dir_outside_work_dir_accepted(monkeypatch, tmp_path):
+    work = tmp_path / "work"
+    out = tmp_path / "out"
+    _write_render_config(
+        tmp_path,
+        f"[paths]\nwork_dir = '{work}'\noutput_dir = '{out}'\n",
+    )
+    captured = []
+
+    def fake_ffmpeg(command, progress_callback, cancel_callback):
+        captured.append(list(command))
+        Path(command[-1]).write_bytes(b"rendered")
+        return {"encoder_version": "ffmpeg"}
+
+    monkeypatch.setattr(render_module, "run_ffmpeg", fake_ffmpeg)
+    project = make_registered_project(tmp_path, "explicit-out")
+    project["work_dir"] = str(work)
+    job_id = render_module.render(project, get_preset("shorts"))
+    job = _wait_for_terminal(job_id)
+    assert job.status == "done"
+    output = Path(captured[-1][-1])
+    assert output.is_file()
+    assert output.is_relative_to(out)
+
+
+def test_output_equal_to_input_refused(tmp_path):
+    target = tmp_path / "input.mp4"
+    with pytest.raises(ValueError) as excinfo:
+        render_module._refuse_bad_output(target, [target])
+    assert "equal to the input" in str(excinfo.value)
+
+
+def test_output_inside_other_media_root_refused(tmp_path):
+    media = tmp_path / "media"
+    out = tmp_path / "out"
+    _write_render_config(
+        tmp_path,
+        f"[paths]\nwork_dir = '{tmp_path / 'work'}'\noutput_dir = '{out}'\n"
+        f"media_roots = ['{media}']\n",
+    )
+    with pytest.raises(ValueError) as excinfo:
+        render_module._refuse_bad_output(media / "renders" / "x.mp4", [])
+    assert "inside the media root" in str(excinfo.value)

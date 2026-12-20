@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import types
 from pathlib import Path
 from unittest import mock
@@ -88,6 +89,134 @@ def env(tmp_path):
             tmp_path=tmp_path,
         )
         yield handle
+
+
+def _run_handler_with_real_store(tmp_path, monkeypatch, whisper_config):
+    """Run _transcribe_caption with mocked whisper/burn/assets/jobs but a real project.store."""
+    import project.store as real_store
+
+    monkeypatch.setattr(real_store, "DEFAULT_WORK_DIR", str(tmp_path))
+    real_store.create_project("demo", "shorts", work_dir=str(tmp_path))
+
+    whisper_mock = mock.MagicMock(name="captions.whisper")
+    whisper_mock.resolve_whisper_config.return_value = whisper_config
+    whisper_mock.transcribe.return_value = [{"text": "hello", "start": 0.0, "end": 0.5}]
+    whisper_mock.write_transcript.return_value = str(tmp_path / "transcript.json")
+    burn_mock = mock.MagicMock(name="captions.burn")
+    burn_mock.load_caption_style.return_value = {"text": "CAPTION", "font": ""}
+    assets_mock = mock.MagicMock(name="project.assets")
+    assets_mock.resolve_project_media.return_value = str(tmp_path / "asset-one.wav")
+    jobs_mock = mock.MagicMock(name="jobqueue.jobs")
+    captured = {}
+
+    def _fake_submit(fn, *args, **kwargs):
+        captured["fn"] = fn
+        captured["kwargs"] = kwargs
+        return JOB_ID
+
+    jobs_mock.submit.side_effect = _fake_submit
+    captions_parent = mock.MagicMock(name="captions")
+    captions_parent.whisper = whisper_mock
+    captions_parent.burn = burn_mock
+    jobqueue_parent = mock.MagicMock(name="jobqueue")
+    jobqueue_parent.jobs = jobs_mock
+    project_parent = mock.MagicMock(name="project")
+    project_parent.store = real_store
+    project_parent.assets = assets_mock
+    mocks = {
+        "captions": captions_parent,
+        "captions.whisper": whisper_mock,
+        "captions.burn": burn_mock,
+        "jobqueue": jobqueue_parent,
+        "jobqueue.jobs": jobs_mock,
+        "project": project_parent,
+        "project.assets": assets_mock,
+    }
+    with mock.patch.dict(sys.modules, mocks):
+        import cutdesk_mcp.tools_media as tools_media
+        result = tools_media._transcribe_caption(
+            {"project_id": "demo", "project_dir": str(tmp_path)})
+        assert result["result"]["status"] == "queued"
+        captured["fn"]()
+    return real_store, captured, result
+
+
+def test_cpu_whisper_config_submits_without_gpu_lease(tmp_path, monkeypatch):
+    real_store, captured, _result = _run_handler_with_real_store(
+        tmp_path, monkeypatch,
+        {"model": "base", "device": "cpu", "compute_type": "int8", "allow_cpu": True},
+    )
+    assert captured["kwargs"]["needs_gpu"] is False
+    reopened = real_store.open_project("demo", work_dir=str(tmp_path))
+    assert reopened["render_settings"]["ass_path"] == reopened["render_settings"]["captions"]["ass_path"]
+    assert reopened["render_settings"]["ass_path"].endswith(".ass")
+
+
+def test_gpu_whisper_config_requests_gpu_lease(env):
+    # The env fixture's whisper config uses device "cuda".
+    env.handler({"project_id": "demo", "project_dir": str(env.tmp_path)})
+    assert env.captured["kwargs"]["needs_gpu"] is True
+
+
+def test_gpu_missing_lock_dir_fails_with_clear_message(tmp_path, monkeypatch):
+    import cutdesk_mcp.tools_media as tools_media
+    import engine.config as engine_config
+    import jobqueue.jobs as real_jobs
+    import project.assets as assets_module
+
+    original_config = engine_config.CONFIG_PATH
+    original_local = engine_config.LOCAL_CONFIG_PATH
+    engine_config.CONFIG_PATH = tmp_path / "config.toml"
+    engine_config.LOCAL_CONFIG_PATH = tmp_path / "config.local.toml"
+    engine_config.CONFIG_PATH.write_text(
+        f"[paths]\nwork_dir = '{tmp_path / 'work'}'\n"
+        '[whisper]\nmodel = "base"\ndevice = "cuda"\n'
+        'compute_type = "float16"\nallow_cpu = true\n',
+        encoding="utf-8",
+    )
+    engine_config.reload()
+    monkeypatch.setattr(assets_module, "resolve_project_media",
+                        lambda *args, **kwargs: str(tmp_path / "clip.wav"))
+    real_jobs.set_gpu_backend(None)
+    try:
+        result = tools_media._transcribe_caption(
+            {"project_id": "clipproj", "project_dir": str(tmp_path)})
+        job_id = result["result"]["job_id"]
+        job = None
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            job = real_jobs.get_job(job_id)
+            if job and job.status in {"done", "failed", "cancelled"}:
+                break
+            time.sleep(0.01)
+        assert job is not None and job.status == "failed"
+        assert any("Missing [gpu] lock_dir" in str(log) for log in job.logs)
+    finally:
+        engine_config.CONFIG_PATH = original_config
+        engine_config.LOCAL_CONFIG_PATH = original_local
+        engine_config.reload()
+        real_jobs.set_gpu_backend(None)
+
+
+def test_overlay_logo_saves_logo_path(tmp_path, monkeypatch):
+    import cutdesk_mcp.tools_media as tools_media
+    import project.store as real_store
+    import visual.overlay as overlay_module
+
+    monkeypatch.setattr(real_store, "DEFAULT_WORK_DIR", str(tmp_path))
+    real_store.create_project("demo", "shorts", work_dir=str(tmp_path))
+    logo_file = tmp_path / "logo.png"
+    logo_file.write_bytes(b"logo")
+    monkeypatch.setattr(
+        overlay_module, "load_brand_manifest",
+        lambda *args, **kwargs: {"kit_path": str(tmp_path), "logos": {"primary": "logo.png"}},
+    )
+    monkeypatch.setattr(overlay_module, "resolve_logo_path", lambda manifest, key: str(logo_file))
+    monkeypatch.setattr(tools_media, "_get_timeline",
+                        lambda project_id: types.SimpleNamespace(width=1080, height=1920))
+    tools_media._overlay_logo({"project_id": "demo"})
+    reopened = real_store.open_project("demo", work_dir=str(tmp_path))
+    assert reopened["render_settings"]["logo"]["path"] == str(logo_file)
 
 
 def test_queued_result_is_json_serialisable(env):
