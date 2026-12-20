@@ -193,6 +193,51 @@ def teardown_module() -> None:
     for patcher in _mock_patches.values():
         patcher.stop()
     _mock_patches.clear()
+    _restore_core_modules()
+
+
+def _restore_core_modules() -> None:
+    """A1813: undo the session-wide MagicMock install completely.
+
+    After this file finishes, sys.modules and every already-imported module's
+    attributes must hold the genuine modules again, so later test files
+    (tests/test_timeline_persist.py, tests/test_render_robustness.py, ...) see
+    real project/engine/timeline modules instead of MagicMock stand-ins.
+    """
+    import importlib
+
+    genuine = {}
+    for name in CORE_MODULES:
+        module = importlib.import_module(name)
+        genuine[name] = module
+        sys.modules[name] = module
+
+    # Re-bind every parent-package attribute to the genuine child module.
+    _PARENT_CHILDREN = (
+        ("project", ("store", "model", "assets")),
+        ("timeline", ("edits",)),
+        ("engine", ("probe", "ffmpeg", "render", "compose")),
+        ("jobqueue", ("jobs",)),
+        ("presets", ("platforms",)),
+        ("visual", ("overlay",)),
+        ("audio", ("duck", "loudness")),
+        ("captions", ("whisper", "burn")),
+    )
+    for parent_name, children in _PARENT_CHILDREN:
+        parent = genuine[parent_name]
+        for child in children:
+            setattr(parent, child, genuine["{}.{}".format(parent_name, child)])
+
+    # Reload the cutdesk_mcp modules so they no longer hold MagicMock
+    # references captured during setup_module. tools_core/tools are reloaded
+    # first, then the server re-imports them, so the shared _TIMELINES cache
+    # identity (asserted by test_domain_modules_own_handlers) stays intact.
+    import cutdesk_mcp.tools_core
+    cutdesk_mcp.tools_core = importlib.reload(cutdesk_mcp.tools_core)
+    import cutdesk_mcp.tools
+    cutdesk_mcp.tools = importlib.reload(cutdesk_mcp.tools)
+    import cutdesk_mcp.server
+    importlib.reload(cutdesk_mcp.server)
 
 
 def _client() -> TestClient:

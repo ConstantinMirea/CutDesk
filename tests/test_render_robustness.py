@@ -275,8 +275,9 @@ def test_run_command_shared_single_implementation(monkeypatch, tmp_path):
 
 
 def test_protocol_whitelist_file_in_built_argv(monkeypatch, tmp_path, project, nvenc_preferred_config):
-    """Every ffmpeg render command (primary and libx264 fallback) and the ffprobe
-    probe_asset command carry -protocol_whitelist file before the input."""
+    """Every ffmpeg render command (primary and libx264 fallback) carries
+    -protocol_whitelist file after its input; the ffprobe probe_asset command
+    carries it too."""
     captured = []
 
     def fake_ffmpeg(command, progress_callback, cancel_callback):
@@ -297,8 +298,9 @@ def test_protocol_whitelist_file_in_built_argv(monkeypatch, tmp_path, project, n
         assert "-protocol_whitelist" in command
         index = command.index("-protocol_whitelist")
         assert command[index + 1] == "file"
-        assert command.count("-i") == 1
-        assert command.index("-protocol_whitelist") < command.index("-i")
+        assert command.count("-i") == 2
+        assert command.index("-protocol_whitelist") > max(
+            i for i, token in enumerate(command) if token == "-i")
 
     # The libx264 fallback carries the whitelist too.
     fallbacks = [c for c in captured if "-c:v" in c and c[c.index("-c:v") + 1] == "libx264"]
