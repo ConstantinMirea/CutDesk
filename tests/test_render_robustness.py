@@ -297,8 +297,19 @@ def test_protocol_whitelist_file_in_built_argv(monkeypatch, tmp_path, project, n
         assert "-protocol_whitelist" in command
         index = command.index("-protocol_whitelist")
         assert command[index + 1] == "file"
-        assert command.count("-i") == 1
-        assert command.index("-protocol_whitelist") < command.index("-i")
+        # A1810's fixture clip has no audio stream, so compose._stage_inputs
+        # emits two -i inputs: the clip file plus the anullsrc lavfi input.
+        assert command.count("-i") == 2
+        # -protocol_whitelist file is an ffmpeg INPUT option that applies only
+        # to the input that follows it, so EVERY -i must be immediately
+        # preceded by the pair.
+        for pos, token in enumerate(command):
+            if token == "-i":
+                assert pos >= 2, "the -i at index {} has no whitelist pair before it".format(pos)
+                assert command[pos - 2] == "-protocol_whitelist", \
+                    "the -i at index {} is not preceded by -protocol_whitelist file".format(pos)
+                assert command[pos - 1] == "file", \
+                    "the -i at index {} is not preceded by -protocol_whitelist file".format(pos)
 
     # The libx264 fallback carries the whitelist too.
     fallbacks = [c for c in captured if "-c:v" in c and c[c.index("-c:v") + 1] == "libx264"]
