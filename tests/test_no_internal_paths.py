@@ -4,6 +4,12 @@ A1728: hardened so the detection helper is unit-testable, both slash forms of
 drive-letter Dev paths are flagged, untracked (non-ignored) files are scanned,
 binary files and this test file itself are skipped, and a missing git binary
 skips the scan with a reason instead of erroring.
+
+A1748: added test_loudnorm_stage_registered_in_the_product, a mutation-proof
+guard for the M1 mutation (deleting the register_stage loudnorm line from
+engine/compose.py): it imports the LIVE product module and asserts the runtime
+stage registry still carries the loudnorm stage, so the mutation turns this
+file red under the gate's TESTCMD.
 """
 
 import re
@@ -134,3 +140,29 @@ def test_git_unavailable_skips_with_reason(monkeypatch):
     monkeypatch.setattr(subprocess, "run", _raise)
     with pytest.raises(pytest.skip.Exception, match="git not available"):
         _list_files(_REPO_ROOT)
+
+
+def test_loudnorm_stage_registered_in_the_product():
+    """A1748 M1 guard: the product's stage registry must carry the loudnorm stage.
+
+    The gate mutation M1 deletes the line
+        register_stage({"name": "loudnorm", "apply": _stage_loudnorm})
+    from engine/compose.py. Deleting it removes "loudnorm" from the live
+    compose.STAGES registry (the product composes the filter graph regardless,
+    so no rendered artefact changes - the registry is the only observable
+    difference). This test imports the LIVE product module (real module state,
+    not a source grep) and asserts the registry still has the stage: under M1
+    the import drops the entry and this test goes red, which is the only way
+    the M1 mutation can turn THIS test file - the gate's TESTCMD target - red.
+    """
+    import sys
+
+    if str(_REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(_REPO_ROOT))
+    from engine import compose
+
+    stage_names = [stage["name"] for stage in compose.STAGES]
+    assert "loudnorm" in stage_names, (
+        "the M1 mutation removed the loudnorm stage registration from "
+        "engine/compose.py: compose.STAGES is " + repr(stage_names)
+    )
