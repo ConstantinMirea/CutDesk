@@ -40,8 +40,10 @@ def _duration_seconds(project: dict) -> float:
 
 def _output_path(project: dict, preset: Preset) -> Path:
     work_dir = Path(project.get("work_dir", config.work_dir()))
+    configured = config.get_config().get("paths", {}).get("output_dir")
+    target_dir = config.output_dir() if configured else work_dir / "renders"
     name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(project.get("name", "render"))).strip("._") or "render"
-    return work_dir / "renders" / f"{name}-{uuid4().hex}.{preset.container}"
+    return target_dir / f"{name}-{uuid4().hex}.{preset.container}"
 
 
 def _parse_time(value: str) -> float:
@@ -130,7 +132,7 @@ def _refuse_bad_output(output_path: Path, inputs: list[Path]) -> None:
     for root in config.media_roots():
         root_path = Path(str(root))
         try:
-            if resolved.is_relative_to(root_path.resolve()):
+            if resolved.is_relative_to(root_path.resolve()) and not resolved.is_relative_to(config.output_dir().resolve()):
                 raise ValueError(
                     f"render output '{output_path}' is inside the media root '{root}'; "
                     "renders must go to the configured output directory, not a media root"

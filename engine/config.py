@@ -153,6 +153,10 @@ def encoder() -> dict:
     }
 
 
+# Renders go to output_dir(); the default output_dir() sits inside the
+# default media root [work_dir]. The render output guard allows output_dir()
+# and its subfolders and refuses any output inside any other media root or
+# equal to an input file.
 def media_roots() -> list[str]:
     """[paths] media_roots, else the work dir."""
     raw = get_config().get("paths", {}).get("media_roots")

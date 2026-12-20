@@ -72,6 +72,16 @@ def test_public_default_is_localappdata(monkeypatch, tmp_path):
     assert engine_config.output_dir() == engine_config.work_dir() / "renders"
 
 
+def test_empty_config_media_roots_default_and_output_dir_inside_it(monkeypatch, tmp_path):
+    # The autouse fixture already wrote an empty base config and reloaded;
+    # no [paths] table in either file.
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    engine_config.reload()
+    assert engine_config.media_roots() == [str(engine_config.work_dir())]
+    assert engine_config.output_dir() == engine_config.work_dir() / "renders"
+    assert Path(engine_config.output_dir()).is_relative_to(Path(engine_config.media_roots()[0]))
+
+
 def test_missing_local_toml_ok(monkeypatch, tmp_path):
     _write_base("[server]\nport = 8003\n")
     assert not engine_config.LOCAL_CONFIG_PATH.exists()
