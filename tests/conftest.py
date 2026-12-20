@@ -33,6 +33,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+# Capture the genuine engine.config BEFORE any test module is imported.
+# test_compose._load_from_file installs a private copy in sys.modules during
+# pytest collection; importing here (at conftest import time, before collection
+# begins) guarantees we hold the real module object for later re-binding.
+import engine.config as _GENUINE_CONFIG
+
 #: Modules tests/test_compose.py can install privately; the five leaf names
 #: named in the job spec plus the parent packages they hang under.
 _GUARDED_NAMES = (
@@ -62,6 +68,55 @@ def _capture_genuine() -> None:
         if _is_real(module) and name not in _GENUINE:
             _GENUINE[name] = module
     _GENUINE.setdefault("engine.config", genuine_config)
+
+
+def _unify_engine_config() -> None:
+    """Rebind engine.config holders to the one genuine module object.
+
+    tests/test_compose.py loads a private copy of engine.config via
+    ``_load_from_file`` and installs it in sys.modules. Any test module that
+    does ``import engine.config`` or ``from engine import config`` AFTER that
+    install binds to the private copy. The patched CONFIG_PATH /
+    LOCAL_CONFIG_PATH then win on the private copy only, so the
+    config/gpu_lock tests failed on module and exception-class identity.
+
+    This function rebinds ONLY the known holders (the 2 test modules and
+    engine.gpu_lock) to the genuine object captured at conftest import time.
+    It never iterates sys.modules: a blanket rebind clobbers private copies
+    and monkeypatched paths in unrelated tests (attempt-8 regression).
+    """
+    genuine = _GENUINE_CONFIG
+    # 1) sys.modules entry
+    sys.modules["engine.config"] = genuine
+    # 2) the `engine` package attribute
+    eng = sys.modules.get("engine")
+    if eng is not None and _is_real(eng) and getattr(eng, "config", None) is not genuine:
+        eng.config = genuine
+    # 3) test modules that captured `engine_config` / `ConfigError` at import
+    #    time (they may hold the private copy).
+    genuine_config_error = genuine.ConfigError
+    for _name in ("tests.test_config", "test_config",
+                  "tests.test_gpu_lock", "test_gpu_lock"):
+        _m = sys.modules.get(_name)
+        if _m is None:
+            continue
+        if hasattr(_m, "engine_config") and getattr(_m, "engine_config") is not genuine:
+            try:
+                setattr(_m, "engine_config", genuine)
+            except Exception:
+                pass
+        if hasattr(_m, "ConfigError") and getattr(_m, "ConfigError") is not genuine_config_error:
+            try:
+                setattr(_m, "ConfigError", genuine_config_error)
+            except Exception:
+                pass
+    # 4) engine.gpu_lock which does `from engine import config` at import time
+    gl = sys.modules.get("engine.gpu_lock")
+    if gl is not None and hasattr(gl, "config") and gl.config is not genuine:
+        try:
+            gl.config = genuine
+        except Exception:
+            pass
 
 
 def _restore_sys_modules(snapshot: dict) -> None:
@@ -95,6 +150,7 @@ def _restore_sys_modules(snapshot: dict) -> None:
 def _module_state_isolation():
     """Undo cross-file module/config leakage after every test."""
     _capture_genuine()
+    _unify_engine_config()
     snapshot = {}
     for name in _GUARDED_NAMES:
         if name in sys.modules:
@@ -104,8 +160,7 @@ def _module_state_isolation():
     # Point the cached config at the repo's real config files so no test ever
     # observes a tmp CONFIG_PATH / LOCAL_CONFIG_PATH from an earlier file.
     try:
-        import engine.config as engine_config
-        engine_config_module = _GENUINE.get("engine.config", engine_config)
+        engine_config_module = _GENUINE_CONFIG
         engine_config_module.CONFIG_PATH = REPO_ROOT / "config.toml"
         engine_config_module.LOCAL_CONFIG_PATH = REPO_ROOT / "config.local.toml"
         engine_config_module.reload()
