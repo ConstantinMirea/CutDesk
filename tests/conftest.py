@@ -321,6 +321,73 @@ def _restore_sys_modules(snapshot: dict, pre_absent: tuple = ()) -> None:
     _rebind_parent_attributes()
 
 
+def reset_cached_state() -> None:
+    """C453: rebuild the real config cache and clear ffmpeg probe/version state.
+
+    Restores ``engine.config`` paths to the repo config.toml /
+    config.local.toml and calls ``reload()`` so ``_CONFIG`` is rebuilt from
+    disk. Then clears every probe/version cache attribute found on
+    ``engine.base`` and ``engine.ffmpeg`` back to its module-load value:
+    at BASE neither module defines a module-level probe/version cache
+    (``engine.ffmpeg``'s ``get_ffmpeg_version`` / ``detect_nvenc_nvdec`` and
+    ``engine.base``'s ``FfmpegEngine.version_info`` / ``probe`` are
+    stateless), so this resets the only related state - the
+    ``FfmpegEngine._render_globals`` class attribute (``None`` at load) -
+    plus any attribute whose name suggests a probe/version cache
+    (``*_cache*``, ``*_probe*``, ``*_version*``) on either module, restoring
+    dict/list attributes in place and every other such attribute to None.
+    MagicMock stand-ins are left alone.
+    """
+    import importlib
+
+    try:
+        config_module = importlib.import_module("engine.config")
+    except Exception:
+        config_module = None
+    if config_module is not None and not isinstance(config_module, unittest.mock.MagicMock):
+        config_module.CONFIG_PATH = REPO_ROOT / "config.toml"
+        config_module.LOCAL_CONFIG_PATH = REPO_ROOT / "config.local.toml"
+        try:
+            config_module.reload()
+        except Exception:
+            pass
+    for module_name in ("engine.base", "engine.ffmpeg"):
+        module = sys.modules.get(module_name)
+        if module is None or isinstance(module, unittest.mock.MagicMock):
+            continue
+        namespace = getattr(module, "__dict__", None)
+        if not isinstance(namespace, dict):
+            continue
+        for attr in list(namespace):
+            lowered = str(attr).lower()
+            if "cache" not in lowered and "probe" not in lowered and "version" not in lowered:
+                continue
+            value = namespace[attr]
+            if callable(value):
+                continue
+            if isinstance(value, dict):
+                value.clear()
+            elif isinstance(value, list):
+                value.clear()
+            elif value is not None:
+                namespace[attr] = None
+        ffmpeg_engine = getattr(module, "FfmpegEngine", None)
+        if ffmpeg_engine is not None and hasattr(ffmpeg_engine, "_render_globals"):
+            ffmpeg_engine._render_globals = None
+
+
+@pytest.fixture(name="reset_cached_state")
+def _reset_cached_state_fixture():
+    return reset_cached_state
+
+
+@pytest.fixture(autouse=True)
+def _cached_state_isolation():
+    reset_cached_state()
+    yield
+    reset_cached_state()
+
+
 @pytest.fixture(autouse=True)
 def _module_state_isolation(request):
     """Undo cross-file module/config leakage after every test."""
