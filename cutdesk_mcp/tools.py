@@ -76,6 +76,8 @@ def _build_registry() -> Dict[str, Tuple[Dict[str, Any], Handler]]:
     cutdesk_mcp.tools_visual.register(registry)
     cutdesk_mcp.tools_render.register(registry)
     cutdesk_mcp.tools_agent.register(registry)
+    import engine.plugins
+    engine.plugins.load_plugins(registry)
     return registry.tools
 
 
