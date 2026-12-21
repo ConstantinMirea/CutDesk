@@ -68,6 +68,15 @@ def test_forbidden_port_8002_refused(tmp_repo):
     assert result.stdout.strip() == ""
 
 
+def test_forbidden_port_8000_refused(tmp_repo):
+    repo, work, env = tmp_repo(port=8000)
+    result = run_script(repo, env)
+    assert result.returncode == 1
+    assert "8000" in result.stderr
+    assert "8000-8002" in result.stderr
+    assert result.stdout.strip() == ""
+
+
 def test_whatif_install_prints_json(tmp_repo):
     repo, work, env = tmp_repo(port=8003)
     result = run_script(repo, env)

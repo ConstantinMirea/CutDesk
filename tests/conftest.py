@@ -265,6 +265,50 @@ def _probe_version_cache_targets():
     return targets
 
 
+#: CUTDESK_* variables that select a config file or a config value read from
+#: the environment by engine/config.py. C455: the autouse isolation fixture
+#: must never write these (nor CONFIG_PATH / LOCAL_CONFIG_PATH) while a test
+#: body runs - a child process spawned by the test (test_install_service.py)
+#: inherits os.environ and would otherwise read the repo config instead of
+#: the test's temp config. They are captured before each test and restored
+#: after it only.
+_CONFIG_SELECTING_ENV_VARS = ("CUTDESK_WORK_DIR", "CUTDESK_MCP_TOKEN")
+
+
+def _capture_config_selection():
+    """Snapshot (config_module, CONFIG_PATH, LOCAL_CONFIG_PATH, env) for restore.
+
+    Returns None when no genuine engine.config module is available."""
+    _capture_genuine()
+    config_module = _GENUINE.get("engine.config")
+    if config_module is None or not _is_real(config_module):
+        return None
+    return (config_module,
+            getattr(config_module, "CONFIG_PATH", None),
+            getattr(config_module, "LOCAL_CONFIG_PATH", None),
+            {name: os.environ.get(name) for name in _CONFIG_SELECTING_ENV_VARS})
+
+
+def _restore_config_selection(captured) -> None:
+    """Restore the config selection captured before a test, then reload."""
+    if captured is None:
+        return
+    config_module, config_path, local_config_path, env_values = captured
+    if config_path is not None:
+        config_module.CONFIG_PATH = config_path
+    if local_config_path is not None:
+        config_module.LOCAL_CONFIG_PATH = local_config_path
+    for name, value in env_values.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+    try:
+        config_module.reload()
+    except Exception:
+        pass
+
+
 def reset_cached_state():
     """Reset engine.config and every ffmpeg probe/version cache.
 
@@ -273,6 +317,11 @@ def reset_cached_state():
     then clears each probe/version cache target to its module-load value.
     No-op for the config part while ``engine.config`` is a MagicMock stand-in
     (tests/test_mcp_server.py's session install).
+
+    C455: the autouse isolation fixture does NOT call this helper before a
+    test body runs (it only captures the config selection and restores it
+    after the test); the helper stays available for tests that reset the
+    cache explicitly, e.g. test_cached_config_and_probe_state_reset_between_tests.
     """
     _capture_genuine()
     config_module = sys.modules.get("engine.config")
@@ -297,7 +346,11 @@ def _rebind_parent_attributes() -> None:
 
     ``from engine import compose`` resolves through the parent package's
     attribute, so a MagicMock stand-in left there would be handed to later test
-    files even when sys.modules holds the genuine module.
+    files even when sys.modules holds the genuine module. C455: prefer the
+    genuine module captured at session start (``_GENUINE``) over whatever
+    private copy a test left in sys.modules, but never override a MagicMock
+    stand-in that is intentionally installed for the current file
+    (tests/test_mcp_server.py's session mocks).
     """
     for parent, children in (
             ("engine", ("config", "compose", "render", "probe", "ffmpeg", "gpu_lock")),
@@ -312,9 +365,15 @@ def _rebind_parent_attributes() -> None:
         if parent_module is None or not _is_real(parent_module):
             continue
         for child in children:
-            child_module = sys.modules.get("{}.{}".format(parent, child))
-            if child_module is not None and _is_real(child_module):
-                setattr(parent_module, child, child_module)
+            current = sys.modules.get("{}.{}".format(parent, child))
+            if current is not None and not _is_real(current):
+                continue  # intentional MagicMock stand-in for this file
+            genuine = _GENUINE.get("{}.{}".format(parent, child))
+            if genuine is not None and _is_real(genuine) and (
+                    current is None or _is_real(current)):
+                setattr(parent_module, child, genuine)
+            elif current is not None and _is_real(current):
+                setattr(parent_module, child, current)
 
 
 def _purge_mock_stands() -> None:
@@ -358,39 +417,39 @@ def _file_installs_its_own_mocks(path: str) -> bool:
 
 
 def _restore_sys_modules(snapshot: dict, pre_absent: tuple = ()) -> None:
-    """Put the guarded sys.modules entries back as they were pre-test.
+    """Put the guarded sys.modules entries back to the genuine modules.
 
-    Only restores names that were genuinely present before the test ran; a
-    MagicMock stand-in installed by test_mcp_server's session mocks is left
-    untouched (that install is intentional and self-healing via its
-    teardown_module). A1813: names that were ABSENT from sys.modules before
-    the test (pre_absent) but appeared during it (e.g. a per-test fixture
-    that patched sys.modules) are popped again, so no stand-in survives into
-    the next test or file. After the restore, every parent package attribute
-    (project.model, engine.compose, timeline.edits, jobqueue.jobs,
-    presets.platforms, visual.overlay, audio.duck, audio.loudness,
-    captions.whisper, captions.burn and the package attributes themselves) is
-    re-bound to the genuine submodule via the isinstance MagicMock check, so
-    later files never resolve a mocked attribute through a package.
+    C455: snapshot each test's sys.modules entries from the genuine modules
+    captured at session start (``_GENUINE``), not from what a session mock or
+    private copy left behind. A guarded name whose current entry is a private
+    copy is therefore restored to the genuine module; a name that was
+    genuinely present before the test is restored to its snapshot value only
+    when that value is itself genuine. A MagicMock stand-in present after the
+    test is left untouched (test_mcp_server's session mocks are intentional
+    for that file; the file-boundary purge undoes them when the session
+    leaves the file). Names absent before the test
+    (pre_absent) but installed during it are popped again. After the restore,
+    every parent package attribute (engine.ffmpeg, engine.probe,
+    engine.config, ...) is re-bound to the restored genuine module so
+    ``from engine import ffmpeg`` never returns a MagicMock or a private
+    copy.
     """
     for name, module in snapshot.items():
-        current = sys.modules.get(name)
-        if current is not module and _is_real(module):
+        if not _is_real(module):
+            # A MagicMock stand-in snapshot (test_mcp_server's session install)
+            # is intentional for this file; leave it, the file-boundary purge
+            # undoes it when the session leaves the file.
+            continue
+        genuine = _GENUINE.get(name)
+        if genuine is not None and _is_real(genuine):
+            if sys.modules.get(name) is not genuine and _is_real(sys.modules.get(name)):
+                sys.modules[name] = genuine
+        elif _is_real(sys.modules.get(name)) and sys.modules.get(name) is not module:
             sys.modules[name] = module
-    # A1813: a guarded name that was NOT in sys.modules before the test but is
-    # now a MagicMock stand-in is removed again, restoring the pre-test state.
-    # Names that were already mocked before the test (test_mcp_server's
-    # session-wide install) are intentionally left alone here; its own
-    # teardown_module restores them.
     for name in pre_absent:
         module = sys.modules.get(name)
         if module is not None and not _is_real(module):
             sys.modules.pop(name, None)
-    # Keep parent-package attributes pointing at the genuine modules so
-    # ``from engine import compose`` style lookups never resolve a stale or
-    # mocked attribute for later test files. Only wire names that are actually
-    # present in sys.modules right now: a session that never imported
-    # engine.compose (e.g. the TESTCMD files) must not raise KeyError here.
     _rebind_parent_attributes()
 
 
@@ -427,51 +486,45 @@ def _module_state_isolation(request):
     _capture_genuine()
     _unify_engine_config()
 
-    reset_cached_state()
+    # C455: capture the config selection (CONFIG_PATH, LOCAL_CONFIG_PATH and
+    # the CUTDESK_* config-selecting environment variables) before the test
+    # body runs and leave os.environ untouched; reset_cached_state() is NOT
+    # called here, because it rewrites CONFIG_PATH/LOCAL_CONFIG_PATH and a
+    # child process spawned by the test (test_install_service.py) would then
+    # read the repo config instead of the test's temp config. Cache-only
+    # cleanup happens after the test via _restore_config_selection().
+    captured_config = _capture_config_selection()
 
     snapshot = {}
     pre_absent = []
     for name in _GUARDED_NAMES:
         if name in sys.modules:
-            snapshot[name] = sys.modules[name]
+            snapshot[name] = _GENUINE.get(name, sys.modules[name])
         else:
             pre_absent.append(name)
     yield
-    reset_cached_state()
+    _restore_config_selection(captured_config)
     _restore_sys_modules(snapshot, tuple(pre_absent))
-    # Point the cached config at the repo's real config files so no test ever
-    # observes a tmp CONFIG_PATH / LOCAL_CONFIG_PATH from an earlier file.
-    # A1813: reload per name and swallow per-name failures instead of one
-    # broad try/except around the whole block: an engine.config reload that
-    # raises (missing base file, malformed tmp local) must not silently skip
-    # the remaining restoration steps, and a stale _CONFIG cache merged from
-    # an already-deleted tmp dir is exactly the leak that made later files
-    # (test_config, test_gpu_lock, the render_robustness project fixture)
-    # fail in earlier attempts.
-    config_candidates = []
-    engine_config_module = sys.modules.get("engine.config")
-    if _is_real(engine_config_module):
-        config_candidates.append(engine_config_module)
-    genuine_config = _GENUINE.get("engine.config")
-    if genuine_config is not None and genuine_config is not engine_config_module:
-        config_candidates.append(genuine_config)
-    if not config_candidates:
-        try:
-            import engine.config as engine_config_fallback  # noqa: F401
-        except Exception:
-            engine_config_fallback = None
-        if engine_config_fallback is not None and _is_real(engine_config_fallback):
-            config_candidates.append(engine_config_fallback)
-    for config_module in config_candidates:
-        try:
-            config_module.CONFIG_PATH = REPO_ROOT / "config.toml"
-            config_module.LOCAL_CONFIG_PATH = REPO_ROOT / "config.local.toml"
-            config_module.reload()
-        except Exception:
-            # A test that intentionally patches engine.config (e.g. test_config's
-            # autouse _clean_config or a missing base file) must not explode the
-            # session teardown; the next file's own fixture re-establishes state.
-            continue
+    # C455: point the cached config at the repo's real config files so no
+    # test ever observes a tmp CONFIG_PATH / LOCAL_CONFIG_PATH from an
+    # earlier file - but only when the captured pre-test value was the repo
+    # config; otherwise the captured value was already restored above.
+    if captured_config is not None and captured_config[1] == REPO_ROOT / "config.toml":
+        config_candidates = []
+        engine_config_module = sys.modules.get("engine.config")
+        if _is_real(engine_config_module):
+            config_candidates.append(engine_config_module)
+        genuine_config = _GENUINE.get("engine.config")
+        if genuine_config is not None and genuine_config is not engine_config_module:
+            config_candidates.append(genuine_config)
+        for config_module in config_candidates:
+            try:
+                config_module.CONFIG_PATH = REPO_ROOT / "config.toml"
+                config_module.LOCAL_CONFIG_PATH = REPO_ROOT / "config.local.toml"
+                config_module.reload()
+            except Exception:
+                continue
+    return
 
 
 @pytest.fixture(scope="session", autouse=True)
