@@ -1,0 +1,99 @@
+"""A1761: agent history tools (undo/redo, snapshots, diff, changelog)."""
+
+from __future__ import annotations
+
+from typing import Any, Dict
+
+from cutdesk_mcp.tools_core import _dry, _dry_run_result, _require, _schema, _with_dry_run  # noqa: F401  (_with_dry_run re-exported for callers)
+
+Job = Dict[str, Any]
+
+
+def _agent(args: Job) -> str:
+    return args.get("agent") or "unknown-agent"
+
+
+def _project_dir(args: Job, tool: str):
+    from project import store
+
+    return store._project_dir(str(_require(args, "project_id", tool)))
+
+
+def _undo(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "undo"))
+    if _dry(args):
+        return _dry_run_result("undo", {"project_id": project_id}, "project '{}' would undo one version".format(project_id))
+    from project import history, store
+
+    project_dir = store._project_dir(project_id)
+    return history.undo(project_dir, agent=_agent(args))
+
+
+def _redo(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "redo"))
+    if _dry(args):
+        return _dry_run_result("redo", {"project_id": project_id}, "project '{}' would redo one version".format(project_id))
+    from project import history, store
+
+    project_dir = store._project_dir(project_id)
+    return history.redo(project_dir, agent=_agent(args))
+
+
+def _snapshot(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "snapshot"))
+    label = str(_require(args, "label", "snapshot"))
+    if _dry(args):
+        return _dry_run_result("snapshot", {"project_id": project_id, "label": label},
+                               "snapshot '{}' would be recorded for project '{}'".format(label, project_id))
+    from project import history, store
+
+    return history.snapshot(store._project_dir(project_id), label, agent=_agent(args))
+
+
+def _restore_snapshot(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "restore_snapshot"))
+    label = str(_require(args, "label", "restore_snapshot"))
+    if _dry(args):
+        return _dry_run_result("restore_snapshot", {"project_id": project_id, "label": label},
+                               "snapshot '{}' would be restored for project '{}'".format(label, project_id))
+    from project import history, store
+
+    return history.restore_snapshot(store._project_dir(project_id), label, agent=_agent(args))
+
+
+def _diff_versions(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "diff_versions"))
+    try:
+        a = int(_require(args, "a", "diff_versions"))
+        b = int(_require(args, "b", "diff_versions"))
+    except (TypeError, ValueError):
+        raise ValueError("diff_versions requires 'a' and 'b' to be version numbers") from None
+    from project import history, store
+
+    return history.diff_versions(store._project_dir(project_id), a, b)
+
+
+def _get_changelog(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "get_changelog"))
+    from project import history, store
+
+    return history.get_changelog(store._project_dir(project_id))
+
+
+def register(registry) -> None:
+    """Register the six history/agent tools on *registry*."""
+    registry.add("undo", "Undo the most recent recorded edit, restoring the previous version.",
+                 _schema({"project_id": {"type": "string"}}, ["project_id"]), _undo, write=True)
+    registry.add("redo", "Redo the most recently undone edit, restoring the next version.",
+                 _schema({"project_id": {"type": "string"}}, ["project_id"]), _redo, write=True)
+    registry.add("snapshot", "Record a named snapshot of the current project version.",
+                 _schema({"project_id": {"type": "string"}, "label": {"type": "string"}},
+                         ["project_id", "label"]), _snapshot, write=True)
+    registry.add("restore_snapshot", "Restore a named snapshot as a new project version.",
+                 _schema({"project_id": {"type": "string"}, "label": {"type": "string"}},
+                         ["project_id", "label"]), _restore_snapshot, write=True)
+    registry.add("diff_versions", "Compare two versions of a project, listing added, removed, moved and trimmed clips.",
+                 _schema({"project_id": {"type": "string"}, "a": {"type": "integer"}, "b": {"type": "integer"}},
+                         ["project_id", "a", "b"]), _diff_versions)
+    registry.add("get_changelog", "Return the recorded changelog entries for a project.",
+                 _schema({"project_id": {"type": "string"}}, ["project_id"]), _get_changelog)
