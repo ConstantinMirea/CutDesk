@@ -169,9 +169,40 @@ def _retry_job(args: Job) -> Job:
 # ---------------------------------------------------------------------------
 
 def _import_asset(args: Job) -> Job:
-    path = str(_require(args, "path", "import_asset"))
-    measure_loudness = bool(args.get("measure_loudness", False))
+    path = args.get("path")
+    url = args.get("url")
+    if path not in (None, "") and url not in (None, ""):
+        raise ValueError("import_asset: pass either 'path' or 'url', not both")
+    if path in (None, "") and url in (None, ""):
+        raise ValueError(
+            "import_asset requires 'path' or 'url'; run POST /tools/import_asset "
+            "with a JSON body that includes one of them"
+        )
     from project import assets
+
+    if url not in (None, ""):
+        # A1754: URL import. The host allow-list is validated here too, and
+        # files over [ingest] job_threshold_mb register through the job queue.
+        assets.check_allowed_url(url)
+        if _dry(args):
+            return _dry_run_result(
+                "import_asset", {"url": url},
+                "asset from '<url>' would be downloaded into <work_dir>/downloads "
+                "and registered in the asset index")
+        downloaded = assets.download_url(url)
+        if downloaded.stat().st_size > assets.ingest_settings()["job_threshold_mb"] * 1024 * 1024:
+            from queue import jobs as jobs_module
+
+            job_id = jobs_module.submit(assets.register_asset, str(downloaded), imported_by="mcp")
+            return {"result": {"job_id": job_id, "status": "queued",
+                               "path": str(downloaded), "url": url},
+                    "note": "Import of '{}' queued as job {}.".format(url, job_id)}
+        entry = assets.register_asset(str(downloaded), imported_by="mcp")
+        return {"result": entry, "note": "Imported asset {} from {}.".format(
+            entry["asset_id"][:12], url)}
+
+    path = str(path)
+    measure_loudness = bool(args.get("measure_loudness", False))
 
     if _dry(args):
         # The allow-list is still validated on a dry run; nothing is written.
@@ -512,10 +543,11 @@ def register(registry) -> None:
                  _schema({"project_id": {"type": "string"}},
                         ["project_id"]), _delete_project, write=True)
     registry.add("import_asset",
-                 "Import a media file and register it as a timeline asset.",
+                 "Import a media file (by local path or by http/https URL) and register it as a timeline asset.",
                  _schema({"path": {"type": "string"},
+                         "url": {"type": "string"},
                          "measure_loudness": {"type": "boolean", "default": False}},
-                        ["path"]), _import_asset, write=True)
+                        []), _import_asset, write=True)
     registry.add("list_assets",
                  "List the assets registered in the asset index.",
                  _schema({"filter": {"type": "string", "default": ""}}, []), _list_assets)
