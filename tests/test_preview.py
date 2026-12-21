@@ -140,9 +140,10 @@ def test_tools_render_registers_preview_tools():
         "render_range", "render_frame", "contact_sheet", "generate_proxy", "qc_basic",
         "ripple_delete", "replace_clip", "set_layer_order",
         "undo", "redo", "snapshot", "restore_snapshot", "diff_versions", "get_changelog",
+        "apply_lut", "adjust_color",
     }
     assert set(tools_module.TOOLS) == expected
-    assert len(tools_module.TOOLS) == 37
+    assert len(tools_module.TOOLS) == 39
     for name in ("render_range", "render_frame", "contact_sheet", "generate_proxy"):
         schema = tools_module.TOOLS[name][0]
         assert schema["properties"].get("dry_run", {}).get("type") == "boolean"
