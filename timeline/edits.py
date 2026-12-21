@@ -166,6 +166,111 @@ class TimelineProject:
         destination_track["clips"].append(clip)
         self.edl_version += 1
 
+    def ripple_delete(self, clip_id=None, start=None, end=None, track=None, ripple_all=False):
+        target_clip = None
+        if clip_id is not None:
+            target_track, target_clip = self._find_clip(clip_id)
+            if target_clip is None:
+                raise KeyError(clip_id)
+            start = target_clip["at"]
+            end = start + (target_clip["out_point"] - target_clip["in_point"])
+        elif start is not None and end is not None:
+            if track is None:
+                raise ValueError("ripple_delete range requires track")
+            target_track = self._find_track(track)
+            if target_track is None:
+                raise ValueError("unknown track id: {!r}".format(track))
+            if end <= start:
+                raise ValueError("range end must be after range start")
+        else:
+            raise ValueError("ripple_delete requires clip_id or start and end")
+        delta = end - start
+        new_clips = []
+        for clip in target_track["clips"]:
+            if clip is target_clip:
+                continue
+            clip_at = clip["at"]
+            clip_end = clip_at + (clip["out_point"] - clip["in_point"])
+            if clip_end <= start or clip_at >= end:
+                new_clips.append(clip)
+            elif clip_at < start and clip_end > end:
+                original_in = clip["in_point"]
+                original_out = clip["out_point"]
+                clip["out_point"] = original_in + (start - clip_at)
+                right_clip = {
+                    "id": self._unique_clip_id(),
+                    "asset_id": clip["asset_id"],
+                    "in_point": original_in + (end - clip_at),
+                    "out_point": original_out,
+                    "at": float(start),
+                    "source_duration": clip["source_duration"],
+                }
+                new_clips.append(clip)
+                new_clips.append(right_clip)
+            elif clip_at < start:
+                clip["out_point"] = clip["in_point"] + (start - clip_at)
+                new_clips.append(clip)
+            elif clip_end <= end:
+                continue
+            else:
+                clip["in_point"] = clip["in_point"] + (end - clip_at)
+                clip["at"] = float(start)
+                new_clips.append(clip)
+        target_track["clips"] = new_clips
+        for clip in target_track["clips"]:
+            if clip["at"] >= end:
+                clip["at"] -= delta
+        if ripple_all:
+            for other_track in self.tracks:
+                if other_track is target_track:
+                    continue
+                for clip in other_track["clips"]:
+                    if clip["at"] >= end:
+                        clip["at"] -= delta
+        self.edl_version += 1
+
+    def replace_clip(self, clip_id, asset_id, new_duration, keep_duration=True, fit=None):
+        _, clip = self._find_clip(clip_id)
+        if clip is None:
+            raise KeyError(clip_id)
+        if new_duration <= 0:
+            raise ValueError("new asset duration must be positive")
+        if fit not in (None, "freeze"):
+            raise ValueError("unknown fit: {!r} (use 'freeze')".format(fit))
+        d = clip["out_point"] - clip["in_point"]
+        if keep_duration:
+            if new_duration < d:
+                if fit != "freeze":
+                    raise ValueError("new asset duration {} is shorter than clip duration {}; pass fit='freeze'".format(new_duration, d))
+                clip["asset_id"] = asset_id
+                clip["in_point"] = 0.0
+                clip["out_point"] = d
+                clip["source_duration"] = new_duration
+            else:
+                clip["asset_id"] = asset_id
+                clip["source_duration"] = new_duration
+        else:
+            clip["asset_id"] = asset_id
+            clip["in_point"] = 0.0
+            clip["out_point"] = new_duration
+            clip["source_duration"] = new_duration
+        self.edl_version += 1
+
+    def set_layer_order(self, track_ids):
+        for tid in track_ids:
+            if self._find_track(tid) is None:
+                raise ValueError("unknown track id: {!r}".format(tid))
+        seen = set()
+        for tid in track_ids:
+            if tid in seen:
+                raise ValueError("duplicate track id: {!r}".format(tid))
+            seen.add(tid)
+        for track in self.tracks:
+            if track["id"] not in seen:
+                raise ValueError("missing track id: {!r}".format(track["id"]))
+        self.tracks = [self._find_track(tid) for tid in track_ids]
+        self.edl_version += 1
+
     def get_timeline(self):
         edl = {
             "width": self.width,
