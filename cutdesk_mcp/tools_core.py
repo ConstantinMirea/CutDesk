@@ -285,7 +285,7 @@ def _running_render_job_ids(project_id: str) -> list:
 # ---------------------------------------------------------------------------
 
 def register(registry) -> None:
-    """Register the 13 core tools on *registry* (a cutdesk_mcp.tools._ToolRegistry)."""
+    """Register the 9 core tools on *registry* (a cutdesk_mcp.tools._ToolRegistry)."""
     registry.add("create_project",
                  "Create a new CutDesk project with a name and a platform preset.",
                  _schema({"name": {"type": "string"},
@@ -321,3 +321,17 @@ def register(registry) -> None:
     registry.add("retry_job",
                  "Re-queue a failed job and return its job id.",
                  _schema({"job_id": {"type": "string"}}, ["job_id"]), _retry_job, write=True)
+
+# Re-exports of moved handlers: bottom imports avoid the circular-import cycle,
+# because tools_render and tools_timeline import shared helpers from this module.
+from cutdesk_mcp.tools_render import _cancel_job, _get_job, _list_jobs, _render  # noqa: E402,F401
+from cutdesk_mcp.tools_timeline import (  # noqa: E402,F401
+    _add_clip,
+    _get_timeline_tool,
+    _move,
+    _replace_clip,
+    _ripple_delete,
+    _set_layer_order,
+    _split,
+    _trim,
+)
