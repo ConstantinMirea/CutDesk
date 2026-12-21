@@ -244,6 +244,66 @@ def _rebind_parent_attributes() -> None:
                 setattr(parent_module, child, child_module)
 
 
+def reset_cached_state() -> None:
+    """Reset engine.config and the ffmpeg probe/version caches to load values.
+
+    Points engine.config at the repo's real config files and reloads it so
+    ``_CONFIG`` is rebuilt from disk, and clears every underscore-prefixed
+    mutable cache (dict/list/set, or None) on engine.base and engine.ffmpeg
+    plus ``FfmpegEngine._render_globals`` back to its module-load value.
+    MagicMock stand-ins installed by tests/test_mcp_server.py are left
+    alone; the genuine module is reset instead when one is known.
+    """
+    import importlib
+
+    def _real_module(name):
+        module = sys.modules.get(name)
+        if module is not None and _is_real(module):
+            return module
+        module = _GENUINE.get(name)
+        if module is not None and _is_real(module):
+            return module
+        try:
+            module = importlib.import_module(name)
+        except Exception:
+            return None
+        return module if _is_real(module) else None
+
+    _capture_genuine()
+    config = _real_module("engine.config")
+    if config is not None:
+        try:
+            config.CONFIG_PATH = REPO_ROOT / "config.toml"
+            config.LOCAL_CONFIG_PATH = REPO_ROOT / "config.local.toml"
+            config.reload()
+        except Exception:
+            pass
+    for module_name in ("engine.base", "engine.ffmpeg"):
+        module = _real_module(module_name)
+        if module is None:
+            continue
+        for attr, value in list(vars(module).items()):
+            if not attr.startswith("_") or attr.startswith("__"):
+                continue
+            if isinstance(value, dict):
+                setattr(module, attr, {})
+            elif isinstance(value, list):
+                setattr(module, attr, [])
+            elif isinstance(value, set):
+                setattr(module, attr, set())
+            elif value is None:
+                setattr(module, attr, None)
+        engine_cls = getattr(module, "FfmpegEngine", None)
+        if engine_cls is not None and "_render_globals" in vars(engine_cls):
+            engine_cls._render_globals = None
+
+
+@pytest.fixture(name="reset_cached_state")
+def _reset_cached_state_fixture():
+    """Return the reset_cached_state() helper for a test to call directly."""
+    return reset_cached_state
+
+
 def _purge_mock_stands() -> None:
     """A1813: replace every MagicMock stand-in for a guarded name with the
     genuine module, then re-bind the parent package attributes.
@@ -361,7 +421,9 @@ def _module_state_isolation(request):
             snapshot[name] = sys.modules[name]
         else:
             pre_absent.append(name)
+    reset_cached_state()
     yield
+    reset_cached_state()
     _restore_sys_modules(snapshot, tuple(pre_absent))
     # Point the cached config at the repo's real config files so no test ever
     # observes a tmp CONFIG_PATH / LOCAL_CONFIG_PATH from an earlier file.

@@ -205,3 +205,43 @@ def test_ffmpeg_engine_probe_and_version_info(monkeypatch):
     assert engine.probe("x.mp4") == {"path": "x.mp4", "duration": 2.0}
     assert engine.version_info() == {
         "ffmpeg_version": "6.1", "nvenc": True, "nvdec": True}
+
+
+def test_cached_config_and_probe_state_reset_between_tests(reset_cached_state):
+    import engine.base as engine_base
+    import engine.ffmpeg as engine_ffmpeg
+
+    sentinel_config = {"sentinel": "leaked"}
+    engine.config._CONFIG = sentinel_config
+    for module in (engine_base, engine_ffmpeg):
+        for attr, value in list(vars(module).items()):
+            if not attr.startswith("_") or attr.startswith("__"):
+                continue
+            if isinstance(value, dict):
+                setattr(module, attr, {"sentinel": "leaked"})
+            elif isinstance(value, list):
+                setattr(module, attr, ["leaked"])
+            elif isinstance(value, set):
+                setattr(module, attr, {"leaked"})
+            elif value is None:
+                setattr(module, attr, {"sentinel": "leaked"})
+    engine_base.FfmpegEngine._render_globals = {"sentinel": "leaked"}
+
+    reset_cached_state()
+
+    merged = engine.config.get_config()
+    assert "sentinel" not in merged
+    assert "leaked" not in str(merged)
+    assert engine.config._CONFIG is not sentinel_config
+    assert engine.config._CONFIG == merged
+    for module in (engine_base, engine_ffmpeg):
+        for attr, value in vars(module).items():
+            if not attr.startswith("_") or attr.startswith("__"):
+                continue
+            if isinstance(value, dict) or isinstance(value, list) or isinstance(value, set):
+                assert value == type(value)(), attr
+            elif value is None:
+                pass
+            else:
+                raise AssertionError(f"unexpected cache attribute {attr}={value!r}")
+    assert engine_base.FfmpegEngine._render_globals is None
