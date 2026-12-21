@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Any, Dict
 
 from cutdesk_mcp.tools_core import _dry, _dry_run_result, _require, _schema, _with_dry_run  # noqa: F401  (_with_dry_run re-exported for callers)
@@ -97,3 +98,18 @@ def register(registry) -> None:
                          ["project_id", "a", "b"]), _diff_versions)
     registry.add("get_changelog", "Return the recorded changelog entries for a project.",
                  _schema({"project_id": {"type": "string"}}, ["project_id"]), _get_changelog)
+    _refresh_aggregator_write_tools(registry)
+
+
+def _refresh_aggregator_write_tools(registry) -> None:
+    """Refresh the aggregator's WRITE_TOOLS from the completed registry.
+
+    Runs last (tools_agent.register is the final register call in the
+    aggregator's _build_registry), so every domain module has registered.
+    """
+    aggregator = sys.modules.get("cutdesk_mcp.tools")
+    if aggregator is None:
+        return
+    aggregator.WRITE_TOOLS = frozenset(
+        name for name, (schema, _handler) in registry.tools.items()
+        if "dry_run" in schema.get("properties", {}))
