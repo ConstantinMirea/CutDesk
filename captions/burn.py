@@ -215,3 +215,132 @@ def build_ass(words: list[dict[str, Any]], style: dict[str, Any], width: int = 1
     if output_path is not None:
         Path(output_path).write_text(script, encoding="utf-8")
     return script
+
+
+def ass_colour(hex_colour: str) -> str:
+    """Convert a ``#rrggbb`` colour to ASS ``&H00BBGGRR`` (uppercase)."""
+    return _ass_color(hex_colour)
+
+
+def wrap_word_text(text: str, max_chars: int = 24) -> list[str]:
+    """Split *text* into chunks of at most *max_chars* characters.
+
+    Words longer than *max_chars* are split across chunks; every character
+    is kept, in order.
+    """
+    if max_chars <= 0:
+        raise ValueError("max_chars must be positive")
+    chunks: list[str] = []
+    for word in str(text).split():
+        if len(word) <= max_chars:
+            if chunks and len(chunks[-1]) + 1 + len(word) <= max_chars:
+                chunks[-1] = "{} {}".format(chunks[-1], word)
+            else:
+                chunks.append(word)
+            continue
+        for offset in range(0, len(word), max_chars):
+            part = word[offset:offset + max_chars]
+            if chunks and len(chunks[-1]) + 1 + len(part) <= max_chars:
+                chunks[-1] = "{} {}".format(chunks[-1], part)
+            else:
+                chunks.append(part)
+    return chunks
+
+
+def build_karaoke_ass(style: dict[str, Any], words: list[dict[str, Any]], width: int = 1080,
+                      height: int = 1920) -> str:
+    """Return a complete ASS v4.00+ karaoke script for timed *words*.
+
+    ``caption_mode`` selects ``\\k`` (karaoke), ``\\kf`` (word-pop) or a
+    plain static cue; timings are centiseconds with a 60 ms word minimum.
+    """
+    style = style or {}
+    mode = str(style.get("caption_mode", "karaoke"))
+    uppercase = bool(style.get("uppercase", True))
+    font_path = Path(str(style.get("font", PUBLIC_PLACEHOLDER_STYLE["font"])))
+    font_name = font_path.stem or PUBLIC_PLACEHOLDER_STYLE["font"].rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    fill = style.get("fill", PUBLIC_PLACEHOLDER_STYLE["fill"])
+    highlight = style.get("highlight", PUBLIC_PLACEHOLDER_STYLE["highlight"])
+    outline_color = style.get("outline_color", "#000000")
+    outline_width = int(style.get("outline_width", 7))
+    margin_v = round(height * 0.20)
+
+    cues: list[list[dict[str, Any]]] = []
+    for word in words or []:
+        if not str(word.get("text", "")).strip():
+            continue
+        if cues:
+            previous = cues[-1][-1]
+            if float(word["start"]) - float(previous["end"]) > 0.6 or str(previous["text"]).strip()[-1:] in ",.!?;:":
+                cues.append([])
+        if not cues:
+            cues.append([])
+        cues[-1].append(word)
+
+    lines = [
+        "[Script Info]",
+        "Title: CutDesk captions",
+        "ScriptType: v4.00+",
+        "PlayResX: {}".format(width),
+        "PlayResY: {}".format(height),
+        "WrapStyle: 0",
+        "ScaledBorderAndShadow: yes",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
+        "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
+        "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        "Style: Caption,{},{},{},{},{},&H80000000,0,0,0,0,100,100,0,0,1,{},0,2,60,60,{},1".format(
+            font_name,
+            max(32, width // 18),
+            ass_colour(str(fill)),
+            ass_colour(str(highlight)),
+            ass_colour(str(outline_color)),
+            outline_width,
+            margin_v,
+        ),
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+
+    for cue in cues:
+        cue_start = float(cue[0]["start"])
+        cue_end = max(max(float(word["end"]), float(word["start"]) + 0.06) for word in cue)
+        if mode == "static":
+            plain = " ".join(
+                str(word["text"]).strip().upper() if uppercase else str(word["text"]).strip()
+                for word in cue)
+            text = "\\N".join(wrap_word_text(plain, 24))
+        else:
+            tag = "kf" if mode == "word-pop" else "k"
+            rendered_lines: list[str] = []
+            current_line = ""
+            current_visible = 0
+            for word in cue:
+                start = float(word["start"])
+                end = float(word["end"])
+                effective_end = max(end, start + 0.06)
+                cs = max(6, int(round((effective_end - start) * 100)))
+                word_text = str(word["text"]).strip()
+                if uppercase:
+                    word_text = word_text.upper()
+                for chunk_index, chunk in enumerate(wrap_word_text(word_text, 24)):
+                    piece = f"{{\\{tag}{cs}}}{chunk}" if chunk_index == 0 else chunk
+                    if current_line and current_visible + 1 + len(chunk) > 24:
+                        rendered_lines.append(current_line)
+                        current_line = piece
+                        current_visible = len(chunk)
+                    elif current_line:
+                        current_line = "{} {}".format(current_line, piece)
+                        current_visible += 1 + len(chunk)
+                    else:
+                        current_line = piece
+                        current_visible = len(chunk)
+            if current_line:
+                rendered_lines.append(current_line)
+            text = "\\N".join(rendered_lines)
+        lines.append("Dialogue: 0,{},{},Caption,,0,0,0,,{}".format(
+            _ass_timestamp(cue_start), _ass_timestamp(cue_end), text))
+
+    return "\n".join(lines) + "\n"
