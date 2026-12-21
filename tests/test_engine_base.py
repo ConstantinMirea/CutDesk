@@ -171,6 +171,7 @@ def test_nvdec_flag_and_config(monkeypatch, _tmp_engine_config):
 
     monkeypatch.setattr(engine_ffmpeg, "detect_nvenc_nvdec",
                         lambda: {"nvenc": True, "nvdec": True})
+    monkeypatch.setattr(engine.render, "engine_ffmpeg", engine_ffmpeg)
     monkeypatch.setattr(engine.render, "run_ffmpeg", fake_ffmpeg)
 
     _write_engine_config(_tmp_engine_config, "true")
@@ -253,3 +254,22 @@ def test_ffmpeg_engine_probe_and_version_info(monkeypatch):
     assert engine.probe("x.mp4") == {"path": "x.mp4", "duration": 2.0}
     assert engine.version_info() == {
         "ffmpeg_version": "6.1", "nvenc": True, "nvdec": True}
+
+
+def test_version_info_uses_patched_ffmpeg_module(monkeypatch):
+    """version_info must call the patched engine.ffmpeg, never run ffmpeg."""
+    import engine.ffmpeg
+    import engine.probe
+
+    monkeypatch.setattr(engine.ffmpeg, "get_ffmpeg_version", lambda: "6.1")
+    monkeypatch.setattr(engine.ffmpeg, "detect_nvenc_nvdec",
+                        lambda: {"nvenc": True, "nvdec": True})
+
+    def _forbidden(*_args, **_kwargs):
+        raise AssertionError("run_command must not be called")
+
+    monkeypatch.setattr(engine.ffmpeg, "run_command", _forbidden)
+    monkeypatch.setattr(engine.probe, "run_command", _forbidden)
+    assert FfmpegEngine().version_info() == {
+        "ffmpeg_version": "6.1", "nvenc": True, "nvdec": True}
+

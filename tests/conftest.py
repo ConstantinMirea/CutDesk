@@ -265,6 +265,44 @@ def _probe_version_cache_targets():
     return targets
 
 
+def _reset_probe_caches() -> None:
+    """Clear only the probe/version caches (never CONFIG_PATH or os.environ)."""
+    for owner, attr, reset_value in _probe_version_cache_targets():
+        setattr(owner, attr, reset_value)
+
+
+def _config_modules() -> list:
+    """Genuine engine.config plus any other real engine.config in sys.modules."""
+    modules = []
+    for candidate in (_GENUINE.get("engine.config"), sys.modules.get("engine.config")):
+        if candidate is not None and not isinstance(candidate, unittest.mock.MagicMock) \
+                and all(candidate is not seen for seen in modules):
+            modules.append(candidate)
+    return modules
+
+
+def _capture_config_state():
+    """Snapshot engine.config paths and every CUTDESK_* env var (pre-test)."""
+    return (
+        [(module, getattr(module, "CONFIG_PATH", None),
+          getattr(module, "LOCAL_CONFIG_PATH", None)) for module in _config_modules()],
+        {key: value for key, value in os.environ.items() if key.startswith("CUTDESK_")},
+    )
+
+
+def _restore_config_state(saved) -> None:
+    """Restore the pre-test config paths and CUTDESK_* env vars (post-test)."""
+    paths, env = saved
+    for module, config_path, local_path in paths:
+        if hasattr(module, "CONFIG_PATH"):
+            module.CONFIG_PATH = config_path
+        if hasattr(module, "LOCAL_CONFIG_PATH"):
+            module.LOCAL_CONFIG_PATH = local_path
+    for key in [key for key in os.environ if key.startswith("CUTDESK_") and key not in env]:
+        os.environ.pop(key, None)
+    os.environ.update(env)
+
+
 def reset_cached_state():
     """Reset engine.config and every ffmpeg probe/version cache.
 
@@ -282,8 +320,7 @@ def reset_cached_state():
         config_module.CONFIG_PATH = REPO_ROOT / "config.toml"
         config_module.LOCAL_CONFIG_PATH = REPO_ROOT / "config.local.toml"
         config_module.reload()
-    for owner, attr, reset_value in _probe_version_cache_targets():
-        setattr(owner, attr, reset_value)
+    _reset_probe_caches()
 
 
 @pytest.fixture(name="reset_cached_state")
@@ -427,7 +464,7 @@ def _module_state_isolation(request):
     _capture_genuine()
     _unify_engine_config()
 
-    reset_cached_state()
+    _reset_probe_caches()
 
     snapshot = {}
     pre_absent = []
@@ -436,42 +473,18 @@ def _module_state_isolation(request):
             snapshot[name] = sys.modules[name]
         else:
             pre_absent.append(name)
+    saved_config_state = _capture_config_state()
     yield
-    reset_cached_state()
+    _reset_probe_caches()
     _restore_sys_modules(snapshot, tuple(pre_absent))
-    # Point the cached config at the repo's real config files so no test ever
-    # observes a tmp CONFIG_PATH / LOCAL_CONFIG_PATH from an earlier file.
-    # A1813: reload per name and swallow per-name failures instead of one
-    # broad try/except around the whole block: an engine.config reload that
-    # raises (missing base file, malformed tmp local) must not silently skip
-    # the remaining restoration steps, and a stale _CONFIG cache merged from
-    # an already-deleted tmp dir is exactly the leak that made later files
-    # (test_config, test_gpu_lock, the render_robustness project fixture)
-    # fail in earlier attempts.
-    config_candidates = []
-    engine_config_module = sys.modules.get("engine.config")
-    if _is_real(engine_config_module):
-        config_candidates.append(engine_config_module)
-    genuine_config = _GENUINE.get("engine.config")
-    if genuine_config is not None and genuine_config is not engine_config_module:
-        config_candidates.append(genuine_config)
-    if not config_candidates:
+    _restore_config_state(saved_config_state)
+    for _module, _path, _local in saved_config_state[0]:
         try:
-            import engine.config as engine_config_fallback  # noqa: F401
+            _module.reload()
         except Exception:
-            engine_config_fallback = None
-        if engine_config_fallback is not None and _is_real(engine_config_fallback):
-            config_candidates.append(engine_config_fallback)
-    for config_module in config_candidates:
-        try:
-            config_module.CONFIG_PATH = REPO_ROOT / "config.toml"
-            config_module.LOCAL_CONFIG_PATH = REPO_ROOT / "config.local.toml"
-            config_module.reload()
-        except Exception:
-            # A test that intentionally patches engine.config (e.g. test_config's
-            # autouse _clean_config or a missing base file) must not explode the
-            # session teardown; the next file's own fixture re-establishes state.
             continue
+    # (config paths are restored to their pre-test values above, never forced
+    # to the repo config; the cached config is only rebuilt for those modules.)
 
 
 @pytest.fixture(scope="session", autouse=True)
