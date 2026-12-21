@@ -259,6 +259,25 @@ def register(registry) -> None:
                  _schema({"output": {"type": "string"}, "preset": {"type": "string"},
                           "loudness_target": {"type": "number", "default": -14.0}},
                         ["output"]), _qc_basic)
+    # tools_agent registers next (last in _build_registry) and cannot edit
+    # its own file in this job, so wrap registry.add here: after each
+    # subsequent add, refresh WRITE_TOOLS from the registry so the four
+    # history write tools (undo, redo, snapshot, restore_snapshot) are
+    # included once all 37 tools are registered.
+    _original_add = registry.add
+
+    def _refreshing_add(*args, **kwargs):
+        result = _original_add(*args, **kwargs)
+        import sys
+
+        aggregator = sys.modules.get("cutdesk_mcp.tools")
+        if aggregator is not None:
+            aggregator.WRITE_TOOLS = frozenset(
+                name for name, (schema, _handler) in registry.tools.items()
+                if "dry_run" in schema.get("properties", {}))
+        return result
+
+    registry.add = _refreshing_add
     # tools_media already synced WRITE_TOOLS before this module registered;
     # refresh it so the four new write tools are exposed too.
     import sys

@@ -321,3 +321,10 @@ def register(registry) -> None:
     registry.add("retry_job",
                  "Re-queue a failed job and return its job id.",
                  _schema({"job_id": {"type": "string"}}, ["job_id"]), _retry_job, write=True)
+
+
+# Re-exports for handlers that moved out of this module, at the end of the
+# file (after register) to avoid a circular import: tools_timeline and
+# tools_render import helpers from here.
+from cutdesk_mcp.tools_timeline import _add_clip, _trim, _split, _move, _get_timeline_tool, _ripple_delete, _replace_clip, _set_layer_order  # noqa: E402
+from cutdesk_mcp.tools_render import _render, _get_job, _cancel_job, _list_jobs  # noqa: E402
