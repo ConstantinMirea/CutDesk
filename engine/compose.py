@@ -471,6 +471,17 @@ def _stage_loudnorm(ctx: dict[str, Any]) -> None:
     del ctx
 
 
+def _stage_reframe(ctx: dict[str, Any]) -> None:
+    """A1753: reframe slot - no-op unless render_settings.reframe is set."""
+    project = ctx.get("project") or {}
+    settings = (project.get("render_settings") or {}).get("reframe")
+    if not settings:
+        return
+    import visual.reframe as reframe_mod
+
+    ctx["reframe"] = reframe_mod.reframe(project, **settings)
+
+
 def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     """Assemble the final -filter_complex: fit, logo overlay, captions, duck, loudnorm.
 
@@ -798,3 +809,4 @@ register_stage({"name": "inputs", "apply": _stage_inputs})
 register_stage({"name": "logo", "apply": _stage_logo})
 register_stage({"name": "captions", "apply": _stage_captions})
 register_stage({"name": "loudnorm", "apply": _stage_loudnorm})
+register_stage({"name": "reframe", "apply": _stage_reframe})
