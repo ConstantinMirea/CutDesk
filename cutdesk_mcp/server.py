@@ -117,6 +117,9 @@ def create_app() -> FastAPI:
             args = {}
         if not isinstance(args, dict):
             args = {}
+        if request.headers.get("x-cutdesk-agent") and "agent" not in args:
+            args = dict(args)
+            args["agent"] = request.headers.get("x-cutdesk-agent")
         entry = tools_module.TOOLS.get(name)
         if entry is None:
             available = sorted(tools_module.TOOLS)
