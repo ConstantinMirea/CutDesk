@@ -193,6 +193,54 @@ def test_nvdec_flag_and_config(monkeypatch, _tmp_engine_config):
     assert "-hwaccel" not in captured[-1]
 
 
+def test_cached_config_and_probe_state_reset_between_tests(reset_cached_state):
+    """C453: sentinels in the config/probe caches do not survive reset_cached_state()."""
+    from engine import ffmpeg as engine_ffmpeg
+    import engine.base as engine_base
+
+    sentinel = {"sentinel": "leaked"}
+    engine.config._CONFIG = sentinel
+    engine.config.CONFIG_PATH = Path("sentinel.toml")
+    engine.config.LOCAL_CONFIG_PATH = Path("sentinel-local.toml")
+    caches = {}
+    for module in (engine_base, engine_ffmpeg):
+        for owner, attrs in ((module, tuple(vars(module))),
+                             (engine_base.FfmpegEngine, tuple(vars(engine_base.FfmpegEngine)))):
+            for attr in attrs:
+                if attr.startswith("__"):
+                    continue
+                current = getattr(owner, attr, None)
+                if isinstance(current, dict):
+                    caches[(owner, attr)] = "dict"
+                    setattr(owner, attr, {"sentinel": "leaked"})
+                elif isinstance(current, list):
+                    caches[(owner, attr)] = "list"
+                    setattr(owner, attr, ["leaked"])
+                elif isinstance(current, set):
+                    caches[(owner, attr)] = "set"
+                    setattr(owner, attr, {"leaked"})
+    FfmpegEngine._render_globals = {"sentinel": "leaked"}
+    try:
+        reset_cached_state()
+    finally:
+        pass
+    real = engine.config.get_config()
+    assert real is not sentinel
+    assert engine.config._CONFIG is not sentinel
+    assert "sentinel" not in real
+    assert "leaked" not in repr(real)
+    assert engine.config.CONFIG_PATH == ROOT / "config.toml"
+    assert engine.config.LOCAL_CONFIG_PATH == ROOT / "config.local.toml"
+    assert FfmpegEngine._render_globals is None
+    for (owner, attr), kind in caches.items():
+        if kind == "dict":
+            assert getattr(owner, attr) == {}
+        elif kind == "list":
+            assert getattr(owner, attr) == []
+        else:
+            assert getattr(owner, attr) == set()
+
+
 def test_ffmpeg_engine_probe_and_version_info(monkeypatch):
     from engine import ffmpeg as engine_ffmpeg
     from engine import probe as engine_probe
