@@ -33,11 +33,22 @@ def tmp_repo(tmp_path: Path):
         repo = tmp_path / "repo"
         (repo / "engine").mkdir(parents=True)
         shutil.copy(REPO / "engine" / "config.py", repo / "engine" / "config.py")
+        # Mark the temp engine/ a regular package: without __init__.py it is
+        # only a namespace package, so a PYTHONPATH entry pointing at the
+        # real repo makes ``import engine.config`` resolve to the REAL
+        # engine/config.py (repo port 8003) instead of this temp copy,
+        # and the forbidden-port refusal never fires.
+        (repo / "engine" / "__init__.py").write_text("", encoding="utf-8")
         (repo / "config.toml").write_text(
             f"[server]\nport = {port}\n", encoding="utf-8"
         )
         work = tmp_path / "work"
         env = os.environ.copy()
+        # The child must import ONLY the temp repo: a PYTHONPATH inherited
+        # from the test session would put the real repo's engine/ ahead of
+        # the temp one (or vice versa, as a namespace package), so drop it.
+        env.pop("PYTHONPATH", None)
+        env["PYTHONSAFEPATH"] = "1"
         env["CUTDESK_WORK_DIR"] = str(work)
         env["CUTDESK_MCP_TOKEN"] = TOKEN
         return repo, work, env
@@ -64,6 +75,15 @@ def test_forbidden_port_8002_refused(tmp_repo):
     result = run_script(repo, env)
     assert result.returncode == 1
     assert "8002" in result.stderr
+    assert "8000-8002" in result.stderr
+    assert result.stdout.strip() == ""
+
+
+def test_forbidden_port_8000_refused(tmp_repo):
+    repo, work, env = tmp_repo(port=8000)
+    result = run_script(repo, env)
+    assert result.returncode == 1
+    assert "8000" in result.stderr
     assert "8000-8002" in result.stderr
     assert result.stdout.strip() == ""
 

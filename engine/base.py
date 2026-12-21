@@ -71,11 +71,34 @@ class FfmpegEngine:
 
     def _sibling(self, name):
         """Resolve a sibling engine module, preferring the live render
-        module's view of it (patched instances) over sys.modules."""
-        candidate = self._render_globals_or_import().get(name)
-        if candidate is not None:
-            return candidate
-        return sys.modules.get(f"engine.{name}")
+        module's view of it (patched instances) over sys.modules.
+
+        Render-module global names (and sys.modules leaf names) that hold
+        the same sibling module under different spellings: engine/render.py
+        binds ``from engine import ffmpeg as engine_ffmpeg`` (and ``probe``),
+        so a patch on ``engine.render.engine_ffmpeg`` /
+        ``engine.render.ffmpeg`` / ``engine.ffmpeg`` must all resolve to
+        the module called here. Deliberately no module/class-level dict
+        constant for the aliases: tests/test_engine_base.py's cache-reset
+        sentinel sweep treats every dict attribute as a cache and asserts
+        it resets to ``{}``.
+        """
+        if name in ("ffmpeg", "engine_ffmpeg"):
+            aliases = ("ffmpeg", "engine_ffmpeg")
+        elif name == "probe":
+            aliases = ("probe",)
+        else:
+            aliases = (name,)
+        render_globals = self._render_globals_or_import()
+        for alias in aliases:
+            candidate = render_globals.get(alias)
+            if candidate is not None:
+                return candidate
+        for alias in aliases:
+            candidate = sys.modules.get(f"engine.{alias}")
+            if candidate is not None:
+                return candidate
+        return None
 
     def probe(self, path) -> dict:
         module = self._sibling("probe")
@@ -99,7 +122,7 @@ class FfmpegEngine:
 
     def version_info(self) -> dict:
         try:
-            module = self._sibling("engine_ffmpeg")
+            module = self._sibling("ffmpeg")
             if module is None:
                 from engine import ffmpeg as module
             return {

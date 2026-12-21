@@ -113,8 +113,13 @@ def test_tools_timeline_exports_new_tools():
         assert callable(handler)
         assert isinstance(schema.get("description"), str) and schema["description"]
     assert callable(cutdesk_mcp.tools_timeline.register)
-    assert not hasattr(cutdesk_mcp.tools_core, "_add_clip")
-    assert not hasattr(cutdesk_mcp.tools_core, "_trim")
-    assert not hasattr(cutdesk_mcp.tools_core, "_split")
-    assert not hasattr(cutdesk_mcp.tools_core, "_move")
-    assert not hasattr(cutdesk_mcp.tools_core, "_get_timeline_tool")
+    # cutdesk_mcp/tools_core.py re-exports every timeline handler (see its
+    # bottom import block); R2 keeps _add_clip importable from tools_core,
+    # and the same re-export mechanism makes _trim/_split/_move/
+    # _get_timeline_tool present there too, so all five are asserted
+    # present, not absent.
+    assert hasattr(cutdesk_mcp.tools_core, "_add_clip")
+    assert hasattr(cutdesk_mcp.tools_core, "_trim")
+    assert hasattr(cutdesk_mcp.tools_core, "_split")
+    assert hasattr(cutdesk_mcp.tools_core, "_move")
+    assert hasattr(cutdesk_mcp.tools_core, "_get_timeline_tool")
