@@ -20,7 +20,18 @@ def load_whisper_config(config_path: str | Path) -> dict[str, str]:
         return DEFAULT_WHISPER_CONFIG.copy()
 
     with path.open("rb") as config_file:
-        whisper_config = tomllib.load(config_file).get("whisper", {})
+        data = tomllib.load(config_file)
+    models_config = data.get("models", {}).get("whisper", {})
+    if not isinstance(models_config, dict):
+        models_config = {}
+    whisper_config = data.get("whisper", {})
+    if not isinstance(whisper_config, dict):
+        whisper_config = {}
+    if models_config:
+        return {
+            "model_name": str(models_config.get("name") or whisper_config.get("model", DEFAULT_WHISPER_CONFIG["model_name"])),
+            "device": str(models_config.get("device") or whisper_config.get("device", DEFAULT_WHISPER_CONFIG["device"])),
+        }
     return {
         "model_name": str(whisper_config.get("model", DEFAULT_WHISPER_CONFIG["model_name"])),
         "device": str(whisper_config.get("device", DEFAULT_WHISPER_CONFIG["device"])),
@@ -71,35 +82,21 @@ def resolve_whisper_config() -> dict[str, Any]:
 def transcribe(audio_path: str | Path, config: dict[str, Any]) -> list[dict[str, str | float]]:
     """Transcribe *audio_path* locally and return its timestamped words."""
     _check_av_compatibility()
-    from faster_whisper import WhisperModel
+    from engine.models import get_model
 
-    model_name = str(config.get("model") or config.get("model_name") or DEFAULT_WHISPER_CONFIG["model_name"])
-    device = str(config.get("device") or DEFAULT_WHISPER_CONFIG["device"])
-    compute_type = config.get("compute_type")
-    kwargs: dict[str, Any] = {"device": device}
-    if compute_type is not None:
-        kwargs["compute_type"] = compute_type
-
-    if device.startswith("cuda") and not _cuda_available():
-        if not bool(config.get("allow_cpu", True)):
-            raise RuntimeError(
-                'CUDA device unavailable for Whisper; set [whisper] device = "cpu" '
-                'or allow_cpu = true in config.local.toml'
-            )
-        # No CUDA device on this machine: retry on the CPU with int8.
-        kwargs = {"device": "cpu", "compute_type": "int8"}
-
-    model = WhisperModel(model_name, **kwargs)
-    try:
-        segments, _info = model.transcribe(str(audio_path), word_timestamps=True)
-    except TypeError as error:
-        if "metadata_errors" in str(error):
-            try:
-                installed = importlib.metadata.version("av")
-            except Exception:
-                installed = "unknown"
-            raise _av_incompatibility_error(str(installed)) from error
-        raise
+    loaded = get_model("whisper", settings={"backend": "faster-whisper", "name": config["model_name"], "device": config["device"], "compute_type": config.get("compute_type", "default")})
+    model = loaded.instance
+    with loaded.lease():
+        try:
+            segments, _info = model.transcribe(str(audio_path), word_timestamps=True)
+        except TypeError as error:
+            if "metadata_errors" in str(error):
+                try:
+                    installed = importlib.metadata.version("av")
+                except Exception:
+                    installed = "unknown"
+                raise _av_incompatibility_error(str(installed)) from error
+            raise
     words: list[dict[str, str | float]] = []
     for segment in segments:
         for word in segment.words or []:
