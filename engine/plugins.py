@@ -225,7 +225,9 @@ def resolve_model_role(full_name: str) -> Any:
     entry = MODEL_ROLES.get(full_name)
     if entry is None:
         raise PluginError("unknown plugin model role '{}'".format(full_name))
-    from engine import models
+    import importlib
+
+    models = importlib.import_module("engine.models")
     return models.get_model(entry["role"], settings=dict(entry["settings"]))
 
 

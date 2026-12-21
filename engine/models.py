@@ -113,6 +113,29 @@ def _load_plugin(plugin: str, role: str, name: str, device: str) -> Any:
         raise ModelBackendError(f"Plugin {plugin!r} for [models.{role}] failed: {err}") from err
 
 
+# Built-in defaults for the pre-A1769 roles, used only when settings is
+# None and config.toml has no [models.<role>] entry. Other roles raise
+# ModelConfigError when unconfigured.
+_DEFAULT_ENTRIES = {
+    "whisper": {
+        "backend": "faster-whisper",
+        "name": "base",
+        "device": "cpu",
+        "needs_gpu": False,
+        "lock": "worker",
+        "compute_type": "int8",
+    },
+    "vision": {
+        "backend": "onnx",
+        "name": "qwen-vl",
+        "device": "cpu",
+        "needs_gpu": False,
+        "lock": "worker",
+        "compute_type": "default",
+    },
+}
+
+
 def get_model(role: str, settings: dict | None = None) -> LoadedModel:
     """Resolve and load the model configured for *role*."""
     if role in STUB_ROLES:
@@ -129,8 +152,14 @@ def get_model(role: str, settings: dict | None = None) -> LoadedModel:
         from engine.config import get_config
 
         entry = get_config().get("models", {}).get(role)
+        if not entry:
+            entry = _DEFAULT_ENTRIES.get(role)
     elif isinstance(settings, dict) and isinstance(settings.get("models"), dict):
         entry = settings.get("models", {}).get(role)
+    elif isinstance(settings, dict) and any(
+        key in settings for key in ("backend", "name", "plugin")
+    ):
+        entry = settings
     elif isinstance(settings, dict):
         entry = settings.get(role)
     else:
