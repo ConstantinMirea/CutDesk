@@ -71,11 +71,27 @@ class FfmpegEngine:
 
     def _sibling(self, name):
         """Resolve a sibling engine module, preferring the live render
-        module's view of it (patched instances) over sys.modules."""
-        candidate = self._render_globals_or_import().get(name)
-        if candidate is not None:
-            return candidate
-        return sys.modules.get(f"engine.{name}")
+        module's view of it (patched instances) over sys.modules.
+
+        The render module binds the ffmpeg sibling as ``engine_ffmpeg``
+        (and ``probe``), not as ``ffmpeg``, so every render-global key
+        aliasing the requested module is tried before falling back to
+        ``sys.modules``; otherwise a patched ``engine.render.ffmpeg`` /
+        ``engine_ffmpeg`` or ``engine.ffmpeg`` is never the module called.
+        """
+        keys = [name]
+        if name == "ffmpeg":
+            keys.append("engine_ffmpeg")
+        render_globals = self._render_globals_or_import()
+        for key in keys:
+            candidate = render_globals.get(key)
+            if candidate is not None:
+                return candidate
+        for key in keys:
+            candidate = sys.modules.get(f"engine.{key}")
+            if candidate is not None:
+                return candidate
+        return None
 
     def probe(self, path) -> dict:
         module = self._sibling("probe")
@@ -99,7 +115,7 @@ class FfmpegEngine:
 
     def version_info(self) -> dict:
         try:
-            module = self._sibling("engine_ffmpeg")
+            module = self._sibling("ffmpeg")
             if module is None:
                 from engine import ffmpeg as module
             return {
