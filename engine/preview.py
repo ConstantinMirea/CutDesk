@@ -1,0 +1,288 @@
+"""CPU-only preview, proxy and basic QC helpers for CutDesk (A1752).
+
+Preview work never imports or calls the GPU lock and never submits a
+``needs_gpu=True`` job: previews and proxies are rendered with ffmpeg
+through :mod:`engine.ffmpeg` only. Previews live under
+``<work_dir>/previews`` and proxies under ``<work_dir>/proxies``.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import re
+import sys
+from pathlib import Path
+from uuid import uuid4
+
+from engine import config
+from engine import ffmpeg
+
+
+def _load_jobs_module():
+    """Load jobqueue.jobs the way engine.export does (local folder shadowing)."""
+    if "jobqueue.jobs" in sys.modules:
+        return sys.modules["jobqueue.jobs"]
+    root = Path(__file__).resolve().parents[1]
+    path = root / "jobqueue" / "jobs.py"
+    spec = importlib.util.spec_from_file_location("jobqueue.jobs", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["jobqueue.jobs"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _work_dir(project=None, work_dir=None):
+    if work_dir is not None:
+        return Path(work_dir)
+    if isinstance(project, dict) and project.get("work_dir"):
+        return Path(project["work_dir"])
+    return config.work_dir()
+
+
+def _sanitize(name):
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name or "preview")).strip("._")
+    return cleaned or "preview"
+
+
+def _duration_seconds(project):
+    from engine import render as engine_render
+
+    return engine_render._duration_seconds(project)
+
+
+def preview_source(source_path, asset_id, work_dir):
+    """Return the proxy path when it exists, else *source_path*."""
+    if asset_id:
+        proxy = Path(work_dir) / "proxies" / "{}.mp4".format(asset_id)
+        if proxy.is_file():
+            return str(proxy)
+    return source_path
+
+
+def _project_source(project, preset_name=None):
+    source = project.get("input_path", "input.mp4")
+    if preset_name == "preview":
+        asset_id = project.get("asset_id") or Path(str(source)).stem
+        return preview_source(source, asset_id, _work_dir(project))
+    return source
+
+
+def render_range(project, start, end, preset="preview"):
+    """Queue a CPU-only preview render of ``[start, end)``; return the job id."""
+    from presets import platforms
+
+    try:
+        resolved = platforms.get_preset(preset)
+    except KeyError:
+        raise ValueError(
+            "render_range: unknown preset '{}'; valid presets are {}".format(
+                preset, sorted(platforms.PLATFORMS)
+            )
+        ) from None
+    start_value = float(start)
+    end_value = float(end)
+    duration = _duration_seconds(project)
+    if start_value < 0 or end_value <= start_value or end_value > duration:
+        raise ValueError(
+            "render_range: range {}..{} is outside the timeline of {}s; "
+            "pass 0 <= start < end <= duration".format(start_value, end_value, duration)
+        )
+    source = _project_source(project, resolved.name)
+    out_dir = _work_dir(project) / "previews"
+    out = out_dir / "{}-{}{}.{}".format(
+        _sanitize(project.get("name", "preview")), str(start_value), str(end_value), resolved.container
+    )
+    argv = [
+        "ffmpeg", "-y", "-ss", str(start_value), "-i", str(source),
+        "-t", str(end_value - start_value),
+        "-vf", "scale={}:{}".format(resolved.width, resolved.height),
+        "-r", str(resolved.fps),
+        "-c:v", resolved.video_codec,
+        "-c:a", resolved.audio_codec,
+        "-f", resolved.container,
+        str(out),
+    ]
+
+    def work():
+        out.parent.mkdir(parents=True, exist_ok=True)
+        ffmpeg.run_command(argv)
+        return {"output": str(out)}
+
+    return _load_jobs_module().submit(work)
+
+
+def render_frame(project, t):
+    """Render one frame at *t* seconds to a PNG under ``<work_dir>/previews``."""
+    t_value = float(t)
+    duration = _duration_seconds(project)
+    if t_value < 0 or t_value > duration:
+        raise ValueError(
+            "render_frame: t={} is outside the timeline of {}s; pass 0 <= t <= duration".format(
+                t_value, duration
+            )
+        )
+    source = _project_source(project, "preview")
+    out_dir = _work_dir(project) / "previews"
+    out = out_dir / "{}-t{}.png".format(_sanitize(project.get("name", "preview")), t_value)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg.run_command(
+        ["ffmpeg", "-y", "-ss", str(t_value), "-i", str(source), "-frames:v", "1", str(out)]
+    )
+    return str(out)
+
+
+def _contact_source_parts(source):
+    """Return (path, duration, name, work_dir) for a project/asset/path source."""
+    if isinstance(source, dict):
+        if "duration" in source and source.get("path"):
+            return source["path"], float(source["duration"]), Path(str(source["path"])).stem, source.get("work_dir")
+        if "tracks" in source or "duration_seconds" in source:
+            duration = _duration_seconds(source)
+            return source.get("input_path", "input.mp4"), duration, source.get("name", "preview"), source.get("work_dir")
+        if source.get("path"):
+            from engine.probe import probe_asset
+
+            probe = probe_asset(source["path"])
+            return source["path"], float(probe.get("duration", 0.0)), Path(str(source["path"])).stem, source.get("work_dir")
+        raise ValueError("contact_sheet: source dict needs 'path' (and 'duration'); pass an asset dict with path and duration")
+    path = str(source)
+    from engine.probe import probe_asset
+
+    probe = probe_asset(path)
+    return path, float(probe.get("duration", 0.0)), Path(path).stem, None
+
+
+def contact_sheet(source, cols=4, rows=1, every_n_s=1.0):
+    """Build a timestamped tile contact sheet for *source*."""
+    if float(every_n_s) <= 0:
+        raise ValueError("contact_sheet: every_n_s must be a positive number of seconds")
+    grid_rows = max(1, int(rows))
+    grid_cols = max(1, int(cols))
+    source_path, duration, name, work_dir = _contact_source_parts(source)
+    times = []
+    t = 0.0
+    while t < duration and len(times) < grid_cols * grid_rows:
+        times.append(round(t, 2))
+        t += float(every_n_s)
+    drawtexts = []
+    for index, moment in enumerate(times):
+        drawtexts.append(
+            "drawtext=text='{}s':x=10:y={}:fontsize=24:fontcolor=white".format(
+                moment, 10 + index * 30
+            )
+        )
+    tile_filter = "tile=%dx%d" % (grid_cols, grid_rows)
+    vf = ",".join(drawtexts + [tile_filter]) if drawtexts else tile_filter
+    out_dir = _work_dir(work_dir=work_dir) / "previews"
+    out = out_dir / "{}-sheet-{}.png".format(_sanitize(name), uuid4().hex[:8])
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg.run_command(
+        ["ffmpeg", "-y", "-i", str(source_path), "-vf", vf, "-frames:v", "1", str(out)]
+    )
+    return {
+        "path": str(out),
+        "cols": int(cols),
+        "rows": grid_rows,
+        "tile_filter": tile_filter,
+        "timestamps": times,
+    }
+
+
+def generate_proxy(asset_id, source_path=None, work_dir=None, probe=None):
+    """Generate a 540p CPU proxy for *asset_id*; skip audio-only assets."""
+    if probe is None and not source_path:
+        raise ValueError(
+            "generate_proxy: asset '{}' needs source_path or a probe dict; "
+            "resolve the asset path with the asset registry first".format(asset_id)
+        )
+    if probe is None:
+        from engine.probe import probe_asset
+
+        probe = probe_asset(source_path)
+    if not probe.get("video_codec"):
+        return {
+            "path": None,
+            "skipped": True,
+            "note": "audio-only asset; no video proxy generated",
+        }
+    out_dir = _work_dir(work_dir=work_dir) / "proxies"
+    out = out_dir / "{}.mp4".format(asset_id)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg.run_command(
+        [
+            "ffmpeg", "-y", "-i", str(source_path),
+            "-vf", "scale=-2:540",
+            "-c:v", "libx264", "-c:a", "aac",
+            str(out),
+        ]
+    )
+    return str(out)
+
+
+def qc_basic(output, preset=None, loudness_target=-14.0):
+    """Run black/silence/loudness QC on *output* and return pass/warn/fail items."""
+    if isinstance(preset, str):
+        from presets import platforms
+
+        try:
+            preset = platforms.get_preset(preset)
+        except KeyError:
+            raise ValueError(
+                "qc_basic: unknown preset '{}'; valid presets are {}".format(
+                    preset, sorted(platforms.PLATFORMS)
+                )
+            ) from None
+    text = ffmpeg.run_command(
+        [
+            "ffmpeg", "-hide_banner", "-i", str(output),
+            "-vf", "blackdetect=d=0.5:pix_th=0.10",
+            "-af", "silencedetect=n=-50dB:d=0.5,ebur128",
+            "-f", "null", "-",
+        ]
+    ) or ""
+    items = []
+    if "black_start:" in text:
+        items.append({"check": "blackdetect", "status": "fail",
+                      "detail": "black segment detected (black_start found)"})
+    else:
+        items.append({"check": "blackdetect", "status": "pass",
+                      "detail": "no black segments detected"})
+    if "silence_start:" in text:
+        items.append({"check": "silencedetect", "status": "warn",
+                      "detail": "silence segment detected (silence_start found)"})
+    else:
+        items.append({"check": "silencedetect", "status": "pass",
+                      "detail": "no silence segments detected"})
+    if preset is not None:
+        match = re.search(r"\b(\d+)x(\d+)\b", text)
+        if match and (int(match.group(1)), int(match.group(2))) != (int(preset.width), int(preset.height)):
+            items.append({"check": "duration_resolution", "status": "fail",
+                          "detail": "reported resolution {}x{} differs from preset '{}' {}x{}".format(
+                              match.group(1), match.group(2), preset.name, preset.width, preset.height)})
+        elif match:
+            items.append({"check": "duration_resolution", "status": "pass",
+                          "detail": "resolution {}x{} matches preset '{}'".format(
+                              match.group(1), match.group(2), preset.name)})
+        else:
+            items.append({"check": "duration_resolution", "status": "pass",
+                          "detail": "no reported resolution to compare against preset '{}'".format(preset.name)})
+    else:
+        items.append({"check": "duration_resolution", "status": "pass",
+                      "detail": "no preset given; resolution check skipped"})
+    loud_matches = re.findall(r"I:\s*(-?[\d.]+)\s*LUFS", text)
+    if loud_matches:
+        integrated = float(loud_matches[-1])
+        if abs(integrated - float(loudness_target)) > 1.0:
+            items.append({"check": "loudness", "status": "warn",
+                          "detail": "integrated loudness {} LUFS differs from target {} LUFS by more than 1.0".format(
+                              integrated, loudness_target)})
+        else:
+            items.append({"check": "loudness", "status": "pass",
+                          "detail": "integrated loudness {} LUFS within 1.0 of target {} LUFS".format(
+                              integrated, loudness_target)})
+    else:
+        items.append({"check": "loudness", "status": "pass",
+                      "detail": "no integrated loudness reported"})
+    statuses = [item["status"] for item in items]
+    overall = "fail" if "fail" in statuses else ("warn" if "warn" in statuses else "pass")
+    return {"items": items, "overall": overall, "output": str(output)}
