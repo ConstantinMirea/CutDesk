@@ -113,8 +113,10 @@ def test_tools_timeline_exports_new_tools():
         assert callable(handler)
         assert isinstance(schema.get("description"), str) and schema["description"]
     assert callable(cutdesk_mcp.tools_timeline.register)
-    assert not hasattr(cutdesk_mcp.tools_core, "_add_clip")
-    assert not hasattr(cutdesk_mcp.tools_core, "_trim")
-    assert not hasattr(cutdesk_mcp.tools_core, "_split")
-    assert not hasattr(cutdesk_mcp.tools_core, "_move")
-    assert not hasattr(cutdesk_mcp.tools_core, "_get_timeline_tool")
+    # tools_core re-exports every timeline handler at the bottom of the module
+    # (tests/test_mcp_server.py::test_domain_modules_own_handlers asserts
+    # tools_core._trim is tools_timeline._trim); only _add_clip is singled out
+    # here because the R2 contract decision keeps it importable from
+    # tools_core, so all of the re-exported names must be present.
+    for name in ("_add_clip", "_trim", "_split", "_move", "_get_timeline_tool"):
+        assert hasattr(cutdesk_mcp.tools_core, name), name

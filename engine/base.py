@@ -69,13 +69,30 @@ class FfmpegEngine:
         from engine import config as config_module
         return config_module
 
+    #: Render-module global names (and sys.modules leaf names) that hold the
+    #: same sibling module under different spellings: engine/render.py binds
+    #: ``from engine import ffmpeg as engine_ffmpeg`` (and ``probe``), so a
+    #: patch on ``engine.render.engine_ffmpeg`` / ``engine.render.ffmpeg`` /
+    #: ``engine.ffmpeg`` must all resolve to the module called here.
+    _SIBLING_ALIASES = {
+        "ffmpeg": ("ffmpeg", "engine_ffmpeg"),
+        "engine_ffmpeg": ("engine_ffmpeg", "ffmpeg"),
+        "probe": ("probe",),
+    }
+
     def _sibling(self, name):
         """Resolve a sibling engine module, preferring the live render
         module's view of it (patched instances) over sys.modules."""
-        candidate = self._render_globals_or_import().get(name)
-        if candidate is not None:
-            return candidate
-        return sys.modules.get(f"engine.{name}")
+        render_globals = self._render_globals_or_import()
+        for alias in self._SIBLING_ALIASES.get(name, (name,)):
+            candidate = render_globals.get(alias)
+            if candidate is not None:
+                return candidate
+        for alias in self._SIBLING_ALIASES.get(name, (name,)):
+            candidate = sys.modules.get(f"engine.{alias}")
+            if candidate is not None:
+                return candidate
+        return None
 
     def probe(self, path) -> dict:
         module = self._sibling("probe")
@@ -99,7 +116,7 @@ class FfmpegEngine:
 
     def version_info(self) -> dict:
         try:
-            module = self._sibling("engine_ffmpeg")
+            module = self._sibling("ffmpeg")
             if module is None:
                 from engine import ffmpeg as module
             return {
