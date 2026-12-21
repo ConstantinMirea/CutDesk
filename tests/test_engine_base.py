@@ -193,6 +193,47 @@ def test_nvdec_flag_and_config(monkeypatch, _tmp_engine_config):
     assert "-hwaccel" not in captured[-1]
 
 
+def test_cached_config_and_probe_state_reset_between_tests(reset_cached_state):
+    import engine.base
+    import engine.ffmpeg
+    from engine.base import FfmpegEngine
+
+    sentinel = {"sentinel": "leaked"}
+    engine.config._CONFIG = sentinel
+    FfmpegEngine._render_globals = {"leaked": True}
+    for module in (engine.base, engine.ffmpeg):
+        for attr, value in list(vars(module).items()):
+            lowered = attr.lower()
+            if "cache" in lowered or "probe" in lowered or "version" in lowered:
+                if callable(value):
+                    continue
+                if isinstance(value, dict):
+                    value["sentinel"] = "leaked"
+                elif isinstance(value, list):
+                    value.append("leaked")
+                elif value is not None:
+                    setattr(module, attr, "leaked")
+    reset_cached_state()
+    config = engine.config.get_config()
+    assert "sentinel" not in config
+    assert "leaked" not in str(config)
+    assert engine.config._CONFIG is not sentinel
+    assert engine.config._CONFIG is config
+    assert FfmpegEngine._render_globals is None
+    for module in (engine.base, engine.ffmpeg):
+        for attr, value in list(vars(module).items()):
+            lowered = attr.lower()
+            if "cache" in lowered or "probe" in lowered or "version" in lowered:
+                if callable(value):
+                    continue
+                if isinstance(value, dict):
+                    assert value == {}, f"{module.__name__}.{attr} not cleared"
+                elif isinstance(value, list):
+                    assert value == [], f"{module.__name__}.{attr} not cleared"
+                else:
+                    assert value is None, f"{module.__name__}.{attr} not reset to None"
+
+
 def test_ffmpeg_engine_probe_and_version_info(monkeypatch):
     from engine import ffmpeg as engine_ffmpeg
     from engine import probe as engine_probe
