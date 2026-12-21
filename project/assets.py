@@ -16,6 +16,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import urllib.parse
+import urllib.request
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -304,3 +307,111 @@ def resolve_project_media(
         f"transcribe_caption: project '{project_id}' has no voice or video clip; "
         "add_clip on a voice or video track or pass asset_id"
     )
+
+
+# ---------------------------------------------------------------------------
+# A1754: URL ingest (import_asset from http/https URLs)
+# ---------------------------------------------------------------------------
+
+def ingest_settings() -> dict:
+    """Return the [ingest] settings with defaults.
+
+    allowed_hosts defaults to an empty list: an empty list fails closed with an
+    error naming "[ingest] allowed_hosts" and config.local.toml.
+    """
+    table = config.get_config().get("ingest", {})
+    return {
+        "allowed_hosts": [str(host) for host in table.get("allowed_hosts", [])],
+        "max_mb": float(table.get("max_mb", 500)),
+        "allowed_content_types": [str(prefix) for prefix in
+                                  table.get("allowed_content_types",
+                                           ["video/", "audio/", "image/"])],
+        "job_threshold_mb": float(table.get("job_threshold_mb", 50)),
+    }
+
+
+def check_allowed_url(url: str) -> str:
+    """Validate the URL against [ingest] allowed_hosts; return the lowercased host."""
+    split = urllib.parse.urlsplit(url)
+    scheme = (split.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"import_asset: url '{url}' must use http or https")
+    host = (split.hostname or "").lower()
+    allowed = ingest_settings()["allowed_hosts"]
+    if host not in [str(item).lower() for item in allowed]:
+        raise ValueError(
+            f"import_asset: host '{host}' is not in [ingest] allowed_hosts {list(allowed)}; "
+            "add it to [ingest] allowed_hosts in config.local.toml"
+        )
+    return host
+
+
+class _CheckedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check_allowed_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _safe_basename(url: str) -> str:
+    """Sanitised basename of the URL path, or 'download' when unusable."""
+    name = os.path.basename(urllib.parse.urlsplit(url).path)
+    keep = "".join(char for char in name if char.isalnum() or char in ".-_ ")
+    return keep.strip() or "download"
+
+
+def download_url(url: str, work_dir=None) -> Path:
+    """Stream *url* into ``<work_dir>/downloads/`` and return the saved Path.
+
+    The host allow-list, redirect re-check, content-type prefix and max_mb size
+    cap all come from [ingest]; a partial file is always unlinked on failure.
+    """
+    check_allowed_url(url)
+    settings = ingest_settings()
+    root = Path(str(config.work_dir() if work_dir is None else work_dir))
+    folder = root / "downloads"
+    folder.mkdir(parents=True, exist_ok=True)
+
+    candidate = folder / _safe_basename(url)
+    if candidate.exists():
+        candidate = folder / (uuid.uuid4().hex[:8] + "-" + candidate.name)
+
+    opener = urllib.request.build_opener(_CheckedRedirectHandler())
+    response = opener.open(url, timeout=30)
+    try:
+        raw_type = response.headers.get("Content-Type", "")
+        content_type = raw_type.split(";", 1)[0].strip().lower()
+        allowed_types = settings["allowed_content_types"]
+        if not any(content_type.startswith(prefix) for prefix in allowed_types):
+            response.close()
+            candidate.unlink(missing_ok=True)
+            raise ValueError(
+                f"import_asset: content type '{content_type}' for '{url}' is not allowed; "
+                f"allowed prefixes are {list(allowed_types)} in [ingest] allowed_content_types"
+            )
+        max_mb = settings["max_mb"]
+        limit = int(max_mb * 1024 * 1024)
+        total = 0
+        with candidate.open("wb") as target:
+            while chunk := response.read(65536):
+                total += len(chunk)
+                if total > limit:
+                    target.close()
+                    candidate.unlink(missing_ok=True)
+                    raise ValueError(
+                        f"import_asset: '{url}' is larger than the [ingest] max_mb cap of "
+                        f"{max_mb} MB; raise [ingest] max_mb in config.local.toml or use a "
+                        "smaller file"
+                    )
+                target.write(chunk)
+    except BaseException:
+        candidate.unlink(missing_ok=True)
+        raise
+    finally:
+        response.close()
+    return candidate
+
+
+def import_asset_url(url: str, work_dir=None, imported_by: str = "mcp") -> dict:
+    """Download *url* and register it through the A1749 asset registry."""
+    path = download_url(url, work_dir=work_dir)
+    return register_asset(str(path), imported_by=imported_by, work_dir=work_dir)
