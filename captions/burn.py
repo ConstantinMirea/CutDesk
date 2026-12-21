@@ -215,3 +215,151 @@ def build_ass(words: list[dict[str, Any]], style: dict[str, Any], width: int = 1
     if output_path is not None:
         Path(output_path).write_text(script, encoding="utf-8")
     return script
+
+
+def ass_colour(hex_colour: str) -> str:
+    """Convert a ``#rrggbb`` colour to ASS ``&H00BBGGRR`` (uppercase)."""
+    digits = str(hex_colour).strip().lstrip("#")
+    if len(digits) == 3:
+        digits = "".join(ch * 2 for ch in digits)
+    return "&H00{}{}{}".format(digits[4:6], digits[2:4], digits[0:2]).upper()
+
+
+def wrap_word_text(text: str, max_chars: int = 24) -> list[str]:
+    """Wrap text into lines of at most ``max_chars`` characters.
+
+    Words longer than ``max_chars`` are split into chunks; every character
+    is kept, in order. Words are packed onto a line only when they fit.
+    """
+    if max_chars <= 0:
+        return [str(text)]
+    chunks: list[str] = []
+    for word in str(text).split():
+        if len(word) <= max_chars:
+            chunks.append(word)
+        else:
+            chunks.extend(word[i:i + max_chars] for i in range(0, len(word), max_chars))
+    lines: list[str] = []
+    current = ""
+    for chunk in chunks:
+        if not current:
+            current = chunk
+        elif len(current) + 1 + len(chunk) <= max_chars:
+            current = "{} {}".format(current, chunk)
+        else:
+            lines.append(current)
+            current = chunk
+    if current or not lines:
+        lines.append(current)
+    return lines
+
+
+def build_karaoke_ass(style: dict[str, Any], words: list[dict[str, Any]], width: int = 1080,
+                      height: int = 1920) -> str:
+    """Build a complete ASS v4.00+ karaoke script from word timings."""
+    style = style or {}
+    mode = str(style.get("caption_mode", "karaoke"))
+    uppercase = bool(style.get("uppercase", True))
+    font_path = Path(str(style.get("font", PUBLIC_PLACEHOLDER_STYLE["font"])))
+    font_name = font_path.stem or PUBLIC_PLACEHOLDER_STYLE["font"].rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    fill = style.get("fill", PUBLIC_PLACEHOLDER_STYLE["fill"])
+    highlight = style.get("highlight", PUBLIC_PLACEHOLDER_STYLE["highlight"])
+    outline_color = style.get("outline_color", "#000000")
+    outline_width = int(style.get("outline_width", 7))
+    margin_v = round(height * 0.20)
+
+    lines = [
+        "[Script Info]",
+        "Title: CutDesk captions",
+        "ScriptType: v4.00+",
+        "PlayResX: {}".format(width),
+        "PlayResY: {}".format(height),
+        "WrapStyle: 0",
+        "ScaledBorderAndShadow: yes",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
+        "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
+        "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        "Style: Caption,{},{},{},{},{},&H64000000,0,0,0,0,100,100,0,0,3,{},0,2,"
+        "60,60,{},1".format(
+            font_name,
+            max(32, width // 18),
+            ass_colour(str(fill)),
+            ass_colour(str(highlight)),
+            ass_colour(str(outline_color)),
+            outline_width,
+            margin_v,
+        ),
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+
+    # Group consecutive words into cues; a gap over 0.6s opens a new cue.
+    cues: list[list[dict[str, Any]]] = []
+    previous_end: float | None = None
+    for word in words or []:
+        text = str(word.get("text", "")).strip()
+        if not text:
+            continue
+        start = float(word["start"])
+        end = float(word["end"])
+        if cues and previous_end is not None and start - previous_end > 0.6:
+            cues.append([])
+        if not cues:
+            cues.append([])
+        cues[-1].append({"text": text, "start": start, "end": end})
+        previous_end = end
+
+    for cue in cues:
+        cue_start = float(cue[0]["start"])
+        last = cue[-1]
+        cue_end = max(float(last["end"]), float(last["start"]) + 0.06)
+        if mode == "static":
+            joined = " ".join(word["text"].upper() if uppercase else word["text"] for word in cue)
+            text = "\\N".join(wrap_word_text(joined, 24))
+        else:
+            tag_name = "kf" if mode == "word-pop" else "k"
+            parts: list[str] = []
+            visible = 0
+            for word in cue:
+                word_text = word["text"].upper() if uppercase else word["text"]
+                start = float(word["start"])
+                effective_end = max(float(word["end"]), start + 0.06)
+                cs = max(6, int(round((effective_end - start) * 100)))
+                chunks = wrap_word_text(word_text, 24)
+                chunk_specs: list[tuple[str, int, bool]] = []
+                if len(chunks) == 1:
+                    chunk_specs.append((chunks[0], cs, False))
+                else:
+                    allocated = 0
+                    for index, chunk in enumerate(chunks):
+                        if index == len(chunks) - 1:
+                            chunk_cs = cs - allocated
+                        else:
+                            chunk_cs = int(round(cs * len(chunk) / len(word_text)))
+                            allocated += chunk_cs
+                        chunk_specs.append((chunk, chunk_cs, index > 0))
+                for chunk, chunk_cs, continuation in chunk_specs:
+                    tagged = "{{\\{}{}}}{}".format(tag_name, chunk_cs, chunk)
+                    if not parts:
+                        parts.append(tagged)
+                        visible = len(chunk)
+                    elif continuation:
+                        parts.append("\\N")
+                        parts.append(tagged)
+                        visible = len(chunk)
+                    elif visible + 1 + len(chunk) <= 24:
+                        parts.append(" ")
+                        parts.append(tagged)
+                        visible += 1 + len(chunk)
+                    else:
+                        parts.append("\\N")
+                        parts.append(tagged)
+                        visible = len(chunk)
+            text = "".join(parts)
+        lines.append("Dialogue: 0,{},{},Caption,,0,0,0,,{}".format(
+            _ass_timestamp(cue_start), _ass_timestamp(cue_end), text))
+
+    return "\n".join(lines) + "\n"
