@@ -138,7 +138,7 @@ def map_word_to_timeline(transcript, word_id, project):
         if clip["src_in"] <= word["start"] < clip["src_out"]:
             word_start = word["start"]
             timeline_time = clip["tl_in"] + (word_start - clip["src_in"])
-            return {"start": timeline_time, "end": timeline_time + (word["end"] - word_start)}
+            return {"start": round(timeline_time, 3), "end": round(timeline_time + (word["end"] - word_start), 3)}
     raise ValueError("Word '{}' is outside every video clip; re-transcribe or fix the clip ranges".format(word_id))
 
 
