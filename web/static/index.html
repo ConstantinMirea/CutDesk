@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CutDesk</title>
+</head>
+<body>
+<h1>CutDesk</h1>
+<section id="login">
+  <label for="token">Token</label>
+  <input type="password" id="token" autocomplete="current-password">
+  <button type="button" id="login-button">Log in</button>
+</section>
+<section id="main" hidden>
+  <button type="button" id="logout-button">Log out</button>
+  <h2>Projects</h2>
+  <ul id="projects"></ul>
+  <h2>Job queue</h2>
+  <table id="jobs">
+    <thead>
+      <tr><th>job_id</th><th>status</th><th>progress</th><th>eta_seconds</th><th>needs_gpu</th></tr>
+    </thead>
+    <tbody id="jobs-body"></tbody>
+  </table>
+</section>
+<p id="error" role="alert"></p>
+<script>
+"use strict";
+var csrfToken = null;
+var pollTimer = null;
+
+function showError(message) {
+  document.getElementById("error").textContent = message || "";
+}
+
+function stopPolling() {
+  if (pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function handleUnauthorized(response) {
+  stopPolling();
+  csrfToken = null;
+  document.getElementById("main").hidden = true;
+  document.getElementById("login").hidden = false;
+  document.getElementById("token").value = "";
+  document.getElementById("projects").innerHTML = "";
+  document.getElementById("jobs-body").innerHTML = "";
+  return response.json().then(function (body) {
+    showError(body.error || "Not logged in or session expired: log in again.");
+  });
+}
+
+function loadProjects() {
+  return fetch("api/projects", {credentials: "same-origin"}).then(function (response) {
+    if (response.status === 401) { return handleUnauthorized(response); }
+    if (!response.ok) { return response.json().then(function (b) { showError(b.error || "Could not load projects."); }); }
+    return response.json().then(function (body) {
+      var list = document.getElementById("projects");
+      list.innerHTML = "";
+      (body.projects || []).forEach(function (name) {
+        var item = document.createElement("li");
+        item.textContent = name;
+        list.appendChild(item);
+      });
+    });
+  });
+}
+
+function loadJobs() {
+  return fetch("api/jobs", {credentials: "same-origin"}).then(function (response) {
+    if (response.status === 401) { return handleUnauthorized(response); }
+    if (!response.ok) { return response.json().then(function (b) { showError(b.error || "Could not load jobs."); }); }
+    return response.json().then(function (body) {
+      var tbody = document.getElementById("jobs-body");
+      tbody.innerHTML = "";
+      (body.jobs || []).forEach(function (job) {
+        var row = document.createElement("tr");
+        ["job_id", "status", "progress", "eta_seconds", "needs_gpu"].forEach(function (key) {
+          var cell = document.createElement("td");
+          cell.textContent = job[key] === null || job[key] === undefined ? "" : String(job[key]);
+          row.appendChild(cell);
+        });
+        tbody.appendChild(row);
+      });
+    });
+  });
+}
+
+function startPolling() {
+  stopPolling();
+  loadJobs();
+  pollTimer = setInterval(loadJobs, 2000);
+}
+
+document.getElementById("login-button").addEventListener("click", function () {
+  var token = document.getElementById("token").value;
+  fetch("api/login", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({token: token})
+  }).then(function (response) {
+    if (!response.ok) {
+      return response.json().then(function (body) {
+        showError(body.error || "Login failed.");
+      });
+    }
+    return response.json().then(function (body) {
+      csrfToken = body.csrf_token;
+      document.getElementById("token").value = "";
+      document.getElementById("login").hidden = true;
+      document.getElementById("main").hidden = false;
+      showError("");
+      loadProjects();
+      startPolling();
+    });
+  });
+});
+
+document.getElementById("logout-button").addEventListener("click", function () {
+  fetch("api/logout", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {"X-CSRF-Token": csrfToken || ""}
+  }).then(function (response) {
+    if (response.status === 401) { return handleUnauthorized(response); }
+    if (!response.ok) {
+      return response.json().then(function (body) { showError(body.error || "Logout failed."); });
+    }
+    stopPolling();
+    csrfToken = null;
+    document.getElementById("main").hidden = true;
+    document.getElementById("login").hidden = false;
+    document.getElementById("projects").innerHTML = "";
+    document.getElementById("jobs-body").innerHTML = "";
+    showError("");
+  });
+});
+</script>
+</body>
+</html>
