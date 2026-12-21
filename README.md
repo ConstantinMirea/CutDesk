@@ -1,11 +1,13 @@
 # CutDesk
 
-A local, agentic video editor driven over MCP. AI agents edit videos through a timeline-as-JSON core (every edit is a versioned, diffable, re-renderable project file); renders run as async jobs with IDs, progress and cancel; humans approve via a small web UI.
+Built by Mirea Software Labs Ltd.
 
-- Engine: ffmpeg with NVENC/NVDEC, behind a swappable abstraction.
+A local, agentic video editor driven over MCP. AI agents edit videos through a timeline-as-JSON core (every edit is a versioned, diffable, re-renderable project file); renders run as async jobs with IDs, progress and cancel; human approval via a small web UI is planned for a later phase.
+
+- Engine: ffmpeg, behind a swappable abstraction. Encoding currently falls back to CPU libx264 because NVENC fails to open on Matisse.
 - Captions: local faster-whisper (word-level timestamps), burned-in and SRT/VTT.
-- Output presets: 9:16 (Shorts/Reels/TikTok), 16:9, 4:5, and more.
-- Licence: Apache-2.0 (see LICENSE). Borrowed tools are attributed in THIRD-PARTY.md.
+- Output presets: live presets are shorts, reels and tiktok, all 1080x1920 (9:16); 16:9 and 4:5 are planned.
+- Licence: MIT (see LICENSE). Borrowed tools are attributed in THIRD-PARTY.md.
 
 ## Status
 
@@ -128,4 +130,8 @@ A generic reverse tunnel in front of the local port 8003 is all that is needed t
 ## MCP tool reference
 
 The agent-facing surface - every tool name, its description, its JSON input schema and whether it is a write tool, an async job tool or GPU-bound - is generated from the live tool registry into [cutdesk_mcp/REFERENCE.md](cutdesk_mcp/REFERENCE.md). That file is generated output: regenerate it with `python scripts/gen_mcp_reference.py` (check it with `python scripts/gen_mcp_reference.py --check`) instead of editing it by hand.
+
+## License
+
+Built by Mirea Software Labs Ltd. Licensed under the [MIT License](LICENSE).
 
