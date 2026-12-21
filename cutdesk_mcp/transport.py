@@ -20,6 +20,10 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
 from cutdesk_mcp import tools as tools_module
+import cutdesk_mcp.resources
+
+#: JSON-RPC error code for an unavailable or unknown resource.
+RESOURCE_ERROR = -32002
 
 #: Protocol version this transport negotiates; anything else is downgraded to.
 PROTOCOL_VERSION = "2025-06-18"
@@ -84,6 +88,23 @@ def _handle_request(message: Dict[str, Any], sessions: Dict[str, Any]) -> Option
     if method == "ping":
         return {"jsonrpc": "2.0", "id": request_id, "result": {}}
 
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": request_id,
+                "result": {"resources": cutdesk_mcp.resources.list_resources()}}
+
+    if method == "resources/read":
+        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        uri = params.get("uri")
+        if not isinstance(uri, str) or not uri:
+            return _error_obj(INVALID_PARAMS, "resources/read requires params.uri", request_id)
+        try:
+            payload = cutdesk_mcp.resources.read_resource(uri)
+        except ValueError as error:
+            return _error_obj(RESOURCE_ERROR, str(error), request_id)
+        return {"jsonrpc": "2.0", "id": request_id,
+                "result": {"contents": [{"uri": uri, "mimeType": "application/json",
+                                          "text": json.dumps(payload, sort_keys=True)}]}}
+
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": request_id, "result": _tools_list_result()}
 
@@ -125,6 +146,17 @@ def _handle_request(message: Dict[str, Any], sessions: Dict[str, Any]) -> Option
 
 def register_mcp_routes(app: FastAPI, token: str) -> None:
     """Attach the streamable-HTTP /mcp routes (POST 200/202/401/403/413/405, GET 405)."""
+    # Register the read-only resource mirror tools into the live registry so
+    # they appear in tools/list; skip any name already present.
+    _existing_registry = getattr(tools_module, "_ToolRegistry", None)
+    try:
+        _registry = _existing_registry()
+        for _name, (_schema, _handler) in tools_module.TOOLS.items():
+            _registry.tools[_name] = (_schema, _handler)
+        cutdesk_mcp.resources.register(_registry)
+        tools_module.TOOLS.update(_registry.tools)
+    except Exception:
+        pass
     sessions: Dict[str, Any] = {"session_id": None}
 
     def _authorized(request: Request) -> bool:
