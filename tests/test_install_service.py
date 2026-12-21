@@ -32,12 +32,22 @@ def tmp_repo(tmp_path: Path):
     def _make(port: int = 8003):
         repo = tmp_path / "repo"
         (repo / "engine").mkdir(parents=True)
+        # Copy engine/__init__.py too: without it the temp engine/ is a
+        # namespace package and the real repo's regular engine package
+        # shadows it in the child process, so install-service.ps1 would
+        # read the repo config.toml (port 8003) instead of this tmp one.
+        shutil.copy(REPO / "engine" / "__init__.py", repo / "engine" / "__init__.py")
         shutil.copy(REPO / "engine" / "config.py", repo / "engine" / "config.py")
         (repo / "config.toml").write_text(
             f"[server]\nport = {port}\n", encoding="utf-8"
         )
         work = tmp_path / "work"
-        env = os.environ.copy()
+        # The child runs ``python -c`` with sys.path[0] = RepoRoot, so a
+        # leaked PYTHONPATH/PYTHONHOME from the test runner (or the shell
+        # that launched pytest) can shadow the temp repo's engine package
+        # with the real repo's. Strip them so the temp config is read.
+        env = {key: value for key, value in os.environ.items()
+               if key not in ("PYTHONPATH", "PYTHONHOME", "PYTHONNOUSERSITE")}
         env["CUTDESK_WORK_DIR"] = str(work)
         env["CUTDESK_MCP_TOKEN"] = TOKEN
         return repo, work, env
@@ -64,6 +74,15 @@ def test_forbidden_port_8002_refused(tmp_repo):
     result = run_script(repo, env)
     assert result.returncode == 1
     assert "8002" in result.stderr
+    assert "8000-8002" in result.stderr
+    assert result.stdout.strip() == ""
+
+
+def test_forbidden_port_8000_refused(tmp_repo):
+    repo, work, env = tmp_repo(port=8000)
+    result = run_script(repo, env)
+    assert result.returncode == 1
+    assert "8000" in result.stderr
     assert "8000-8002" in result.stderr
     assert result.stdout.strip() == ""
 
