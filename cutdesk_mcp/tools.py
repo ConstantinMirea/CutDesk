@@ -33,6 +33,7 @@ from cutdesk_mcp.tools_core import (
 )
 import cutdesk_mcp.tools_core
 import cutdesk_mcp.tools_media
+import cutdesk_mcp.tools_render
 
 Job = Dict[str, Any]
 Handler = Callable[[Job], Job]
@@ -68,6 +69,7 @@ def _build_registry() -> Dict[str, Tuple[Dict[str, Any], Handler]]:
     registry = _ToolRegistry()
     cutdesk_mcp.tools_core.register(registry)
     cutdesk_mcp.tools_media.register(registry)
+    cutdesk_mcp.tools_render.register(registry)
     return registry.tools
 
 
