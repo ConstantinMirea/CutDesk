@@ -219,6 +219,79 @@ def _capture_genuine() -> None:
     _GENUINE.setdefault("engine.config", genuine_config)
 
 
+def _probe_version_cache_targets():
+    """(owner, attr, reset value) for every probe/version cache found.
+
+    At BASE ``engine/base.py`` and ``engine/ffmpeg.py`` define no module-level
+    probe/version cache containers (their probe/version calls are uncached);
+    the only cached state they hold is the class-level
+    ``FfmpegEngine._render_globals`` view (module-load value ``None``). The
+    scan below also picks up any dict/list/set/None attribute whose name
+    mentions cache/probe/version, so a future cache is reset the same way.
+    """
+    targets = []
+    seen = set()
+
+    def _scan(owner, namespace):
+        for attr, value in list(vars(owner).items()):
+            if attr.startswith("__") or callable(value):
+                continue
+            key = (id(owner), attr)
+            if key in seen:
+                continue
+            lowered = attr.lower()
+            if isinstance(value, (dict, list, set)) and any(
+                    token in lowered for token in ("cache", "probe", "version")):
+                seen.add(key)
+                targets.append((owner, attr, type(value)()))
+            elif value is None and any(
+                    token in lowered for token in ("cache", "probe", "version", "globals")):
+                seen.add(key)
+                targets.append((owner, attr, None))
+
+    for name in ("engine.base", "engine.ffmpeg"):
+        module = sys.modules.get(name)
+        if module is None or isinstance(module, unittest.mock.MagicMock):
+            continue
+        _scan(module, vars(module))
+        for attr, value in list(vars(module).items()):
+            if isinstance(value, type):
+                _scan(value, vars(value))
+                if attr == "FfmpegEngine" and "_render_globals" in vars(value):
+                    key = (id(value), "_render_globals")
+                    if key not in seen:
+                        seen.add(key)
+                        targets.append((value, "_render_globals", None))
+    return targets
+
+
+def reset_cached_state():
+    """Reset engine.config and every ffmpeg probe/version cache.
+
+    Restores ``engine.config.CONFIG_PATH``/``LOCAL_CONFIG_PATH`` to the repo
+    files on the genuine module and rebuilds ``_CONFIG`` via ``reload()``,
+    then clears each probe/version cache target to its module-load value.
+    No-op for the config part while ``engine.config`` is a MagicMock stand-in
+    (tests/test_mcp_server.py's session install).
+    """
+    _capture_genuine()
+    config_module = sys.modules.get("engine.config")
+    if config_module is None or isinstance(config_module, unittest.mock.MagicMock):
+        config_module = _GENUINE.get("engine.config")
+    if config_module is not None and not isinstance(config_module, unittest.mock.MagicMock):
+        config_module.CONFIG_PATH = REPO_ROOT / "config.toml"
+        config_module.LOCAL_CONFIG_PATH = REPO_ROOT / "config.local.toml"
+        config_module.reload()
+    for owner, attr, reset_value in _probe_version_cache_targets():
+        setattr(owner, attr, reset_value)
+
+
+@pytest.fixture(name="reset_cached_state")
+def _reset_cached_state_fixture():
+    """Non-autouse fixture returning the ``reset_cached_state`` helper."""
+    return reset_cached_state
+
+
 def _rebind_parent_attributes() -> None:
     """Point every parent package attribute at the genuine submodule.
 
@@ -354,6 +427,8 @@ def _module_state_isolation(request):
     _capture_genuine()
     _unify_engine_config()
 
+    reset_cached_state()
+
     snapshot = {}
     pre_absent = []
     for name in _GUARDED_NAMES:
@@ -362,6 +437,7 @@ def _module_state_isolation(request):
         else:
             pre_absent.append(name)
     yield
+    reset_cached_state()
     _restore_sys_modules(snapshot, tuple(pre_absent))
     # Point the cached config at the repo's real config files so no test ever
     # observes a tmp CONFIG_PATH / LOCAL_CONFIG_PATH from an earlier file.
