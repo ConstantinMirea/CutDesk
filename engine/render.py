@@ -21,10 +21,25 @@ from uuid import uuid4
 from presets.platforms import Preset
 
 from engine import config
+from engine.base import get_engine
 from engine import compose
 from engine import ffmpeg as engine_ffmpeg
 from engine import gpu_lock
 from jobqueue import jobs
+
+
+class _LiveModuleProxyType(type):
+    def __getattribute__(cls, name):
+        if name.startswith("_live_"):
+            return super().__getattribute__(name)
+        return cls.__dict__["_live_globals"][name]
+
+
+def _live_render_proxy(real_globals: dict):
+    """Return a class whose attribute reads delegate to *real_globals*."""
+    class LiveRenderProxy(metaclass=_LiveModuleProxyType):
+        _live_globals = real_globals
+    return LiveRenderProxy
 
 
 def _duration_seconds(project: dict) -> float:
@@ -161,6 +176,16 @@ def render(project: dict, preset: Preset) -> str:
     render_assets = _resolve_render_assets(project)
     inputs = _input_files(render_assets)
     fallback_used = False
+    engine = get_engine(config.get_config())
+    # Bind the engine to THIS module instance (the one whose run_ffmpeg the
+    # caller monkeypatched) rather than the sys.modules entry, which may be
+    # a different fresh reload. See engine/base._bind_render_module.
+    _bind = getattr(engine, "_bind_render_module", None)
+    if _bind is not None:
+        try:
+            _bind(_live_render_proxy(globals()))
+        except Exception:
+            pass
 
     def _mark_fallback():
         nonlocal fallback_used
@@ -181,31 +206,23 @@ def render(project: dict, preset: Preset) -> str:
         # A1781 STEPS 3: a clip-less project fails loudly with compose's
         # ValueError('project has no clips to render'); there is no fallback
         # command path any more (the bare scale= stretch is gone for good).
-        _require_registered_refs(project, render_assets)
-        plan = compose.build_render_plan(project, preset, render_assets)
-        # The compose plan's -c:v comes from the [encoder] table; override it
-        # with the preset's codec so the NVENC preference stays the primary.
-        primary = _retarget(plan, requested_codec, output_path)
-        fallback = _retarget(plan, fallback_codec, output_path) if fallback_codec else None
-        # Pass 1 of the two-pass loudness measures the first clip's source; any
-        # failure leaves the measured one-pass filter in place.
-        measured: dict = {}
-        if primary:
-            media = next(
-                (str(Path(str(entry.get("path")))) for entry in render_assets.values()
-                 if isinstance(entry, dict) and entry.get("path")),
-                None,
-            )
-            measured = compose.measure_loudness_pass(primary, media) if media else {}
-        if measured:
-            primary = compose.substitute_loudnorm(primary, measured)
+        # The engine plans via compose (assets context) so the argv, loudness
+        # pass and fallback handling stay identical to before.
+        plan = engine.plan_render(
+            project, preset,
+            render_assets=render_assets, output_path=output_path,
+            requested_codec=requested_codec, fallback_codec=fallback_codec,
+            duration=duration,
+        )
+        primary = plan["command"]
+        fallback = plan["fallback_command"]
+        measured = plan.get("measured") or {}
 
         video_codec = requested_codec
         details: dict[str, str] = {}
         try:
-            details = _run_with_lease(primary, progress, fallback,
-                                      on_fallback=_mark_fallback)
-            # When the fallback encoder actually ran, record the swap.
+            details = _run_with_lease_engine(engine, plan, progress, fallback,
+                                             on_fallback=_mark_fallback)
             if fallback_used:
                 video_codec = fallback_codec
             jobs.checkpoint()
@@ -226,6 +243,7 @@ def render(project: dict, preset: Preset) -> str:
             "duration_seconds": duration,
             "size_bytes": size_bytes,
             "encoder_version": str(details.get("encoder_version", "ffmpeg")),
+            "nvdec": bool(plan.get("nvdec", False)),
         }
         if video_codec != requested_codec:
             result["video_codec"] = video_codec
@@ -411,6 +429,41 @@ def _acquire_lease(job_id: str):
         )
         return None
     return lease
+
+
+def _run_with_lease_engine(engine, plan, progress, fallback_command=None,
+                           on_fallback=None) -> dict:
+    """Run *plan* via the engine under a GPU lease when it needs one.
+
+    Mirrors _run_with_lease exactly (lease acquisition, fallback logging
+    order and JobCancelled re-raise) but routes execution through
+    ``engine.run`` instead of ``run_ffmpeg`` directly. The fallback keeps
+    the nvdec flag: the fallback plan is the plan's fallback_command with
+    its own -hwaccel handling already applied by plan_render.
+    """
+    command = plan["command"]
+    codec = command[command.index("-c:v") + 1] if "-c:v" in command else ""
+    lease = _acquire_lease("") if _is_gpu_codec(codec) else None
+    try:
+        try:
+            return engine.run(plan, progress, jobs.checkpoint)
+        except jobs.JobCancelled:
+            raise
+        except Exception as primary_error:
+            if fallback_command is None:
+                raise
+            if on_fallback is not None:
+                on_fallback()
+            jobs.log(f"{codec} encode failed: {primary_error}")
+            fallback_codec = fallback_command[fallback_command.index("-c:v") + 1]
+            jobs.log(f"falling back to {fallback_codec} (same command)")
+            details = engine.run({**plan, "command": fallback_command},
+                                 progress, jobs.checkpoint)
+            jobs.log(f"fallback to {fallback_codec} succeeded")
+            return details
+    finally:
+        if lease is not None:
+            lease.release()
 
 
 def _run_with_lease(command: list[str], progress, fallback_command: list[str] | None,
