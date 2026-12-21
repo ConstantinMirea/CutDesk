@@ -26,7 +26,7 @@ AUTH_HEADER = {"Authorization": "Bearer " + TEST_BEARER}
 CORE_MODULES = [
     "project", "project.store", "project.model", "project.assets",
     "timeline", "timeline.edits",
-    "engine", "engine.probe", "engine.ffmpeg", "engine.render", "engine.compose",
+    "engine", "engine.config", "engine.probe", "engine.ffmpeg", "engine.render", "engine.compose",
     "jobqueue", "jobqueue.jobs",
     "presets", "presets.platforms",
     "visual", "visual.overlay",
@@ -53,6 +53,7 @@ def _install_mocks() -> dict:
     mocks["project"].model = mocks["project.model"]
     mocks["project"].assets = mocks["project.assets"]
     mocks["timeline"].edits = mocks["timeline.edits"]
+    mocks["engine"].config = mocks["engine.config"]
     mocks["engine"].probe = mocks["engine.probe"]
     mocks["engine"].ffmpeg = mocks["engine.ffmpeg"]
     mocks["engine"].render = mocks["engine.render"]
@@ -98,7 +99,7 @@ _parent_child_before: dict = {}
 _PARENT_CHILDREN = {
     "project": ("store", "model", "assets"),
     "timeline": ("edits",),
-    "engine": ("probe", "ffmpeg", "render", "compose"),
+    "engine": ("config", "probe", "ffmpeg", "render", "compose"),
     "jobqueue": ("jobs",),
     "presets": ("platforms",),
     "visual": ("overlay",),
