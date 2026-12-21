@@ -212,7 +212,11 @@ def _worker_loop() -> None:
                 )
                 lease.acquire()
             assert job._fn is not None
-            result = job._fn(*job._args, **job._kwargs)
+            try:
+                result = job._fn(*job._args, **job._kwargs)
+            finally:
+                if lease is not None:
+                    lease.release()
             with job._lock:
                 if job._cancel_requested:
                     job.status = "cancelled"
