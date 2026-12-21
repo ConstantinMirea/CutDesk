@@ -140,7 +140,12 @@ def _unify_engine_config() -> None:
     while leaving MagicMock stand-ins and every other attribute untouched.
     """
     target = _GENUINE.get("engine.config")
-    if target is None:
+    if target is None or isinstance(target, unittest.mock.MagicMock):
+        return
+    # A1813: a session mock install (test_mcp_server) is intentional - never
+    # unify over a MagicMock sys.modules entry or MagicMock package attr.
+    current_entry = sys.modules.get("engine.config")
+    if isinstance(current_entry, unittest.mock.MagicMock):
         return
     wanted_error = target.ConfigError
     # 1) sys.modules entries that resolve to an engine.config copy.
@@ -167,10 +172,11 @@ def _unify_engine_config() -> None:
     engine = sys.modules.get("engine")
     if engine is not None and not isinstance(engine, unittest.mock.MagicMock):
         if getattr(engine, "config", None) is not target:
-            try:
-                engine.config = target
-            except Exception:
-                pass
+            if _is_engine_config_module(getattr(engine, "config", None)):
+                try:
+                    engine.config = target
+                except Exception:
+                    pass
 
 
 #: A1813: path of the test file whose tests are running right now, used by the
@@ -265,6 +271,19 @@ def _probe_version_cache_targets():
     return targets
 
 
+def _reset_probe_version_caches() -> None:
+    """Clear each probe/version cache target to its module-load value.
+
+    Split out of ``reset_cached_state`` so the per-test fixture can reset
+    caches without rewriting ``engine.config`` paths (see
+    ``_module_state_isolation``): the child-process tests in
+    ``tests/test_install_service.py`` inherit ``os.environ`` and must never
+    see a config path rewritten while their test body is running.
+    """
+    for owner, attr, reset_value in _probe_version_cache_targets():
+        setattr(owner, attr, reset_value)
+
+
 def reset_cached_state():
     """Reset engine.config and every ffmpeg probe/version cache.
 
@@ -282,8 +301,50 @@ def reset_cached_state():
         config_module.CONFIG_PATH = REPO_ROOT / "config.toml"
         config_module.LOCAL_CONFIG_PATH = REPO_ROOT / "config.local.toml"
         config_module.reload()
-    for owner, attr, reset_value in _probe_version_cache_targets():
-        setattr(owner, attr, reset_value)
+    _reset_probe_version_caches()
+
+
+#: Env vars that can select/override config sources; snapshotted per test.
+_CONFIG_ENV_PREFIX = "CUTDESK_"
+
+
+def _capture_config_state():
+    """Snapshot engine.config paths and CUTDESK_* env vars before a test.
+
+    The per-test fixture restores these after the test only; it never
+    rewrites them while a test body runs, so a child process spawned by a
+    test (tests/test_install_service.py) inherits the test's own env.
+    """
+    state = {
+        "env": {key: value for key, value in os.environ.items()
+                if key.startswith(_CONFIG_ENV_PREFIX)},
+        "paths": [],
+    }
+    seen = set()
+    for candidate in (sys.modules.get("engine.config"), _GENUINE.get("engine.config")):
+        if candidate is None or isinstance(candidate, unittest.mock.MagicMock):
+            continue
+        if id(candidate) in seen:
+            continue
+        seen.add(id(candidate))
+        state["paths"].append((candidate, getattr(candidate, "CONFIG_PATH", None),
+                               getattr(candidate, "LOCAL_CONFIG_PATH", None)))
+    return state
+
+
+def _restore_config_state(state) -> None:
+    """Restore the paths/env captured by ``_capture_config_state``."""
+    for key in list(os.environ):
+        if key.startswith(_CONFIG_ENV_PREFIX) and key not in state["env"]:
+            os.environ.pop(key, None)
+    for key, value in state["env"].items():
+        os.environ[key] = value
+    for module, config_path, local_config_path in state["paths"]:
+        try:
+            module.CONFIG_PATH = config_path
+            module.LOCAL_CONFIG_PATH = local_config_path
+        except Exception:
+            continue
 
 
 @pytest.fixture(name="reset_cached_state")
@@ -427,8 +488,11 @@ def _module_state_isolation(request):
     _capture_genuine()
     _unify_engine_config()
 
-    reset_cached_state()
-
+    # Snapshot config state BEFORE any setup reset so setup changes are
+    # undone after the test (never written while the test body runs).
+    config_state = _capture_config_state()
+    # Caches only: do not rewrite engine.config paths / env here.
+    _reset_probe_version_caches()
     snapshot = {}
     pre_absent = []
     for name in _GUARDED_NAMES:
@@ -437,7 +501,8 @@ def _module_state_isolation(request):
         else:
             pre_absent.append(name)
     yield
-    reset_cached_state()
+    _restore_config_state(config_state)
+    _reset_probe_version_caches()
     _restore_sys_modules(snapshot, tuple(pre_absent))
     # Point the cached config at the repo's real config files so no test ever
     # observes a tmp CONFIG_PATH / LOCAL_CONFIG_PATH from an earlier file.
@@ -448,6 +513,7 @@ def _module_state_isolation(request):
     # an already-deleted tmp dir is exactly the leak that made later files
     # (test_config, test_gpu_lock, the render_robustness project fixture)
     # fail in earlier attempts.
+    _restore_config_state(config_state)
     config_candidates = []
     engine_config_module = sys.modules.get("engine.config")
     if _is_real(engine_config_module):

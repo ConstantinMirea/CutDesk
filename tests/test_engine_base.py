@@ -160,6 +160,7 @@ def _registered_project(tmp_path, name):
 
 def test_nvdec_flag_and_config(monkeypatch, _tmp_engine_config):
     from engine import ffmpeg as engine_ffmpeg
+    import engine.render
 
     captured = []
 
@@ -171,6 +172,10 @@ def test_nvdec_flag_and_config(monkeypatch, _tmp_engine_config):
 
     monkeypatch.setattr(engine_ffmpeg, "detect_nvenc_nvdec",
                         lambda: {"nvenc": True, "nvdec": True})
+    # Patch the render-bound alias too: FfmpegEngine resolves the ffmpeg
+    # sibling from the render module's globals under both keys.
+    if getattr(engine.render, "engine_ffmpeg", None) is not engine_ffmpeg:
+        monkeypatch.setattr(engine.render, "engine_ffmpeg", engine_ffmpeg)
     monkeypatch.setattr(engine.render, "run_ffmpeg", fake_ffmpeg)
 
     _write_engine_config(_tmp_engine_config, "true")
@@ -242,6 +247,7 @@ def test_cached_config_and_probe_state_reset_between_tests(reset_cached_state):
 
 
 def test_ffmpeg_engine_probe_and_version_info(monkeypatch):
+    import engine.render
     from engine import ffmpeg as engine_ffmpeg
     from engine import probe as engine_probe
 
@@ -249,7 +255,36 @@ def test_ffmpeg_engine_probe_and_version_info(monkeypatch):
     monkeypatch.setattr(engine_ffmpeg, "get_ffmpeg_version", lambda: "6.1")
     monkeypatch.setattr(engine_ffmpeg, "detect_nvenc_nvdec",
                         lambda: {"nvenc": True, "nvdec": True})
-    engine = FfmpegEngine()
-    assert engine.probe("x.mp4") == {"path": "x.mp4", "duration": 2.0}
-    assert engine.version_info() == {
+    # Bind the patched module into the render globals under both keys so
+    # FfmpegEngine resolves this exact module object at call time.
+    monkeypatch.setattr(engine.render, "engine_ffmpeg", engine_ffmpeg)
+    monkeypatch.setattr(engine.render, "ffmpeg", engine_ffmpeg, raising=False)
+    monkeypatch.setattr(engine.render, "probe", engine_probe, raising=False)
+    engine_instance = FfmpegEngine()
+    assert engine_instance.probe("x.mp4") == {"path": "x.mp4", "duration": 2.0}
+    assert engine_instance.version_info() == {
         "ffmpeg_version": "6.1", "nvenc": True, "nvdec": True}
+
+
+def test_version_info_uses_patched_ffmpeg_module(monkeypatch):
+    """R1: FfmpegEngine().version_info() must use the patched engine.ffmpeg
+    module, never fall back to a real ffmpeg subprocess."""
+    from engine import ffmpeg as engine_ffmpeg
+    from engine import probe as engine_probe
+    import engine.render
+
+    def _no_subprocess(*_args, **_kwargs):
+        raise AssertionError("run_command must not be called")
+
+    monkeypatch.setattr(engine_ffmpeg, "get_ffmpeg_version", lambda: "6.1")
+    monkeypatch.setattr(engine_ffmpeg, "detect_nvenc_nvdec",
+                        lambda: {"nvenc": True, "nvdec": True})
+    monkeypatch.setattr(engine_ffmpeg, "run_command", _no_subprocess)
+    monkeypatch.setattr(engine_probe, "run_command", _no_subprocess)
+    # Route the engine's sibling lookup at this exact module object through
+    # the render globals (both alias keys) and sys.modules.
+    monkeypatch.setattr(engine.render, "engine_ffmpeg", engine_ffmpeg)
+    monkeypatch.setattr(engine.render, "ffmpeg", engine_ffmpeg, raising=False)
+    monkeypatch.setattr(sys.modules, "engine.ffmpeg", engine_ffmpeg)
+    monkeypatch.setattr(sys.modules, "engine.probe", engine_probe)
+    assert FfmpegEngine().version_info() == {"ffmpeg_version": "6.1", "nvenc": True, "nvdec": True}

@@ -324,6 +324,9 @@ def register(registry) -> None:
 
 # Re-exports of moved handlers: bottom imports avoid the circular-import cycle,
 # because tools_render and tools_timeline import shared helpers from this module.
+# _add_clip (and the other timeline handlers) stay importable from here:
+# cutdesk_mcp.tools imports handler names from tools_core, and the plan of
+# 16 Dec 2026 (job 1g) puts add_clip in the first MCP tool set.
 from cutdesk_mcp.tools_render import _cancel_job, _get_job, _list_jobs, _render  # noqa: E402,F401
 from cutdesk_mcp.tools_timeline import (  # noqa: E402,F401
     _add_clip,
