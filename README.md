@@ -73,6 +73,7 @@ All runtime settings live in the TOML files at the repo root. `config.toml` is t
 | `[gpu]` | `wait` | `true` | Whether a GPU-bound job waits (status `waiting_gpu`) or fails fast when the lock is unavailable. |
 | `[gpu]` | `timeout_seconds` | `3600` | How long a job waits for the GPU lock before giving up. |
 | `[gpu]` | `lock_dir` | unset | Where the file-lock backend keeps its lock; set in the gitignored `config.local.toml` together with `host`, `coder`, `endpoint` and `port` when the board lock is used. |
+| `[resources]` | `lut_dirs` | `[]` | Folders holding `.cube` LUT files for the colour tools; set real folders in the gitignored `config.local.toml` under the same `[resources] lut_dirs` key. |
 
 ## Install, upgrade and uninstall
 

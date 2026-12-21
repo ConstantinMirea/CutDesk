@@ -36,6 +36,7 @@ import cutdesk_mcp.tools_agent
 import cutdesk_mcp.tools_media
 import cutdesk_mcp.tools_render
 import cutdesk_mcp.tools_timeline
+import cutdesk_mcp.tools_visual
 
 Job = Dict[str, Any]
 Handler = Callable[[Job], Job]
@@ -44,7 +45,7 @@ Handler = Callable[[Job], Job]
 WRITE_TOOLS = frozenset({
     "create_project", "add_clip", "trim", "split", "move", "render",
     "cancel_job", "overlay_logo", "duck_music", "loudness", "transcribe_caption",
-    "import_asset",
+    "import_asset", "apply_lut", "adjust_color",
 })
 
 
@@ -72,6 +73,7 @@ def _build_registry() -> Dict[str, Tuple[Dict[str, Any], Handler]]:
     cutdesk_mcp.tools_core.register(registry)
     cutdesk_mcp.tools_timeline.register(registry)
     cutdesk_mcp.tools_media.register(registry)
+    cutdesk_mcp.tools_visual.register(registry)
     cutdesk_mcp.tools_render.register(registry)
     cutdesk_mcp.tools_agent.register(registry)
     return registry.tools
