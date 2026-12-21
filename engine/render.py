@@ -24,6 +24,7 @@ from engine import config
 from engine import compose
 from engine import ffmpeg as engine_ffmpeg
 from engine import gpu_lock
+from engine.base import get_engine
 from jobqueue import jobs
 
 
@@ -182,30 +183,54 @@ def render(project: dict, preset: Preset) -> str:
         # ValueError('project has no clips to render'); there is no fallback
         # command path any more (the bare scale= stretch is gone for good).
         _require_registered_refs(project, render_assets)
-        plan = compose.build_render_plan(project, preset, render_assets)
-        # The compose plan's -c:v comes from the [encoder] table; override it
-        # with the preset's codec so the NVENC preference stays the primary.
-        primary = _retarget(plan, requested_codec, output_path)
-        fallback = _retarget(plan, fallback_codec, output_path) if fallback_codec else None
-        # Pass 1 of the two-pass loudness measures the first clip's source; any
-        # failure leaves the measured one-pass filter in place.
-        measured: dict = {}
-        if primary:
-            media = next(
-                (str(Path(str(entry.get("path")))) for entry in render_assets.values()
-                 if isinstance(entry, dict) and entry.get("path")),
-                None,
-            )
-            measured = compose.measure_loudness_pass(primary, media) if media else {}
-        if measured:
-            primary = compose.substitute_loudnorm(primary, measured)
-
-        video_codec = requested_codec
+        # Build the plan inside the job (against the config instance this
+        # module reads at run time), exactly where compose.build_render_plan
+        # used to run, so fixture-bound config and the job's output path agree.
+        # engine.base's late-bound helpers must see *this* module instance:
+        # test suites reload engine.render fresh and restore sys.modules, so
+        # a re-import could bind a second copy missing their monkeypatches.
+        # Stash this module's live globals on the real get_engine function's
+        # namespace (a fake engine's lambda has no engine.render there).
+        if getattr(get_engine, "__module__", None) == "engine.base":
+            _get_engine_globals = getattr(get_engine, "__globals__", None)
+            if isinstance(_get_engine_globals, dict):
+                _get_engine_globals["_executing_render_module_globals"] = globals()
+        engine = get_engine(config.get_config())
+        plan = engine.plan_render(project, preset)
+        if isinstance(plan, dict) and plan.get("output_path"):
+            output_path = Path(plan["output_path"])
+        if plan.get("error"):
+            raise ValueError(plan["error"])
+        primary = plan["command"]
+        fallback = plan.get("fallback_command")
+        measured = plan.get("measured") or {}
+        video_codec = plan.get("video_codec") or requested_codec
         details: dict[str, str] = {}
+        def _run_plan(plan_dict: dict) -> dict:
+            codec = plan_dict["command"][plan_dict["command"].index("-c:v") + 1] if "-c:v" in plan_dict["command"] else ""
+            lease = _acquire_lease("") if _is_gpu_codec(codec) else None
+            try:
+                return engine.run(plan_dict, progress, jobs.checkpoint)
+            finally:
+                if lease is not None:
+                    lease.release()
         try:
-            details = _run_with_lease(primary, progress, fallback,
-                                      on_fallback=_mark_fallback)
-            # When the fallback encoder actually ran, record the swap.
+            try:
+                details = _run_plan(plan)
+            except jobs.JobCancelled:
+                raise
+            except Exception as primary_error:
+                if not fallback:
+                    raise
+                fallback_codec_name = (
+                    fallback[fallback.index("-c:v") + 1] if "-c:v" in fallback else "libx264"
+                )
+                _mark_fallback()
+                jobs.log(f"{video_codec} encode failed: {primary_error}")
+                jobs.log(f"falling back to {fallback_codec_name} (same command)")
+                details = _run_plan({**plan, "command": fallback})
+                jobs.log(f"fallback to {fallback_codec_name} succeeded")
+                video_codec = fallback_codec_name
             if fallback_used:
                 video_codec = fallback_codec
             jobs.checkpoint()
@@ -226,6 +251,7 @@ def render(project: dict, preset: Preset) -> str:
             "duration_seconds": duration,
             "size_bytes": size_bytes,
             "encoder_version": str(details.get("encoder_version", "ffmpeg")),
+            "nvdec": bool(plan.get("nvdec", False)),
         }
         if video_codec != requested_codec:
             result["video_codec"] = video_codec
