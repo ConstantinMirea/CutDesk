@@ -5,12 +5,17 @@ from __future__ import annotations
 from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
 import threading
 import time
 from typing import Any, Callable
 from uuid import uuid4
 
+from engine import config as engine_config
 from engine import gpu_lock
+from jobqueue import webhooks
 
 
 class JobCancelled(Exception):
@@ -26,6 +31,9 @@ class Job:
     logs: list[str] = field(default_factory=list)
     output: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
+    kind: str | None = None
+    callback_url: str | None = None
+    retryable: bool = False
     _fn: Callable[..., Any] | None = field(default=None, repr=False, compare=False)
     _args: tuple[Any, ...] = field(default_factory=tuple, repr=False, compare=False)
     _kwargs: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
@@ -59,6 +67,71 @@ _condition = threading.Condition()
 _worker: threading.Thread | None = None
 _local = threading.local()
 _gpu_backend = None
+_kinds: dict[str, Callable] = {}
+
+
+def register_kind(kind: str, fn: Callable) -> None:
+    _kinds[kind] = fn
+
+
+def _jobs_dir() -> Path:
+    return engine_config.work_dir() / "jobs"
+
+
+def _persist(job: Job) -> None:
+    try:
+        try:
+            json.dumps(list(job._args))
+            args_value = list(job._args)
+        except Exception:
+            args_value = None
+        try:
+            json.dumps(dict(job._kwargs))
+            kwargs_value = dict(job._kwargs)
+        except Exception:
+            kwargs_value = None
+        record = {
+            "job_id": job.job_id,
+            "status": job.status,
+            "progress": job.progress,
+            "eta_seconds": job.eta_seconds,
+            "logs": list(job.logs),
+            "output": job.output,
+            "needs_gpu": job.needs_gpu,
+            "kind": job.kind,
+            "args": args_value,
+            "kwargs": kwargs_value,
+            "callback_url": job.callback_url,
+            "error": job.error,
+            "retryable": job.retryable,
+            "updated_at": time.time(),
+        }
+        directory = _jobs_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        tmp_path = directory / f"{job.job_id}.json.tmp"
+        tmp_path.write_text(json.dumps(record), encoding="utf-8")
+        os.replace(tmp_path, directory / f"{job.job_id}.json")
+    except (OSError, engine_config.ConfigError) as err:
+        try:
+            job.log(f"persist failed: {err}")
+        except Exception:
+            pass
+
+
+def _notify_webhook(job: Job) -> None:
+    if not job.callback_url:
+        return
+    try:
+        payload = webhooks.build_payload(job)
+        url = job.callback_url
+        log_fn = job.log
+        thread = threading.Thread(target=lambda: webhooks.deliver(url, payload, log=log_fn), daemon=True)
+        thread.start()
+    except Exception as err:
+        try:
+            job.log(f"webhook failed: {err}")
+        except Exception:
+            pass
 
 
 def set_gpu_backend(backend) -> None:
@@ -84,6 +157,9 @@ def _snapshot(job: Job) -> Job:
             logs=deepcopy(job.logs),
             output=deepcopy(job.output),
             error=job.error,
+            kind=job.kind,
+            callback_url=job.callback_url,
+            retryable=job.retryable,
             needs_gpu=job.needs_gpu,
         )
 
@@ -118,10 +194,13 @@ def _worker_loop() -> None:
             if job._cancel_requested:
                 job.status = "cancelled"
                 job.log("cancelled")
+                _persist(job)
+                _notify_webhook(job)
                 continue
             job.status = "waiting_gpu" if job.needs_gpu else "running"
             job._started_at = time.monotonic()
             job.log(job.status)
+            _persist(job)
         _local.job = job
         lease = None
         try:
@@ -145,19 +224,27 @@ def _worker_loop() -> None:
                     job.eta_seconds = 0.0
                     job.status = "done"
                     job.log("done")
+                _persist(job)
+                _notify_webhook(job)
         except gpu_lock.LeaseCancelled:
             with job._lock:
                 job.status = "cancelled"
                 job.log("cancelled while waiting for GPU")
+                _persist(job)
+                _notify_webhook(job)
         except JobCancelled as error:
             with job._lock:
                 job.status = "cancelled"
                 job.log(str(error))
+                _persist(job)
+                _notify_webhook(job)
         except Exception as error:  # jobs must retain failures for retry/inspection
             with job._lock:
                 job.status = "failed"
                 job.error = str(error)
                 job.log(str(error))
+                _persist(job)
+                _notify_webhook(job)
         finally:
             if lease is not None:
                 lease.release()
@@ -172,13 +259,16 @@ def _ensure_worker() -> None:
             _worker.start()
 
 
-def submit(fn: Callable[..., Any], *args: Any, needs_gpu: bool = False, **kwargs: Any) -> str:
+def submit(fn: Callable[..., Any], *args: Any, needs_gpu: bool = False, kind: str | None = None, callback_url: str | None = None, **kwargs: Any) -> str:
     """Queue ``fn`` and return its id without waiting for it to run."""
-    job = Job(job_id=uuid4().hex, _fn=fn, _args=args, _kwargs=dict(kwargs), needs_gpu=needs_gpu)
+    if callback_url:
+        webhooks.validate_callback_url(callback_url)
+    job = Job(job_id=uuid4().hex, _fn=fn, _args=args, _kwargs=dict(kwargs), needs_gpu=needs_gpu, kind=kind, callback_url=callback_url)
     with _condition:
         _jobs[job.job_id] = job
         _pending.append(job.job_id)
         _condition.notify()
+    _persist(job)
     _ensure_worker()
     return job.job_id
 
@@ -199,6 +289,8 @@ def cancel_job(job_id: str) -> bool:
             if job.status == "queued":
                 job.status = "cancelled"
                 job.log("cancelled")
+                _persist(job)
+                _notify_webhook(job)
         return True
 
 
@@ -207,6 +299,25 @@ def retry_job(job_id: str) -> bool:
         job = _jobs.get(job_id)
         if job is None or job.status != "failed":
             return False
+        if job._fn is None:
+            fn = _kinds.get(job.kind) if job.kind else None
+            if fn is None:
+                return False
+            restored_args: tuple[Any, ...] = job._args
+            restored_kwargs: dict[str, Any] = dict(job._kwargs)
+            try:
+                record = json.loads((_jobs_dir() / f"{job_id}.json").read_text(encoding="utf-8"))
+                if isinstance(record, dict):
+                    if isinstance(record.get("args"), list):
+                        restored_args = tuple(record["args"])
+                    if isinstance(record.get("kwargs"), dict):
+                        restored_kwargs = dict(record["kwargs"])
+            except Exception:
+                pass
+            with job._lock:
+                job._fn = fn
+                job._args = restored_args
+                job._kwargs = restored_kwargs
         with job._lock:
             job.status = "queued"
             job.progress = 0.0
@@ -216,6 +327,7 @@ def retry_job(job_id: str) -> bool:
             job._cancel_requested = False
             job._started_at = None
             job.log("retry queued")
+            _persist(job)
         _pending.append(job_id)
         _condition.notify()
     _ensure_worker()
@@ -226,3 +338,94 @@ def list_jobs() -> list[Job]:
     with _condition:
         jobs = list(_jobs.values())
     return [_snapshot(job) for job in jobs]
+
+
+def recover() -> None:
+    try:
+        directory = _jobs_dir()
+        if not directory.is_dir():
+            return
+        paths = sorted(directory.glob("*.json"))
+    except Exception:
+        return
+    for path in paths:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(record, dict):
+            continue
+        job_id = record.get("job_id") or path.stem
+        status = record.get("status")
+        try:
+            if status in {"running", "waiting_gpu"}:
+                existing = Job(
+                    job_id=job_id,
+                    status="failed",
+                    progress=record.get("progress", 0.0) or 0.0,
+                    eta_seconds=record.get("eta_seconds"),
+                    logs=list(record.get("logs") or []),
+                    output=dict(record.get("output") or {}),
+                    error="interrupted by restart",
+                    kind=record.get("kind"),
+                    callback_url=record.get("callback_url"),
+                    retryable=True,
+                    _args=tuple(record.get("args") or []) if isinstance(record.get("args"), list) else tuple(),
+                    _kwargs=dict(record["kwargs"]) if isinstance(record.get("kwargs"), dict) else {},
+                    needs_gpu=bool(record.get("needs_gpu", False)),
+                )
+                existing.log("interrupted by restart")
+                with _condition:
+                    _jobs[job_id] = existing
+                _persist(existing)
+            elif status == "queued":
+                kind = record.get("kind")
+                args = record.get("args")
+                kwargs = record.get("kwargs")
+                fn = _kinds.get(kind) if kind else None
+                if fn is not None and args is not None and kwargs is not None:
+                    rebuilt = Job(
+                        job_id=job_id,
+                        status="queued",
+                        progress=record.get("progress", 0.0) or 0.0,
+                        eta_seconds=record.get("eta_seconds"),
+                        logs=list(record.get("logs") or []),
+                        output=dict(record.get("output") or {}),
+                        error=record.get("error"),
+                        kind=kind,
+                        callback_url=record.get("callback_url"),
+                        retryable=bool(record.get("retryable", False)),
+                        _fn=fn,
+                        _args=tuple(args),
+                        _kwargs=dict(kwargs),
+                        needs_gpu=bool(record.get("needs_gpu", False)),
+                    )
+                    with _condition:
+                        _jobs[job_id] = rebuilt
+                        _pending.append(job_id)
+                        _condition.notify()
+                    _ensure_worker()
+                else:
+                    with _condition:
+                        if job_id not in _jobs:
+                            _jobs[job_id] = Job(
+                                job_id=job_id,
+                                status="queued",
+                                progress=record.get("progress", 0.0) or 0.0,
+                                eta_seconds=record.get("eta_seconds"),
+                                logs=list(record.get("logs") or []),
+                                output=dict(record.get("output") or {}),
+                                error=record.get("error"),
+                                kind=kind,
+                                callback_url=record.get("callback_url"),
+                                retryable=bool(record.get("retryable", False)),
+                                needs_gpu=bool(record.get("needs_gpu", False)),
+                            )
+        except Exception:
+            continue
+
+
+try:
+    recover()
+except Exception:
+    pass
