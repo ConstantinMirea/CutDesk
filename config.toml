@@ -17,3 +17,6 @@ size = "base"
 vcodec = "h264_nvenc"
 crf = 23
 preset = "p5"
+
+[resources]
+lut_dirs = []
