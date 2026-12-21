@@ -38,7 +38,9 @@ WRITE_TOOL_NAMES = {
     "create_project", "add_clip", "trim", "split", "move", "render",
     "cancel_job", "overlay_logo", "duck_music", "loudness", "transcribe_caption",
     "import_asset", "duplicate_project", "delete_project", "retry_job",
-    "set_fit",
+    "set_fit", "ripple_delete", "replace_clip", "set_layer_order",
+    "render_range", "render_frame", "contact_sheet", "generate_proxy",
+    "undo", "redo", "snapshot", "restore_snapshot",
 }
 
 
@@ -286,6 +288,11 @@ def test_tool_schemas():
             dry_run = schema["properties"].get("dry_run")
             assert dry_run is not None, "write tool '{}' must expose dry_run".format(name)
             assert dry_run.get("type") == "boolean", "dry_run of '{}' must be a boolean".format(name)
+    for name in ("ripple_delete", "replace_clip", "set_layer_order"):
+        assert name in tools_module.TOOLS, "tool '{}' is missing from TOOLS".format(name)
+        dry_run = tools_module.TOOLS[name][0]["properties"].get("dry_run")
+        assert dry_run is not None and dry_run.get("type") == "boolean", \
+            "'{}' must expose a boolean dry_run".format(name)
     for name in WRITE_TOOL_NAMES:
         assert name in tools_module.TOOLS, "write tool '{}' is missing from TOOLS".format(name)
 
@@ -300,9 +307,12 @@ def test_tool_descriptions_and_names():
         "get_job", "cancel_job", "list_jobs", "overlay_logo", "duck_music",
         "loudness", "transcribe_caption",
         "duplicate_project", "delete_project", "retry_job", "set_fit",
+        "ripple_delete", "replace_clip", "set_layer_order", "render_range",
+        "render_frame", "contact_sheet", "generate_proxy", "qc_basic",
+        "undo", "redo", "snapshot", "restore_snapshot", "diff_versions", "get_changelog",
     }
     assert set(tools_module.TOOLS) == expected
-    assert len(tools_module.TOOLS) == 23
+    assert len(tools_module.TOOLS) == 37
     for name, entry in tools_module.TOOLS.items():
         schema, handler = entry
         description = schema.get("description")
@@ -311,9 +321,9 @@ def test_tool_descriptions_and_names():
         assert callable(handler), "tool '{}' has no handler".format(name)
         assert schema.get("type") == "object"
         assert isinstance(schema.get("properties"), dict)
-    # WRITE_TOOLS holds the 16 write names; each exposes dry_run.
+    # WRITE_TOOLS holds the 27 write names; each exposes dry_run.
     assert tools_module.WRITE_TOOLS == WRITE_TOOL_NAMES
-    assert len(tools_module.WRITE_TOOLS) == 16
+    assert len(tools_module.WRITE_TOOLS) == 27
     for name in WRITE_TOOL_NAMES:
         schema = tools_module.TOOLS[name][0]
         assert schema["properties"].get("dry_run", {}).get("type") == "boolean"
@@ -323,8 +333,13 @@ def test_domain_modules_own_handlers():
     import cutdesk_mcp.tools as tools_module
     import cutdesk_mcp.tools_core as tools_core
     import cutdesk_mcp.tools_media as tools_media
+    import cutdesk_mcp.tools_render as tools_render
+    import cutdesk_mcp.tools_timeline as tools_timeline
 
     assert tools_module.TOOLS["trim"][1] is tools_core._trim
+    assert tools_module.TOOLS["trim"][1] is tools_timeline._trim
+    assert tools_module.TOOLS["render"][1] is tools_render._render
+    assert tools_module.TOOLS["render"][1] is tools_core._render
     assert tools_module.TOOLS["duck_music"][1] is tools_media._duck_music
     # One shared timeline cache: clearing either view clears the same dict.
     assert tools_module._TIMELINES is tools_core._TIMELINES
@@ -332,14 +347,14 @@ def test_domain_modules_own_handlers():
 
 def test_duplicate_tool_name_raises():
     import cutdesk_mcp.tools as tools_module
-    import cutdesk_mcp.tools_core as tools_core
+    import cutdesk_mcp.tools_timeline as tools_timeline
 
     registry = tools_module._ToolRegistry()
     registry.add("trim", "Trim a clip.", {"type": "object", "properties": {}},
                  lambda args: args)
     with pytest.raises(ValueError) as excinfo:
-        tools_core.register(registry)
-    assert "trim" in str(excinfo.value)
+        tools_timeline.register(registry)
+    assert "duplicate tool name 'trim' in MCP registry" in str(excinfo.value)
 
 
 def test_auth_accept_and_reject():
@@ -1146,5 +1161,40 @@ def test_failed_job_error_is_real_reason():
         jobs.get_job.return_value = types.SimpleNamespace(
             job_id="job-abc123", status="queued", progress=0.0, eta_seconds=None,
             output={}, logs=[])
+
+
+def test_write_tools_matches_completed_registry():
+    import cutdesk_mcp.tools as tools_module
+
+    derived = frozenset(
+        name for name, (schema, _handler) in tools_module.TOOLS.items()
+        if "dry_run" in schema.get("properties", {}))
+    assert tools_module.WRITE_TOOLS == derived
+    assert len(tools_module.WRITE_TOOLS) == 27
+
+
+def test_tools_agent_refresh_includes_late_write_tools_and_excludes_reads():
+    import cutdesk_mcp.tools as tools_module
+    import cutdesk_mcp.tools_agent as tools_agent
+
+    original_write_tools = tools_module.WRITE_TOOLS
+    try:
+        registry = tools_module._ToolRegistry()
+        tools_agent.register(registry)
+        assert tools_module.WRITE_TOOLS == frozenset(
+            {"undo", "redo", "snapshot", "restore_snapshot"})
+        assert "diff_versions" not in tools_module.WRITE_TOOLS
+        assert "get_changelog" not in tools_module.WRITE_TOOLS
+        registry.add("late_write", "Late write tool.",
+                     {"type": "object", "properties": {}},
+                     lambda args: args, write=True)
+        registry.add("late_read", "Late read tool.",
+                     {"type": "object", "properties": {}},
+                     lambda args: args)
+        tools_agent._refresh_aggregator_write_tools(registry)
+        assert "late_write" in tools_module.WRITE_TOOLS
+        assert "late_read" not in tools_module.WRITE_TOOLS
+    finally:
+        tools_module.WRITE_TOOLS = original_write_tools
 
 

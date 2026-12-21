@@ -259,13 +259,6 @@ def register(registry) -> None:
                  _schema({"output": {"type": "string"}, "preset": {"type": "string"},
                           "loudness_target": {"type": "number", "default": -14.0}},
                         ["output"]), _qc_basic)
-    # tools_media already synced WRITE_TOOLS before this module registered;
-    # refresh it so the four new write tools are exposed too.
-    import sys
-
-    aggregator = sys.modules.get("cutdesk_mcp.tools")
-    if aggregator is not None:
-        aggregator.WRITE_TOOLS = frozenset(
-            name for name, (schema, _handler) in registry.tools.items()
-            if "dry_run" in schema.get("properties", {}))
+    # WRITE_TOOLS is refreshed by cutdesk_mcp.tools_agent.register(), which
+    # runs last in the aggregator's _build_registry().
 
