@@ -256,126 +256,6 @@ def _get_timeline(project_id: str):
     return TimelineProject.from_project(store.open_project(project_id))
 
 
-def _require_registered_asset(asset_id: str) -> None:
-    """A1824: refuse an asset id that is not in the asset registry.
-
-    add_clip would otherwise happily write a clip pointing at a media file that
-    was never imported, so the check runs before the project is opened or saved.
-
-    Only 64-hex registry ids are checked: a non-hex ``asset_id`` is a legacy
-    relative media path (e.g. ``media/one.mp4``), which project.assets already
-    treats as a path rather than a registry id (see ``_is_hex64`` there), so
-    pre-registry projects keep adding such clips as before.
-    """
-    if not (len(asset_id) == 64 and all(char in "0123456789abcdefABCDEF" for char in asset_id)):
-        return
-    from project import assets
-
-    try:
-        assets.get_asset_info(asset_id)
-    except ValueError:
-        raise ValueError(
-            "add_clip: asset_id '{}' is not a registered asset; run import_asset first".format(asset_id)
-        ) from None
-
-
-def _add_clip(args: Job) -> Job:
-    project_id = str(_require(args, "project_id", "add_clip"))
-    track = str(_require(args, "track", "add_clip"))
-    asset_id = str(_require(args, "asset_id", "add_clip"))
-    in_point = _as_float(_require(args, "in", "add_clip"), "add_clip", "in")
-    out_point = _as_float(_require(args, "out", "add_clip"), "add_clip", "out")
-    at = _as_float(args.get("at", 0.0), "add_clip", "at")
-    if _dry(args):
-        return _dry_run_result("add_clip",
-                               {"project_id": project_id, "track": track, "asset_id": asset_id,
-                                "in": in_point, "out": out_point, "at": at},
-                               "clip of asset '{}' would be added to track '{}'".format(asset_id, track))
-    _require_registered_asset(asset_id)
-    from project import store
-    from timeline.edits import TimelineProject
-
-    project = store.open_project(project_id)
-    timeline = TimelineProject.from_project(project)
-    if timeline._find_track(track) is None:
-        timeline.add_track(track, track)
-    clip_id = timeline.add_clip(track, asset_id, in_point, out_point, at)
-    store.save_project(timeline.to_project(project))
-    return {"result": {"clip_id": clip_id, "project_id": project_id, "track": track, "asset_id": asset_id},
-            "note": "Clip {} added to track '{}'.".format(clip_id, track)}
-
-
-def _trim(args: Job) -> Job:
-    project_id = str(_require(args, "project_id", "trim"))
-    clip_id = str(_require(args, "clip_id", "trim"))
-    from project import store
-    from timeline.edits import TimelineProject
-
-    project = store.open_project(project_id)
-    timeline = TimelineProject.from_project(project)
-    _, clip = timeline._find_clip(clip_id)
-    if clip is None:
-        raise ValueError(
-            "trim: unknown clip_id '{}'; run POST /tools/get_timeline with {{\"project_id\": \"{}\"}} to list clips".format(clip_id, project_id)
-        )
-    new_in = _as_float(args["in"], "trim", "in") if args.get("in") is not None else clip["in_point"]
-    new_out = _as_float(args["out"], "trim", "out") if args.get("out") is not None else clip["out_point"]
-    if _dry(args):
-        return _dry_run_result("trim", {"clip_id": clip_id, "in": new_in, "out": new_out},
-                               "clip '{}' would be trimmed to [{}, {})".format(clip_id, new_in, new_out))
-    timeline.trim(clip_id, new_in, new_out)
-    store.save_project(timeline.to_project(project))
-    return {"result": {"clip_id": clip_id, "in": new_in, "out": new_out},
-            "note": "Clip '{}' trimmed.".format(clip_id)}
-
-
-def _split(args: Job) -> Job:
-    project_id = str(_require(args, "project_id", "split"))
-    clip_id = str(_require(args, "clip_id", "split"))
-    at = _as_float(_require(args, "at", "split"), "split", "at")
-    from project import store
-    from timeline.edits import TimelineProject
-
-    project = store.open_project(project_id)
-    timeline = TimelineProject.from_project(project)
-    _, clip = timeline._find_clip(clip_id)
-    if clip is None:
-        raise ValueError(
-            "split: unknown clip_id '{}'; run POST /tools/get_timeline with {{\"project_id\": \"{}\"}} to list clips".format(clip_id, project_id)
-        )
-    if _dry(args):
-        return _dry_run_result("split", {"project_id": project_id, "clip_id": clip_id, "at": at},
-                               "clip '{}' would be split at {}".format(clip_id, at))
-    second_clip_id = timeline.split(clip_id, at)
-    store.save_project(timeline.to_project(project))
-    return {"result": {"clip_id": clip_id, "second_clip_id": second_clip_id, "at": at},
-            "note": "Clip '{}' split at {}.".format(clip_id, at)}
-
-
-def _move(args: Job) -> Job:
-    project_id = str(_require(args, "project_id", "move"))
-    clip_id = str(_require(args, "clip_id", "move"))
-    at = _as_float(_require(args, "at", "move"), "move", "at")
-    track = str(args.get("track", "video"))
-    from project import store
-    from timeline.edits import TimelineProject
-
-    project = store.open_project(project_id)
-    timeline = TimelineProject.from_project(project)
-    _, clip = timeline._find_clip(clip_id)
-    if clip is None:
-        raise ValueError(
-            "move: unknown clip_id '{}'; run POST /tools/get_timeline with {{\"project_id\": \"{}\"}} to list clips".format(clip_id, project_id)
-        )
-    if _dry(args):
-        return _dry_run_result("move", {"clip_id": clip_id, "track": track, "at": at},
-                               "clip '{}' would move to '{}' at {}s".format(clip_id, track, at))
-    timeline.move(clip_id, track, at)
-    store.save_project(timeline.to_project(project))
-    return {"result": {"clip_id": clip_id, "track": track, "at": at},
-            "note": "Clip '{}' moved.".format(clip_id)}
-
-
 def _running_render_job_ids(project_id: str) -> list:
     """Return the ids of the active queue jobs carrying a *project_id*.
 
@@ -397,14 +277,6 @@ def _running_render_job_ids(project_id: str) -> list:
         if str((job.output or {}).get("project_id", "")) == project_id:
             running.append(job.job_id)
     return sorted(set(running))
-
-
-def _get_timeline_tool(args: Job) -> Job:
-    project_id = str(_require(args, "project_id", "get_timeline"))
-    timeline = _get_timeline(project_id)
-    snapshot = timeline.get_timeline()
-    return {"result": snapshot,
-            "note": "Timeline for '{}' has {} track(s).".format(project_id, len(snapshot["edl"]["tracks"]))}
 
 
 
@@ -446,29 +318,6 @@ def register(registry) -> None:
     registry.add("get_asset_info",
                  "Return the full registry entry for one asset id.",
                  _schema({"asset_id": {"type": "string"}}, ["asset_id"]), _get_asset_info)
-    registry.add("add_clip",
-                 "Add a clip from an imported asset to a project timeline track.",
-                 _schema({"project_id": {"type": "string"}, "track": {"type": "string"},
-                         "asset_id": {"type": "string"}, "in": {"type": "number"},
-                         "out": {"type": "number"}, "at": {"type": "number", "default": 0.0}},
-                        ["project_id", "track", "asset_id", "in", "out"]), _add_clip, write=True)
-    registry.add("trim",
-                 "Trim a clip's in and out points in a project timeline.",
-                 _schema({"project_id": {"type": "string"}, "clip_id": {"type": "string"},
-                         "in": {"type": "number"}, "out": {"type": "number"}},
-                        ["project_id", "clip_id"]), _trim, write=True)
-    registry.add("split",
-                 "Split a clip in a project timeline at a given time.",
-                 _schema({"project_id": {"type": "string"}, "clip_id": {"type": "string"},
-                         "at": {"type": "number"}}, ["project_id", "clip_id", "at"]), _split, write=True)
-    registry.add("move",
-                 "Move a clip to another track at a given time in a project timeline.",
-                 _schema({"project_id": {"type": "string"}, "clip_id": {"type": "string"},
-                         "at": {"type": "number"}, "track": {"type": "string"}},
-                        ["project_id", "clip_id", "at"]), _move, write=True)
-    registry.add("get_timeline",
-                 "Return the current timeline snapshot for a project.",
-                 _schema({"project_id": {"type": "string"}}, ["project_id"]), _get_timeline_tool)
     registry.add("retry_job",
                  "Re-queue a failed job and return its job id.",
                  _schema({"job_id": {"type": "string"}}, ["job_id"]), _retry_job, write=True)
