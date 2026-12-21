@@ -100,6 +100,156 @@ def _ass_color(hex_color: Any, default: str = "&H00000000") -> str:
     return "&H00{}{}{}".format(blue, green, red).upper()
 
 
+def ass_colour(hex_colour: str) -> str:
+    """Convert ``#rrggbb`` to an ASS ``&H00BBGGRR`` colour (uppercase)."""
+    value = str(hex_colour).strip()
+    if value.upper().startswith("&H"):
+        return value.upper()
+    if value.startswith("#") and len(value) == 4:
+        digits = "".join(ch * 2 for ch in value.lstrip("#"))
+    elif value.startswith("#") and len(value) == 7:
+        digits = value.lstrip("#")
+    else:
+        return _ass_color(hex_colour)
+    red, green, blue = digits[0:2], digits[2:4], digits[4:6]
+    return "&H00{}{}{}".format(blue, green, red).upper()
+
+
+def wrap_word_text(text: str, max_chars: int = 24) -> list[str]:
+    """Split *text* into chunks of at most *max_chars* characters.
+
+    Words are packed greedily with a single space between them; a word
+    longer than *max_chars* is split character-wise. All characters are
+    kept, in order.
+    """
+    if max_chars <= 0:
+        raise ValueError("max_chars must be positive")
+    chunks: list[str] = []
+    current = ""
+    for word in str(text).split():
+        while len(word) > max_chars:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(word[:max_chars])
+            word = word[max_chars:]
+        if not word:
+            continue
+        if not current:
+            current = word
+        elif len(current) + 1 + len(word) <= max_chars:
+            current = "{} {}".format(current, word)
+        else:
+            chunks.append(current)
+            current = word
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def build_karaoke_ass(style: dict[str, Any], words: list[dict[str, Any]], width: int = 1080,
+                      height: int = 1920) -> str:
+    """Build a complete ASS v4.00+ karaoke / word-highlight script.
+
+    ``caption_mode`` (default ``"karaoke"``) selects ``{\\k<cs>}`` word
+    tags, ``{\\kf<cs>}`` tags for ``"word-pop"``, or one plain Dialogue
+    per cue for ``"static"``. Durations are centiseconds with a 60 ms
+    minimum per word, and lines wrap at 24 visible characters.
+    """
+    style = style or {}
+    mode = str(style.get("caption_mode", "karaoke"))
+    uppercase = bool(style.get("uppercase", True))
+    font_path = Path(str(style.get("font", PUBLIC_PLACEHOLDER_STYLE["font"])))
+    font_name = font_path.stem or PUBLIC_PLACEHOLDER_STYLE["font"].rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    fill = style.get("fill", PUBLIC_PLACEHOLDER_STYLE["fill"])
+    highlight = style.get("highlight", PUBLIC_PLACEHOLDER_STYLE["highlight"])
+    outline_color = style.get("outline_color", "#000000")
+    outline_width = int(style.get("outline_width", 7))
+    backdrop = style.get("backdrop")
+    if not isinstance(backdrop, dict):
+        backdrop = {"color": "#000000", "opacity": 0.60}
+    opacity = float(backdrop.get("opacity", 0.60))
+    alpha = max(0, min(255, round((1.0 - opacity) * 255)))
+    margin_v = round(height * 0.20)
+    tag_name = "kf" if mode == "word-pop" else "k"
+
+    lines = [
+        "[Script Info]",
+        "Title: CutDesk captions",
+        "ScriptType: v4.00+",
+        "PlayResX: {}".format(width),
+        "PlayResY: {}".format(height),
+        "WrapStyle: 0",
+        "ScaledBorderAndShadow: yes",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
+        "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
+        "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        "Style: Caption,{},{},{},{},{},{},0,0,0,0,100,100,0,0,3,{},0,2,"
+        "60,60,{},1".format(
+            font_name,
+            max(32, width // 18),
+            ass_colour(str(fill)) if str(fill).startswith("#") else _ass_color(fill, "&H00FFFFFF"),
+            ass_colour(str(highlight)) if str(highlight).startswith("#") else _ass_color(highlight, "&H00000000"),
+            ass_colour(str(outline_color)) if str(outline_color).startswith("#") else _ass_color(outline_color),
+            "&H{}{}".format(
+                "{0:02X}".format(alpha),
+                _ass_color(str(backdrop.get("color", "#000000")), "&H00000000")[4:],
+            ),
+            outline_width,
+            margin_v,
+        ),
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+
+    word_list = [word for word in (words or []) if str(word.get("text", "")).strip()]
+    if word_list:
+        start = float(word_list[0]["start"])
+        end = float(word_list[-1]["end"])
+        if end < float(word_list[-1]["start"]) + 0.06:
+            end = float(word_list[-1]["start"]) + 0.06
+        if mode == "static":
+            plain = " ".join(
+                str(word["text"]).strip().upper() if uppercase else str(word["text"]).strip()
+                for word in word_list
+            )
+            text = "\\N".join(wrap_word_text(plain, 24))
+        else:
+            pieces: list[str] = []
+            current_len = 0
+            needs_space = False
+            for word in word_list:
+                word_start = float(word["start"])
+                word_end = float(word["end"])
+                effective_end = max(word_end, word_start + 0.06)
+                cs = max(6, int(round((effective_end - word_start) * 100)))
+                display = str(word["text"]).strip()
+                if uppercase:
+                    display = display.upper()
+                for index, chunk in enumerate(wrap_word_text(display, 24)):
+                    separator = 1 if (needs_space and current_len) else 0
+                    if current_len and current_len + separator + len(chunk) > 24:
+                        pieces.append("\\N")
+                        current_len = 0
+                        separator = 0
+                    if separator:
+                        pieces.append(" ")
+                        current_len += 1
+                    if index == 0:
+                        pieces.append("{{\\{}{}}}{}".format(tag_name, cs, chunk))
+                    else:
+                        pieces.append(chunk)
+                    current_len += len(chunk)
+                    needs_space = True
+            text = "".join(pieces)
+        lines.append("Dialogue: 0,{},{},Caption,,0,0,0,,{}".format(
+            _ass_timestamp(start), _ass_timestamp(end), text))
+    return "\n".join(lines) + "\n"
+
+
 def _ass_timestamp(seconds: float) -> str:
     """ASS time H:MM:SS.cc (centiseconds)."""
     total_centiseconds = round(float(seconds) * 100)
