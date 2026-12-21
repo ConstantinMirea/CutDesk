@@ -38,6 +38,37 @@ def _export(args: Job) -> Job:
     }
 
 
+def _list_source_assets(args: Job) -> Job:
+    source = str(_require(args, "source", "list_source_assets"))
+    since = args.get("since")
+    from engine import sources as sources_module
+
+    result = sources_module.list_source_assets(source, since=since)
+    return {
+        "result": result,
+        "note": "Found {} asset(s) in source '{}'.".format(result["count"], source),
+    }
+
+
+def _import_from_source(args: Job) -> Job:
+    source = str(_require(args, "source", "import_from_source"))
+    path = args.get("path")
+    since = args.get("since")
+    if _dry(args):
+        return _dry_run_result(
+            "import_from_source",
+            {"source": source, "path": path, "since": since},
+            "assets from source '{}' would be registered with provenance".format(source),
+        )
+    from engine import sources as sources_module
+
+    result = sources_module.import_from_source(source, path=path, since=since)
+    return {
+        "result": result,
+        "note": "Imported {} asset(s) from source '{}'.".format(result["count"], source),
+    }
+
+
 def register(registry) -> None:
     """Register the export tool on *registry* (a cutdesk_mcp.tools._ToolRegistry)."""
     registry.add(
@@ -58,5 +89,41 @@ def register(registry) -> None:
             ["source", "dest"],
         ),
         _export,
+        write=True,
+    )
+    registry.add(
+        "list_source_assets",
+        "List media files in a configured asset source folder with their sidecar prompt, seed and model metadata.",
+        _schema(
+            {
+                "source": {"type": "string", "enum": ["comfyui", "wan", "partshot"]},
+                "since": {
+                    "type": "string",
+                    "description": "UTC ISO-8601 timestamp; only assets modified at or after it are listed.",
+                },
+            },
+            ["source"],
+        ),
+        _list_source_assets,
+        write=False,
+    )
+    registry.add(
+        "import_from_source",
+        "Register assets from a configured asset source in the CutDesk asset registry with provenance.",
+        _schema(
+            {
+                "source": {"type": "string", "enum": ["comfyui", "wan", "partshot"]},
+                "path": {
+                    "type": "string",
+                    "description": "A single file under the source root; omit to import every stable asset.",
+                },
+                "since": {
+                    "type": "string",
+                    "description": "UTC ISO-8601 timestamp; only assets modified at or after it are imported.",
+                },
+            },
+            ["source"],
+        ),
+        _import_from_source,
         write=True,
     )
