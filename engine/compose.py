@@ -819,9 +819,30 @@ def _probe_of(clip: dict, assets: dict, key: str):
     return value
 
 
+def _leg_duration(entry: dict) -> float:
+    """A1984: a leg's effective length after the clip filters.
+
+    A gap leg keeps its timeline span. A clip leg is its timeline span
+    divided by its speed (``setpts=PTS/<speed>``) plus any freeze
+    extension (``tpad=stop_mode=clone:stop_duration=<d>``).
+    """
+    span = float(entry.get("end", 0) or 0) - float(entry.get("start", 0) or 0)
+    if entry.get("kind") == "gap":
+        return max(0.0, span)
+    clip = entry.get("clip") or {}
+    duration = span / float(clip.get("speed", 1.0) or 1.0)
+    freeze = clip.get("freeze")
+    if isinstance(freeze, dict):
+        freeze_duration = float(freeze.get("duration", 0.0) or 0.0)
+        if freeze_duration > 0:
+            duration += freeze_duration
+    return duration
+
+
 def _xfade_pair_fragments(fragments: list, left_label: str, right_label: str,
                           left_entry: dict, right_entry: dict, index: int,
-                          ctx: dict[str, Any]) -> str:
+                          ctx: dict[str, Any],
+                          left_length: float | None = None) -> str:
     """Append the xfade fragments joining two picture legs.
 
     Both legs have already been normalised to the preset (fit, setsar=1,
@@ -835,7 +856,7 @@ def _xfade_pair_fragments(fragments: list, left_label: str, right_label: str,
     kind = transition.get("type")
     duration = float(transition.get("duration", 0.0) or 0.0)
     left_span = max(0.0, float(left_entry.get("end", 0) or 0) - float(left_entry.get("start", 0) or 0))
-    offset = max(0.0, left_span - duration)
+    offset = max(0.0, (left_length if left_length is not None else left_span) - duration)
     if kind == "whip":
         transition_name = "slideleft"
     elif kind == "custom":
@@ -950,13 +971,21 @@ def _video_join_fragments(video_labels: list, video_inputs: list, ctx: dict[str,
             group_labels.append("[vcatg{}]".format(index))
         else:
             group_labels.append(video_labels[begin])
+    group_lengths = [
+        sum(_leg_duration(video_inputs[position]) for position in range(begin, end))
+        for begin, end in groups
+    ]
     chain_label = group_labels[0]
+    chain_length = group_lengths[0]
     for index in range(1, len(group_labels)):
         boundary = boundaries[index - 1]
+        duration = float((_transition_of(video_inputs[boundary]) or {}).get("duration", 0.0) or 0.0)
         chain_label = _xfade_pair_fragments(
             fragments, chain_label, group_labels[index],
             video_inputs[boundary - 1], video_inputs[boundary], index - 1, ctx,
+            left_length=chain_length,
         )
+        chain_length = chain_length + group_lengths[index] - duration
     fragments.append("{}null[vcat]".format(chain_label))
     return fragments
 
