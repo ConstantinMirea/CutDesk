@@ -5,6 +5,7 @@ TimelineProject.add_clip must mark clips whose asset is an image (case
 through to_project/from_project, and let the ken_burns tool succeed on them.
 """
 
+import shutil
 import sys
 from pathlib import Path
 
@@ -12,7 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from timeline.edits import TimelineProject
+from timeline.edits import TimelineProject, _is_still_asset
 
 
 def test_add_clip_marks_image_asset_as_still():
@@ -82,3 +83,41 @@ def test_ken_burns_succeeds_on_still_clip(tmp_path, monkeypatch):
         "end_rect": {"x": 0.5, "y": 0.5, "width": 0.5, "height": 0.5},
     })
     assert result["result"]["ken_burns"]["clip_id"] == clip_id
+
+
+def test_imported_png_asset_is_still_and_ken_burns_succeeds(tmp_path, monkeypatch):
+    import cutdesk_mcp.tools
+    from project import store
+
+    monkeypatch.setenv("CUTDESK_WORK_DIR", str(tmp_path))
+    monkeypatch.setattr(store, "DEFAULT_WORK_DIR", str(tmp_path))
+
+    fixture = Path(__file__).resolve().parent / "fixtures" / "placeholder-logo.png"
+    still_path = tmp_path / "still.png"
+    shutil.copyfile(fixture, still_path)
+
+    created = cutdesk_mcp.tools.TOOLS["create_project"][1]({"name": "imported-still", "preset": "shorts"})
+    project_id = created["result"]["name"]
+    imported = cutdesk_mcp.tools.TOOLS["import_asset"][1]({"path": str(still_path)})
+    asset_id = imported["result"]["asset_id"]
+    assert len(asset_id) == 64 and all(c in "0123456789abcdefABCDEF" for c in asset_id)
+
+    added = cutdesk_mcp.tools.TOOLS["add_clip"][1](
+        {"project_id": project_id, "track": "video", "asset_id": asset_id,
+         "in": 0.0, "out": 4.0, "at": 0.0})
+    clip_id = added["result"]["clip_id"]
+    timeline = cutdesk_mcp.tools.TOOLS["get_timeline"][1]({"project_id": project_id})
+    clips = [c for track in timeline["result"]["edl"]["tracks"] for c in track["clips"]]
+    clip = next(c for c in clips if c["id"] == clip_id)
+    assert clip["still"] is True
+
+    result = cutdesk_mcp.tools.TOOLS["ken_burns"][1]({
+        "project_id": project_id, "clip_id": clip_id,
+        "start_rect": {"x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0},
+        "end_rect": {"x": 0.5, "y": 0.5, "width": 0.5, "height": 0.5},
+    })
+    assert result["result"]["ken_burns"]["clip_id"] == clip_id
+    # Legacy id-extension fallback and unknown-hex behaviour.
+    assert _is_still_asset("media/still.png") is True
+    assert _is_still_asset("media/a.mp4") is False
+    assert _is_still_asset("0" * 64) is False
