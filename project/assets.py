@@ -135,6 +135,40 @@ def load_registry(work_dir=None) -> Dict[str, dict]:
     return _load_index(registry_path(work_dir))
 
 
+def resolve_asset_entry(asset_id, work_dir=None):
+    """Return ``(entry, registry_work_dir)`` for *asset_id*.
+
+    The registry under *work_dir* is checked first, then the canonical
+    ``engine.config.work_dir()`` registry, so callers working under a
+    different work_dir still find assets imported under the service work
+    dir. When the recorded file exists it is re-hashed and refused when
+    it has changed (the recorded-path integrity check), matching
+    ``resolve_asset_path``. When neither registry holds *asset_id*, a
+    ``ValueError`` names the asset_id and the canonical index path.
+    """
+    canonical = config.work_dir()
+    candidates = []
+    if work_dir is not None:
+        candidates.append(work_dir)
+    if str(canonical) != str(work_dir):
+        candidates.append(canonical)
+    for candidate in candidates:
+        entry = load_registry(candidate).get(asset_id)
+        if entry is None:
+            continue
+        recorded = entry.get("path") if isinstance(entry, dict) else None
+        if isinstance(recorded, str) and os.path.isfile(recorded):
+            if _sha256_of(Path(recorded)) != asset_id:
+                raise ValueError(
+                    f"asset '{asset_id}' at '{recorded}' changed since import; re-import the file"
+                )
+        return entry, candidate
+    raise ValueError(
+        f"unknown asset_id '{asset_id}'; run import_asset first; "
+        f"no registry entry in {registry_path(canonical)}"
+    )
+
+
 def _save_index(index: Dict[str, dict], index_file: Path) -> None:
     """Atomic write: index.json.tmp in the same folder, then os.replace onto it."""
     temporary = index_file.with_name(index_file.name + ".tmp")

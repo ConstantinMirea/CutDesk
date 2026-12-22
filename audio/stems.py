@@ -89,12 +89,10 @@ def separate_stems(asset_id, stems="both", work_dir=None, backend=None, demucs_r
 
     from project import assets as assets_module
 
-    registry = assets_module.load_registry(work_dir)
-    entry = registry.get(asset_id)
-    if entry is None:
-        raise StemError(
-            "unknown asset_id {!r}; run import_asset first, then separate_stems".format(asset_id)
-        )
+    try:
+        entry, registry_work_dir = assets_module.resolve_asset_entry(asset_id, work_dir)
+    except ValueError as err:
+        raise StemError(str(err)) from err
     probe = entry.get("probe") if isinstance(entry, dict) else None
     if not _has_audio(probe):
         raise StemError(
@@ -112,7 +110,14 @@ def separate_stems(asset_id, stems="both", work_dir=None, backend=None, demucs_r
     if backend is None:
         from engine.gpu_lock import default_backend
 
-        backend = default_backend()
+        try:
+            backend = default_backend()
+        except DemucsNotConfigured:
+            raise
+        except RuntimeError as err:
+            raise GpuUnavailable(
+                "waiting_gpu: GPU lock not configured: {}".format(err)
+            ) from err
     if backend.is_unavailable():
         raise GpuUnavailable("waiting_gpu: GPU host unavailable")
 
@@ -138,8 +143,8 @@ def separate_stems(asset_id, stems="both", work_dir=None, backend=None, demucs_r
 
     from jobqueue.jobs import Job
 
-    index_file = assets_module.registry_path(work_dir)
-    index = assets_module.load_registry(work_dir)
+    index_file = assets_module.registry_path(registry_work_dir)
+    index = assets_module.load_registry(registry_work_dir)
     stem_ids = {}
     for name in wanted:
         produced_path = produced[name]
