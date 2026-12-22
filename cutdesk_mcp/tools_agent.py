@@ -74,6 +74,39 @@ def _diff_versions(args: Job) -> Job:
     return history.diff_versions(store._project_dir(project_id, None), a, b)
 
 
+def _save_recipe(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "save_recipe"))
+    name = str(_require(args, "name", "save_recipe"))
+    params = _require(args, "params", "save_recipe")
+    if not isinstance(params, dict):
+        raise ValueError("save_recipe requires 'params' to be an object")
+    if _dry(args):
+        return _dry_run_result("save_recipe", {"project_id": project_id, "name": name},
+                               "recipe '{}' would be saved from project '{}'".format(name, project_id))
+    from project import recipes, store
+
+    project = store.open_project(project_id)
+    recipe = recipes.save_recipe(project, name, params)
+    return {"result": recipe, "note": "Saved recipe '{}'.".format(name)}
+
+
+def _run_recipe(args: Job) -> Job:
+    name = str(_require(args, "name", "run_recipe"))
+    inputs = args.get("inputs", {})
+    if inputs is None:
+        inputs = {}
+    if not isinstance(inputs, dict):
+        raise ValueError("run_recipe requires 'inputs' to be an object")
+    if _dry(args):
+        return _dry_run_result("run_recipe", {"name": name, "inputs": inputs},
+                               "recipe '{}' would run".format(name))
+    from project import recipes
+
+    result = recipes.run_recipe(name, inputs)
+    return {"result": {"project_id": result["project_id"], "job_id": result["job_id"]},
+            "note": "Ran recipe '{}' as project '{}' (job '{}').".format(name, result["project_id"], result["job_id"])}
+
+
 def _get_changelog(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "get_changelog"))
     from project import history, store
@@ -98,6 +131,11 @@ def register(registry) -> None:
                          ["project_id", "a", "b"]), _diff_versions)
     registry.add("get_changelog", "Return the recorded changelog entries for a project.",
                  _schema({"project_id": {"type": "string"}}, ["project_id"]), _get_changelog)
+    registry.add("save_recipe", "Save a finished project as a parameterised recipe with locked and variable slots.",
+                 _schema({"project_id": {"type": "string"}, "name": {"type": "string"}, "params": {"type": "object"}},
+                         ["project_id", "name", "params"]), _save_recipe, write=True)
+    registry.add("run_recipe", "Create a new project from a saved recipe, bind inputs and queue its render.",
+                 _schema({"name": {"type": "string"}, "inputs": {"type": "object"}}, ["name"]), _run_recipe, write=True)
     _refresh_aggregator_write_tools(registry)
 
 
