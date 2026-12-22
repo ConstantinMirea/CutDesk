@@ -44,11 +44,13 @@ def test_set_volume_is_per_frame():
 
 
 def test_fade_includes_afade_with_duration():
-    result = fade("music", 0.5, 1.5)
+    result = fade("music", 0.5, 1.5, duration=10.0)
     assert "afade" in result
     assert "d=0.5" in result
     assert "t=in" in result and "st=0" in result
-    assert "t=out" in result and "d=1.5" in result
+    # A1968: the fade-out is anchored at clip_len - out_s = 8.5 on the
+    # clip's own clock, not from the end of the concatenated stream.
+    assert "afade=t=out:st=8.5:d=1.5" in result
 
 
 def test_fade_zero_both_is_empty():
@@ -60,9 +62,9 @@ def test_music_bed_defaults():
 
 
 def test_fade_uses_music_bed_defaults_when_unspecified():
-    result = fade("music")
+    result = fade("music", None, None, duration=10.0)
     assert "afade=t=in:st=0:d=0.5" in result
-    assert "afade=t=out:d=1.5" in result
+    assert "afade=t=out:st=8.5" in result
 
 
 def test_envelope_api_is_exposed():
@@ -135,3 +137,45 @@ def test_build_render_plan_stages_envelope_filters(tmp_path, isolated_config):
     assert "eval=frame" in graph
     assert "afade" in graph
     assert "d=0.5" in graph
+    # A1968: the music clip's fade-out is anchored at 5 - 1.5 = 3.5 s.
+    assert "afade=t=out:st=3.5:d=1.5" in graph
+
+
+def test_picture_clip_chain_carries_video_fade(tmp_path, isolated_config):
+    """A1968: a picture clip with fade_out_s carries fade=t=out:st=<len-out>;
+    a clip without fades has no video fade filter."""
+    media = tmp_path / "video.mp4"
+    media.write_bytes(b"fake video bytes")
+    assets = {"v1": {"path": str(media),
+                     "sha256": hashlib.sha256(media.read_bytes()).hexdigest(),
+                     "probe": {"duration": 10.0, "width": 1920, "height": 1080,
+                               "audio_codec": None, "audio_channels": None}}}
+
+    def _clip(clip_id, src_in, src_out, tl_in, **extra):
+        clip = {"clip_id": clip_id, "asset_ref": "v1", "src_in": src_in,
+                "src_out": src_out, "tl_in": tl_in, "tl_out": tl_in + (src_out - src_in)}
+        clip.update(extra)
+        return clip
+
+    faded = _clip("c1", 0.0, 10.0, 0.0, fade_out_s=1.5)
+    plain = _clip("c2", 0.0, 10.0, 10.0)
+    project = {
+        "name": "demo", "preset": "shorts", "version": 1,
+        "tracks": [{"track_id": "v0", "kind": "video", "clips": [faded, plain]}],
+        "overlays": [], "asset_refs": [], "schema_version": 1,
+        "render_settings": {},
+    }
+    argv = compose.build_render_plan(project, get_preset("shorts"), assets,
+                                     engine_config.encoder())
+    graph = argv[argv.index("-filter_complex") + 1]
+    # The faded clip's chain carries fade=t=out:st=8.5:d=1.5 (10 - 1.5).
+    assert "fade=t=out:st=8.5:d=1.5" in graph
+    # The unfaded clip's chain carries no video fade: exactly one video
+    # fade=t=out in the whole graph. Subtract the audio afade=t=out
+    # occurrences (same substring) so the count measures video fades only;
+    # there is no fade=t=in anywhere either.
+    assert graph.count("fade=t=out") - graph.count("afade=t=out") == 1
+    assert "fade=t=in" not in graph
+    # The faded clip's picture chain starts with the video fade filter
+    # (before the fit / normalise suffix, never adjacent to setsar=1).
+    assert '[0:v]fade=t=out:st=8.5:d=1.5' in graph

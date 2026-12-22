@@ -180,7 +180,32 @@ def test_custom_expr_without_transitions_still_validated(two_video_assets):
         two_video_assets, {"type": "custom", "duration": 1.0, "expr": "a;b"})
     with pytest.raises(ValueError):
         build_render_plan(project, _preset(), two_video_assets,
-                          {"prefer": "libx264", "allow_cpu_fallback": True})
+                           {"prefer": "libx264", "allow_cpu_fallback": True})
+
+
+def test_acrossfade_legs_carry_the_clip_envelope(two_video_assets):
+    """A1968: each acrossfade leg is the clip's filtered envelope chain
+    (volume keyframes + clip-anchored afade), never a raw [N:a] label."""
+    left = _plan_clip("c1", "a1", 0.0, 5.0, 0.0, 5.0)
+    left.update({"fade_out_s": 1.5,
+                 "volume_keyframes": [(0.0, -12.0), (2.0, 0.0)]})
+    right = _plan_clip("c2", "a2", 0.0, 5.0, 5.0, 10.0,
+                       transition={"type": "crossfade", "duration": 1.0})
+    project = {
+        "name": "demo", "preset": "shorts", "version": 1,
+        "tracks": [{"track_id": "v0", "kind": "video", "clips": [left, right]}],
+        "overlays": [], "asset_refs": [], "schema_version": 1,
+        "render_settings": {},
+    }
+    argv = build_render_plan(project, _preset(), two_video_assets,
+                             {"prefer": "libx264", "allow_cpu_fallback": True})
+    graph = _graph(argv)
+    assert "acrossfade=d=1" in graph
+    # The envelope applies: keyframes and the clip-anchored afade (5 - 1.5 =
+    # 3.5 s on the left clip's clock) sit on the acrossfade leg, so the
+    # crossed boundary never drops the clips' fades.
+    assert "eval=frame" in graph
+    assert "afade=t=out:st=3.5:d=1.5" in graph
 
 
 def _preset():
