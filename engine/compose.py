@@ -25,6 +25,7 @@ from uuid import uuid4
 from presets.platforms import Preset
 
 from audio.duck import build_duck_filter
+from audio.envelope import fade, set_volume
 from audio.loudness import loudnorm_filter, measure_loudness
 from engine import config as engine_config
 from visual.overlay import (  # noqa: F401 - escape_filter_path re-exported
@@ -861,9 +862,30 @@ def _delayed_labels(entries: list[dict], preset: Preset, prefix: str = "a") -> t
         at_ms = max(0, int(round(float(entry.get("at", 0) or 0) * 1000)))
         delay = "|".join([str(at_ms)] * 2)
         label = f"[{prefix}{position}]"
-        filters = audio_filters(entry.get("clip") or {})
-        if filters:
-            fragments.append(f"[{entry['index']}:a]{','.join(filters)},adelay={delay}{label}")
+        clip = entry.get("clip") or {}
+        filters = audio_filters(clip)
+        # A1932: envelope filters sit between the clip's own audio filters
+        # and adelay, so the keyframe clock runs on the clip's audio and
+        # adelay only positions the result on the timeline.
+        envelope: list[str] = []
+        if clip.get("volume_keyframes"):
+            envelope.append(set_volume("env", clip["volume_keyframes"]))
+        if clip.get("fade_in_s") or clip.get("fade_out_s"):
+            fade_fragment = fade(
+                "env",
+                clip.get("fade_in_s"),
+                clip.get("fade_out_s"),
+            )
+            if fade_fragment:
+                envelope.append(fade_fragment)
+        if filters or envelope:
+            chain = ",".join(filters + envelope)
+            if envelope:
+                # Re-label the envelope chain onto the bus label: the
+                # envelope fragments carry their own [env] output, so
+                # drop that and let adelay emit the bus label.
+                chain = chain.replace("[env]", "")
+            fragments.append(f"[{entry['index']}:a]{chain},adelay={delay}{label}")
         else:
             fragments.append(f"[{entry['index']}:a]adelay={delay}{label}")
         labels.append(label)
