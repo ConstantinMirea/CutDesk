@@ -237,6 +237,31 @@ class TimelineProject:
                         clip["at"] -= delta
         self.edl_version += 1
 
+    def replace_audio(self, track_or_clip, asset_id, align="start"):
+        if align not in ("start", "sync"):
+            raise ValueError("unknown align: {!r} (use 'start' or 'sync')".format(align))
+        if _clip_id_number(track_or_clip) is not None:
+            _, clip = self._find_clip(track_or_clip)
+            if clip is None:
+                raise KeyError(track_or_clip)
+            targets = [clip]
+        else:
+            track = self._find_track(track_or_clip)
+            if track is None:
+                raise KeyError(track_or_clip)
+            targets = list(track["clips"]) if track.get("kind") == "audio" else []
+        if not targets:
+            return
+        video_starts = sorted(
+            c["at"] for t in self.tracks if t.get("kind") == "video" for c in t["clips"]
+        )
+        for clip in targets:
+            if align == "sync":
+                preceding = [s for s in video_starts if s <= clip["at"]]
+                clip["at"] = float(max(preceding)) if preceding else 0.0
+            clip["asset_id"] = asset_id
+        self.edl_version += 1
+
     def replace_clip(self, clip_id, asset_id, new_duration, keep_duration=True, fit=None):
         _, clip = self._find_clip(clip_id)
         if clip is None:
