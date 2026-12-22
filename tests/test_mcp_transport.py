@@ -32,7 +32,7 @@ CORE_MODULES = [
     "jobqueue", "jobqueue.jobs",
     "presets", "presets.platforms",
     "visual", "visual.overlay",
-    "audio", "audio.duck", "audio.loudness",
+    "audio", "audio.duck", "audio.envelope", "audio.loudness",
     "captions", "captions.whisper", "captions.burn",
 ]
 
@@ -50,12 +50,28 @@ def _install_mocks() -> dict:
     mocks["presets"].platforms = mocks["presets.platforms"]
     mocks["visual"].overlay = mocks["visual.overlay"]
     mocks["audio"].duck = mocks["audio.duck"]
+    mocks["audio"].envelope = mocks["audio.envelope"]
     mocks["audio"].loudness = mocks["audio.loudness"]
     mocks["captions"].whisper = mocks["captions.whisper"]
     mocks["captions"].burn = mocks["captions.burn"]
     for name, module in mocks.items():
         sys.modules[name] = module
     return mocks
+
+
+def _install_real_envelope() -> None:
+    """Load the real audio.envelope by file path and rebind both
+    sys.modules and the parent package attribute, so engine/compose.py's
+    ``from audio.envelope import fade, set_volume`` resolves to the real
+    module instead of the MagicMock installed by _install_mocks()."""
+    import importlib.util
+
+    envelope_path = REPO_ROOT / "audio" / "envelope.py"
+    spec = importlib.util.spec_from_file_location("audio.envelope", envelope_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    sys.modules["audio.envelope"] = module
+    sys.modules["audio"].envelope = module
 
 
 _mock_patches: dict = {}
@@ -69,6 +85,7 @@ def setup_module() -> None:
     _sys_modules_before = dict(sys.modules)
     _token_before = os.environ.get("CUTDESK_MCP_TOKEN", _TOKEN_MISSING)
     _mock_patches.update(_install_mocks())
+    _install_real_envelope()
     store = sys.modules["project.store"]
     store.create_project.return_value = {"name": "demo", "preset": "shorts", "version": 1}
     store.open_project.return_value = {"name": "demo", "preset": "shorts", "version": 1}
