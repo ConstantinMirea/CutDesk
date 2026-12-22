@@ -280,8 +280,33 @@ def _transcribe_caption(args: Job) -> Job:
         # Transcripts live under the project dir; use the caller-supplied
         # project_dir (test fixtures) or resolve from the store otherwise.
         _pd = args.get("project_dir")
-        project_dir = Path(_pd) if _pd else store._work_dir(None)  # noqa: SLF001
-        transcript = whisper_module.write_transcript(project_dir, asset_id, words, [])
+        project_dir = Path(_pd) if _pd else store._project_dir(project_id, None)  # noqa: SLF001
+        from captions import transcript as transcript_module
+
+        clips = []
+        asset_version = asset_id
+        try:
+            _project = store.open_project(project_id)
+        except Exception:
+            _project = {}
+        if isinstance(_project, dict):
+            _versions = _project.get("asset_versions")
+            if isinstance(_versions, dict) and asset_id in _versions:
+                asset_version = _versions[asset_id]
+            clips = [
+                {"clip_id": clip.get("clip_id"), "src_in": clip.get("src_in"),
+                 "src_out": clip.get("src_out"), "asset_version": asset_version}
+                for track in _project.get("tracks", [])
+                if str(track.get("kind", "")).lower() == "video"
+                for clip in track.get("clips", [])
+                if clip.get("clip_id") is not None
+            ]
+        transcript = transcript_module.write_project_transcript(
+            project_dir, asset_id, asset_version, words, clips)
+        _transcripts_dir = project_dir / "transcripts"
+        _transcripts_dir.mkdir(parents=True, exist_ok=True)
+        whisper_module.export_srt(words, _transcripts_dir / "{}.srt".format(asset_id))
+        whisper_module.export_vtt(words, _transcripts_dir / "{}.vtt".format(asset_id))
 
         style = burn_module.load_caption_style()
         font_path = str(style.get("font", ""))
@@ -297,9 +322,7 @@ def _transcribe_caption(args: Job) -> Job:
         try:
             project = store.open_project(project_id)
             render_settings = project.setdefault("render_settings", {})
-            render_settings["captions"] = {"transcript": transcript,
-                                           "ass_path": str(ass_path),
-                                           "style": style}
+            render_settings["captions"] = transcript_module.canonical_transcript_path(project_dir)
             render_settings["ass_path"] = str(ass_path)
             store.save_project(project)
         except Exception:

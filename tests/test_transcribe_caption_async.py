@@ -44,6 +44,11 @@ def env(tmp_path):
     mocks["jobqueue"].jobs = mocks["jobqueue.jobs"]
     mocks["captions"].whisper = mocks["captions.whisper"]
     mocks["captions"].burn = mocks["captions.burn"]
+    # captions.transcript stays real: the canonical write helper runs for real.
+    import captions.transcript as _real_transcript
+
+    mocks["captions"].transcript = _real_transcript
+    mocks["captions.transcript"] = _real_transcript
 
     whisper = mocks["captions.whisper"]
     whisper.resolve_whisper_config.return_value = {"model_name": "medium", "device": "cuda"}
@@ -52,10 +57,13 @@ def env(tmp_path):
         {"text": "world", "start": 0.5, "end": 1.0},
     ]
     whisper.transcribe.return_value = words
-    whisper.write_transcript.return_value = str(tmp_path / "transcript.json")
+    # The write path now uses captions.transcript.write_project_transcript
+    # (real module); only export_srt/export_vtt are stubbed via the mock's
+    # defaults, which accept any path.
 
     store = mocks["project.store"]
-    store.open_project.return_value = {"name": "demo", "preset": "shorts", "version": 1}
+    store.open_project.return_value = {"name": "demo", "preset": "shorts", "version": 1,
+                                       "tracks": []}
 
     burn = mocks["captions.burn"]
     burn.load_caption_style.return_value = {"text": "CAPTION", "font": ""}
@@ -101,7 +109,10 @@ def _run_handler_with_real_store(tmp_path, monkeypatch, whisper_config):
     whisper_mock = mock.MagicMock(name="captions.whisper")
     whisper_mock.resolve_whisper_config.return_value = whisper_config
     whisper_mock.transcribe.return_value = [{"text": "hello", "start": 0.0, "end": 0.5}]
-    whisper_mock.write_transcript.return_value = str(tmp_path / "transcript.json")
+    # captions.transcript is the real module in this helper; the captions
+    # parent mock must expose it so the write path finds it.
+    import captions.transcript as real_transcript_module
+
     burn_mock = mock.MagicMock(name="captions.burn")
     burn_mock.load_caption_style.return_value = {"text": "CAPTION", "font": ""}
     assets_mock = mock.MagicMock(name="project.assets")
@@ -118,6 +129,7 @@ def _run_handler_with_real_store(tmp_path, monkeypatch, whisper_config):
     captions_parent = mock.MagicMock(name="captions")
     captions_parent.whisper = whisper_mock
     captions_parent.burn = burn_mock
+    captions_parent.transcript = real_transcript_module
     jobqueue_parent = mock.MagicMock(name="jobqueue")
     jobqueue_parent.jobs = jobs_mock
     project_parent = mock.MagicMock(name="project")
@@ -127,6 +139,7 @@ def _run_handler_with_real_store(tmp_path, monkeypatch, whisper_config):
         "captions": captions_parent,
         "captions.whisper": whisper_mock,
         "captions.burn": burn_mock,
+        "captions.transcript": real_transcript_module,
         "jobqueue": jobqueue_parent,
         "jobqueue.jobs": jobs_mock,
         "project": project_parent,
@@ -148,8 +161,17 @@ def test_cpu_whisper_config_submits_without_gpu_lease(tmp_path, monkeypatch):
     )
     assert captured["kwargs"]["needs_gpu"] is False
     reopened = real_store.open_project("demo", work_dir=str(tmp_path))
-    assert reopened["render_settings"]["ass_path"] == reopened["render_settings"]["captions"]["ass_path"]
     assert reopened["render_settings"]["ass_path"].endswith(".ass")
+    # render_settings["captions"] is the real stored file path (a string),
+    # written by the canonical write helper.
+    captions_value = reopened["render_settings"]["captions"]
+    assert isinstance(captions_value, (str, Path))
+    captions_path = Path(captions_value)
+    assert captions_path.name == "transcript.json"
+    assert captions_path.is_file()
+    stored = json.loads(captions_path.read_text(encoding="utf-8"))
+    assert stored["words"][0]["id"] == "w-0001"
+    assert stored["words"][0]["text"] == "hello"
 
 
 def test_gpu_whisper_config_requests_gpu_lease(env):
@@ -251,7 +273,11 @@ def test_job_body_transcribes_resolved_media_not_project_id(env):
     assert whisper.transcribe.call_args[0][0] == env.media_path
     # The project id is never passed to the transcriber.
     assert all("demo" not in str(call) for call in whisper.transcribe.call_args_list)
-    assert whisper.write_transcript.call_count == 1
+    # The canonical write helper wrote transcript.json (real module); the
+    # .srt/.vtt side outputs went through the stubbed whisper exports.
+    assert (env.tmp_path / "transcript.json").is_file()
+    whisper.export_srt.assert_called_once()
+    whisper.export_vtt.assert_called_once()
 
 
 def test_submit_refusal_returns_queued_result_with_error(env):

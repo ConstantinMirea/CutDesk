@@ -27,7 +27,7 @@ def _load_project_and_transcript(project_id, tool):
         project = store.open_project(project_id)
     except FileNotFoundError as error:
         raise ValueError("{}: project '{}' not found; create it first with create_project".format(tool, project_id)) from error
-    transcript_path = store._project_dir(project_id, None) / "transcript.json"
+    transcript_path = transcript_module.canonical_transcript_path(store._project_dir(project_id, None))
     if not transcript_path.is_file():
         raise ValueError(
             "{}: no transcript.json for project '{}'; run transcribe_caption first".format(tool, project_id))
@@ -53,7 +53,7 @@ def _run_edit(project_id, store, transcript_module, project, transcript, delete,
             "{} would delete {} word(s); kept text: {!r}".format(tool, len(result["ops"]), result["kept_text"]))
     saved = store.save_project(result["project"])
     transcript_module.save_transcript(
-        transcript, store._project_dir(project_id, None) / "transcript.json")
+        transcript, transcript_module.canonical_transcript_path(store._project_dir(project_id, None)))
     return {"result": {"ops": result["ops"], "kept_text": result["kept_text"],
                        "removed_text": result["removed_text"],
                        "captions": result["captions"], "version": saved["version"]},
