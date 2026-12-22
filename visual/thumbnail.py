@@ -10,7 +10,6 @@ drawtext title, running ffmpeg through ``engine.probe.run_command``.
 from __future__ import annotations
 
 import subprocess
-import tempfile
 from pathlib import Path
 
 import engine.probe
@@ -26,7 +25,9 @@ _DEFAULT_FONT = Path("C:/Windows/Fonts/arial.ttf")
 def _resolve_work_dir(work_dir=None):
     if work_dir is not None:
         return Path(work_dir)
-    return Path(tempfile.mkdtemp())
+    from engine import config
+
+    return Path(config.work_dir())
 
 
 def _read_ppm_rgb24(data):

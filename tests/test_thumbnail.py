@@ -162,3 +162,57 @@ def test_mcp_tools_registered_and_compose_dry_run(monkeypatch):
 def test_escape_drawtext_text_covers_metacharacters():
     assert thumbnail._escape_drawtext_text(r"C:\Cut: Desk's 100%") == \
         r"'C\:\\Cut\: Desk'\''s 100%%'"
+
+
+def _import_via_handlers(tmp_path, monkeypatch):
+    """Set CUTDESK_WORK_DIR to *tmp_path* and import a real clip via TOOLS."""
+    import engine.config
+    import cutdesk_mcp.tools
+
+    monkeypatch.setenv("CUTDESK_WORK_DIR", str(tmp_path))
+    engine.config.reload()
+    clip = tmp_path / "source.mp4"
+    _make_video(clip)
+    _import_handler = cutdesk_mcp.tools.TOOLS["import_asset"][1]
+    imported = _import_handler({"path": str(clip)})
+    return imported["result"]["asset_id"]
+
+
+def test_live_handlers_resolve_registered_asset_without_work_dir(tmp_path, monkeypatch):
+    import engine.config
+    import cutdesk_mcp.tools
+
+    try:
+        asset_id = _import_via_handlers(tmp_path, monkeypatch)
+        pick_handler = cutdesk_mcp.tools.TOOLS["pick_thumbnails"][1]
+        pick = pick_handler({"asset_id": asset_id, "n": 1})
+        assert pick["result"]["candidates"]
+        compose_handler = cutdesk_mcp.tools.TOOLS["compose_thumbnail"][1]
+        composed = compose_handler({"asset_id": asset_id, "title": "Launch Day",
+                                    "time": 0.0})
+        outputs = composed["result"]["outputs"]
+        assert len(outputs) == 2
+        for output in outputs:
+            path = Path(output)
+            assert path.is_file()
+            assert path.parent == tmp_path / "thumbnails"
+    finally:
+        monkeypatch.delenv("CUTDESK_WORK_DIR", raising=False)
+        engine.config.reload()
+
+
+def test_explicit_work_dir_still_selects_that_registry(tmp_path, monkeypatch):
+    import engine.config
+
+    try:
+        asset_id = _import_via_handlers(tmp_path, monkeypatch)
+        empty = tmp_path / "empty"
+        with pytest.raises(ValueError) as exc:
+            thumbnail.pick_thumbnails(asset_id, n=1, work_dir=str(empty))
+        message = str(exc.value)
+        assert "unknown asset_id" in message
+        assert str(empty / "assets" / "index.json") in message
+    finally:
+        monkeypatch.delenv("CUTDESK_WORK_DIR", raising=False)
+        engine.config.reload()
+
