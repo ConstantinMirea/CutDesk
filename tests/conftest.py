@@ -46,7 +46,7 @@ _GUARDED_NAMES = (
     "timeline", "timeline.edits",
     "engine.probe", "engine.ffmpeg",
     "jobqueue", "jobqueue.jobs",
-    "audio", "audio.duck", "audio.loudness",
+    "audio", "audio.duck", "audio.envelope", "audio.loudness",
     "captions", "captions.whisper", "captions.burn",
 )
 
@@ -222,7 +222,7 @@ def _capture_genuine() -> None:
                  "timeline", "timeline.edits",
                  "engine.probe", "engine.ffmpeg",
                  "jobqueue", "jobqueue.jobs",
-                 "audio", "audio.duck", "audio.loudness",
+                 "audio", "audio.duck", "audio.envelope", "audio.loudness",
                  "captions", "captions.whisper", "captions.burn"):
         module = sys.modules.get(name)
         if _is_real(module) and name not in _GENUINE:
@@ -315,6 +315,7 @@ def reset_cached_state():
         config_module.LOCAL_CONFIG_PATH = REPO_ROOT / "config.local.toml"
         config_module.reload()
     _unify_engine_config()
+    _unify_jobqueue_jobs()
     _reset_probe_version_caches()
 
 
@@ -384,7 +385,7 @@ def _rebind_parent_attributes() -> None:
             ("jobqueue", ("jobs",)),
             ("presets", ("platforms",)),
             ("visual", ("overlay",)),
-            ("audio", ("duck", "loudness")),
+            ("audio", ("duck", "loudness", "envelope")),
             ("captions", ("whisper", "burn"))):
         parent_module = sys.modules.get(parent)
         if parent_module is None or not _is_real(parent_module):
@@ -418,6 +419,7 @@ def _purge_mock_stands() -> None:
             genuine = _GENUINE.get(name)
             if genuine is not None:
                 sys.modules[name] = genuine
+    _unify_jobqueue_jobs()
     _rebind_parent_attributes()
 
 
@@ -436,6 +438,63 @@ def _file_installs_its_own_mocks(path: str) -> bool:
     except OSError:
         return False
     return "def setup_module" in text
+
+
+def _unify_jobqueue_jobs() -> None:
+    """Point every holder of jobqueue.jobs at the genuine module.
+
+    jobqueue.jobs keeps its queue in module-global state (_jobs / _pending),
+    so two distinct module objects for jobqueue/jobs.py see different queues:
+    tests/test_mcp_server.py's teardown clears sys.modules and restores a
+    pre-setup snapshot, then engine/export.py / engine/preview.py
+    ``_load_jobs_module`` can load a fresh copy by file path while web.app
+    still holds the older object (or vice versa). jobs.submit() then writes
+    to one copy and the /ui/api/jobs handler's jobs.list_jobs() reads the
+    other, so test_web_app.test_jobs_endpoint_lists_queue loses the job.
+    Rebinding by source file (the genuine jobqueue/jobs.py, like the
+    engine.config unification above) restores one shared queue. MagicMock
+    stand-ins and non-module attributes are left untouched.
+    """
+    target = _GENUINE.get("jobqueue.jobs")
+    if target is None or isinstance(target, unittest.mock.MagicMock):
+        return
+    if isinstance(sys.modules.get("jobqueue.jobs"), unittest.mock.MagicMock):
+        return
+    if not _same_file(getattr(target, "__file__", None),
+                      str(REPO_ROOT / "jobqueue" / "jobs.py")):
+        return
+    for name, candidate in list(sys.modules.items()):
+        if isinstance(candidate, unittest.mock.MagicMock):
+            continue
+        if candidate is not target and isinstance(candidate, type(sys)):
+            path = getattr(candidate, "__file__", None)
+            if path and _same_file(path, str(REPO_ROOT / "jobqueue" / "jobs.py")):
+                sys.modules[name] = target
+    for name, module in list(sys.modules.items()):
+        if module is None or isinstance(module, unittest.mock.MagicMock):
+            continue
+        namespace = getattr(module, "__dict__", None)
+        if not isinstance(namespace, dict) or "jobs" not in namespace:
+            continue
+        candidate = namespace["jobs"]
+        if (candidate is not target and isinstance(candidate, type(sys))
+                and getattr(candidate, "__file__", None)
+                and _same_file(candidate.__file__, str(REPO_ROOT / "jobqueue" / "jobs.py"))):
+            try:
+                namespace["jobs"] = target
+            except Exception:
+                pass
+    sys.modules["jobqueue.jobs"] = target
+    package = sys.modules.get("jobqueue")
+    if package is not None and not isinstance(package, unittest.mock.MagicMock):
+        current = getattr(package, "jobs", None)
+        if (current is not target and isinstance(current, type(sys))
+                and getattr(current, "__file__", None)
+                and _same_file(current.__file__, str(REPO_ROOT / "jobqueue" / "jobs.py"))):
+            try:
+                package.jobs = target
+            except Exception:
+                pass
 
 
 def _restore_sys_modules(snapshot: dict, pre_absent: tuple = ()) -> None:
@@ -482,6 +541,7 @@ def _restore_sys_modules(snapshot: dict, pre_absent: tuple = ()) -> None:
     # present in sys.modules right now: a session that never imported
     # engine.compose (e.g. the TESTCMD files) must not raise KeyError here.
     _rebind_parent_attributes()
+    _unify_jobqueue_jobs()
 
 
 @pytest.fixture(autouse=True)
@@ -516,6 +576,7 @@ def _module_state_isolation(request):
     # CONFIG_PATH / LOCAL_CONFIG_PATH win everywhere at once.
     _capture_genuine()
     _unify_engine_config()
+    _unify_jobqueue_jobs()
     _reset_probe_version_caches()
     # Snapshot the sys.modules entries present before this test. A
     # MagicMock stand-in recorded here is a session mock install
@@ -540,6 +601,7 @@ def _module_state_isolation(request):
     # re-points every holder (including test-module bindings) at genuine.
     _restore_sys_modules(snapshot, tuple(pre_absent))
     _unify_engine_config()
+    _unify_jobqueue_jobs()
     _reset_probe_version_caches()
     # Point the cached config at the repo's real config files so no test ever
     # observes a tmp CONFIG_PATH / LOCAL_CONFIG_PATH from an earlier file.
