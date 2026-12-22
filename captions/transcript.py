@@ -68,6 +68,8 @@ def build_transcript(asset_ref, asset_version, words, clips, lang="en"):
             "probability": float(word.get("probability", 1.0)),
             "sentence_id": current_sentence["id"],
         }
+        if "speaker" in word:
+            built["speaker"] = word["speaker"]
         built_words.append(built)
         current_sentence["word_ids"].append(word_id)
         prev_word = built
