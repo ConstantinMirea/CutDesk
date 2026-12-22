@@ -19,10 +19,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from conftest import session_bearer_token
+
 from fastapi.testclient import TestClient
 
-TEST_BEARER = "test-bearer-value-a1764"
-AUTH_HEADER = {"Authorization": "Bearer " + TEST_BEARER}
 
 CORE_MODULES = [
     "project", "project.store", "project.model", "project.assets",
@@ -44,7 +44,11 @@ EXPECTED_URIS = [
     "cutdesk://brand-kit",
 ]
 
-MACHINE_NAMES = ("MATISSE", "DARKLORD", "HUGO2", "DGX", "KK")
+MACHINE_NAMES = ("host-a", "host-b", "host-c", "host-d", "host-e")
+
+
+def _auth_header():
+    return {"Authorization": "Bearer " + os.environ["CUTDESK_MCP_TOKEN"]}
 
 
 def _install_mocks() -> dict:
@@ -122,8 +126,9 @@ def setup_module() -> None:
     whisper.transcribe.return_value = []
     sys.modules["captions.burn"].load_caption_style.return_value = {"text": "CAPTION"}
     sys.modules["captions.burn"].build_burn_filter_graph.return_value = "filter"
-    os.environ["CUTDESK_MCP_TOKEN"] = TEST_BEARER
+    os.environ["CUTDESK_MCP_TOKEN"] = session_bearer_token()
     import cutdesk_mcp.server as server_module  # noqa: F401
+    server_module.app = server_module.create_app()
     import cutdesk_mcp.tools as tools_module  # noqa: F401
     try:
         tools_module._TIMELINES.clear()
@@ -158,7 +163,7 @@ def _rpc(method, request_id=1, params=None):
 
 def _post(method, params=None, headers=None):
     return _client().post("/mcp", json=_rpc(method, params=params),
-                          headers=AUTH_HEADER if headers is None else headers)
+                          headers=_auth_header() if headers is None else headers)
 
 
 def _read(uri):
