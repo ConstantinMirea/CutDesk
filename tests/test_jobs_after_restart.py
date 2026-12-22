@@ -120,6 +120,7 @@ def test_recover_loads_done_and_marks_running_interrupted(monkeypatch, tmp_path)
     running = jobs.get_job("run2")
     assert running is not None
     assert running.status == "failed"
+    assert running.retryable is True
     assert running.error == "interrupted by restart"
     assert running.retryable is True
 
@@ -146,15 +147,18 @@ def test_recover_requeues_registered_queued_job_runs_to_completion(monkeypatch, 
     assert job.output_path == "C:/requeued.mp4"
 
 
-def test_recover_marks_running_waiting_gpu_and_unregistered_queued_failed(monkeypatch, tmp_path):
+def test_recover_marks_running_and_waiting_gpu_failed_and_unregistered_queued_stays_queued(monkeypatch, tmp_path):
     jobs = _load_jobs(monkeypatch, tmp_path)
     _write_record(tmp_path, _record("run3", status="running"))
     _write_record(tmp_path, _record("wait3", status="waiting_gpu"))
     _write_record(tmp_path, _record("q3", status="queued", kind="missing-kind"))
     jobs.recover()
-    for job_id in ("run3", "wait3", "q3"):
+    for job_id in ("run3", "wait3"):
         job = jobs.get_job(job_id)
         assert job is not None
         assert job.status == "failed"
         assert job.error == "interrupted by restart"
         assert job.retryable is True
+    job = jobs.get_job("q3")
+    assert job is not None
+    assert job.status == "queued"
