@@ -92,9 +92,24 @@ class _OllamaProvider:
             "Next caption: {!r}. Caption: {!r}. Reply with only the translation.".format(
                 target_lang, previous or "", next or "", text)
         )
-        payload = json.dumps({"model": "llama3.1", "prompt": prompt, "stream": False}).encode("utf-8")
+        from engine import config as engine_config
+
+        config = engine_config.get_config()
+        table = config.get("translate") if isinstance(config, dict) else None
+        model = table.get("model") if isinstance(table, dict) else None
+        if model is None or not str(model).strip():
+            raise ValueError("not configured: translate.model")
+        base_url = table.get("url") if isinstance(table, dict) else None
+        if base_url is None or not str(base_url).strip():
+            raise ValueError("not configured: translate.url")
+        base_url = str(base_url).strip().rstrip("/")
+        if base_url.endswith("/api/generate"):
+            url = base_url
+        else:
+            url = base_url + "/api/generate"
+        payload = json.dumps({"model": str(model).strip(), "prompt": prompt, "stream": False}).encode("utf-8")
         request = urllib.request.Request(
-            "http://localhost:11434/api/generate", data=payload,
+            url, data=payload,
             headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
