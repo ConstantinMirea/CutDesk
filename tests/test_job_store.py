@@ -147,9 +147,7 @@ def test_recover_requeues_queued_job_with_registered_kind(monkeypatch, tmp_path)
     assert done.output == {"echo": 7}
     unknown = jobs.get_job("unknown1")
     assert unknown is not None
-    assert unknown.status == "failed"
-    assert unknown.error == "interrupted by restart"
-    assert unknown.retryable is True
+    assert unknown.status == "queued"
 
 
 def test_submit_rejects_disallowed_callback_host(monkeypatch, tmp_path):

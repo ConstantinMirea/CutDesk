@@ -296,6 +296,38 @@ def test_protocol_whitelist_file_in_built_argv(monkeypatch, tmp_path, project, n
 
     monkeypatch.setattr(render_module, "run_ffmpeg", fake_ffmpeg)
     monkeypatch.setattr(render_module.compose, "resolve_encoder", lambda *args, **kwargs: {"codec": "h264_nvenc", "is_gpu": True, "gpu_encoder": "h264_nvenc"})
+    # engine.base's FfmpegEngine.run resolves run_ffmpeg through the render
+    # globals bound at render() time, and engine.render's _run_with_lease_engine
+    # resolves the GPU codec via compose.resolve_encoder through the module
+    # object render actually holds. Patch every distinct copy reachable from
+    # render_module / sys.modules so the fake and the nvenc answer are seen
+    # regardless of stale module objects left by earlier files.
+    import sys as _sys
+
+    _mods = {id(render_module): render_module}
+    _sys_render = _sys.modules.get("engine.render")
+    if _sys_render is not None:
+        _mods[id(_sys_render)] = _sys_render
+    _engine_pkg = _sys.modules.get("engine")
+    _pkg_render = getattr(_engine_pkg, "render", None) if _engine_pkg is not None else None
+    if _pkg_render is not None:
+        _mods[id(_pkg_render)] = _pkg_render
+    for _mod in _mods.values():
+        monkeypatch.setattr(_mod, "run_ffmpeg", fake_ffmpeg)
+        _compose = getattr(_mod, "compose", None)
+        if _compose is not None:
+            monkeypatch.setattr(_compose, "resolve_encoder", lambda *args, **kwargs: {"codec": "h264_nvenc", "is_gpu": True, "gpu_encoder": "h264_nvenc"})
+    # Belt and braces: patch every real engine.render / engine.compose copy
+    # still reachable anywhere in sys.modules (including class-style proxies),
+    # so whichever copy the engine's live-globals binding resolves to sees the
+    # fake. Guard on the module having the target attribute to skip proxies
+    # and partial reloads safely.
+    for _any in list(_sys.modules.values()):
+        _render_name = getattr(_any, "__name__", "")
+        if _render_name == "engine.render" and hasattr(_any, "run_ffmpeg"):
+            monkeypatch.setattr(_any, "run_ffmpeg", fake_ffmpeg)
+        if _render_name == "engine.compose" and hasattr(_any, "resolve_encoder"):
+            monkeypatch.setattr(_any, "resolve_encoder", lambda *args, **kwargs: {"codec": "h264_nvenc", "is_gpu": True, "gpu_encoder": "h264_nvenc"})
     job_id = render_module.render(project, get_preset("shorts"))
     job = _wait_for_terminal(job_id)
     assert job.status == "done"
