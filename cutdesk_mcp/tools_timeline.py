@@ -46,6 +46,41 @@ def _require_registered_asset(asset_id: str) -> None:
         ) from None
 
 
+_NAMED_TRACK_KINDS = frozenset({"video", "audio", "overlay", "voice", "music"})
+_AUDIO_EXTENSIONS = frozenset({".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma"})
+
+
+def _asset_kind(asset_id: str) -> str:
+    """Kind for a track created for an asset: audio only for audio assets."""
+    from project import assets
+    from pathlib import Path
+
+    if len(asset_id) == 64 and all(char in "0123456789abcdefABCDEF" for char in asset_id):
+        try:
+            probe = assets.get_asset_info(asset_id).get("probe", {})
+        except Exception:
+            return "video"
+        if not isinstance(probe, dict):
+            return "video"
+        if probe.get("video_codec") or probe.get("width") or probe.get("height"):
+            return "video"
+        if probe.get("audio_codec") or (isinstance(probe.get("audio_channels"), int)
+                                       and probe["audio_channels"] > 0):
+            return "audio"
+        return "video"
+    suffix = Path(str(asset_id)).suffix.lower()
+    if suffix in _AUDIO_EXTENSIONS:
+        return "audio"
+    return "video"
+
+
+def _new_track_kind(track: str, asset_id: str) -> str:
+    lowered = track.lower()
+    if lowered in _NAMED_TRACK_KINDS:
+        return lowered
+    return _asset_kind(asset_id)
+
+
 def _add_clip(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "add_clip"))
     track = str(_require(args, "track", "add_clip"))
@@ -65,7 +100,7 @@ def _add_clip(args: Job) -> Job:
     project = store.open_project(project_id)
     timeline = TimelineProject.from_project(project)
     if timeline._find_track(track) is None:
-        timeline.add_track(track, track)
+        timeline.add_track(track, _new_track_kind(track, asset_id))
     clip_id = timeline.add_clip(track, asset_id, in_point, out_point, at)
     store.save_project(timeline.to_project(project))
     return {"result": {"clip_id": clip_id, "project_id": project_id, "track": track, "asset_id": asset_id},
