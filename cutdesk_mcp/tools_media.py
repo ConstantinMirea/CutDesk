@@ -254,11 +254,11 @@ def _transcribe_caption(args: Job) -> Job:
     if _dry(args):
         return _dry_run_result("transcribe_caption", {"project_id": project_id},
                                "captions would be transcribed with word-level timestamps, then burned in")
-    # A1778: resolve a real media file path (first voice or video clip with an
+    # A1778: resolve a real media file path (first voice, video or audio clip with an
     # audio stream), never pass the project id. Errors name what to fix.
     try:
         path = assets.resolve_project_media(project_id, asset_id=args.get("asset_id"),
-                                            track_kinds=("voice", "video"), require_audio=True)
+                                            track_kinds=("voice", "video", "audio"), require_audio=True)
     except ValueError as error:
         return {"result": {"error": str(error)},
                 "note": "No audio stream in asset '{}'; add a voice or video clip with audio".format(project_id)}
@@ -297,7 +297,7 @@ def _transcribe_caption(args: Job) -> Job:
                 {"clip_id": clip.get("clip_id"), "src_in": clip.get("src_in"),
                  "src_out": clip.get("src_out"), "asset_version": asset_version}
                 for track in _project.get("tracks", [])
-                if str(track.get("kind", "")).lower() == "video"
+                if str(track.get("kind", "")).lower() in ("video", "audio")
                 for clip in track.get("clips", [])
                 if clip.get("clip_id") is not None
             ]
