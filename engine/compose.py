@@ -466,6 +466,32 @@ def _stage_captions(ctx: dict[str, Any]) -> None:
         ctx["caption_filter"] = f"ass={quote_filter_path(str(caption_path))}"
 
 
+def _stage_text(ctx: dict[str, Any]) -> None:
+    """Build ASS text overlays and progress-bar drawboxes from render_settings."""
+    from visual.text import build_ass_script, progress_bar
+
+    project: dict = ctx["project"]
+    preset = ctx["preset"]
+    settings = (project.get("render_settings") or {}).get("text") or []
+    if not isinstance(settings, list):
+        return
+    ass_items = [item for item in settings if isinstance(item, dict) and item.get("kind") in ("lower_third", "animated_text")]
+    progress_items = [item for item in settings if isinstance(item, dict) and item.get("kind") == "progress_bar"]
+    if ass_items:
+        work_dir = Path(project.get("work_dir") or engine_config.work_dir())
+        text_dir = work_dir / "text"
+        text_dir.mkdir(parents=True, exist_ok=True)
+        path = text_dir / "overlays.ass"
+        path.write_text(build_ass_script(ass_items, width=preset.width, height=preset.height), encoding="utf-8")
+        ctx["text_filter"] = "ass=" + quote_filter_path(str(path))
+    if progress_items:
+        ctx["progress_filters"] = [
+            progress_bar(item.get("color", "#ffffff"), item.get("height", 8), item.get("position", "bottom"),
+                         item.get("duration", 10.0), preset.width, preset.height)
+            for item in progress_items
+        ]
+
+
 def _stage_loudnorm(ctx: dict[str, Any]) -> None:
     """The two-pass loudnorm filter is assembled in build_render_plan after
     pass 1 measures the mixed audio (ctx['measured'] carries the measurement)."""
@@ -894,6 +920,12 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     if ctx.get("caption_filter"):
         graph.append(f"[{chain_in}]{ctx['caption_filter']}[_cap]")
         chain_in = "_cap"
+    if ctx.get("text_filter"):
+        graph.append(f"[{chain_in}]{ctx['text_filter']}[_text]")
+        chain_in = "_text"
+    if ctx.get("progress_filters"):
+        graph.append(f"[{chain_in}]{','.join(ctx['progress_filters'])}[_progress]")
+        chain_in = "_progress"
     graph.append(f"[{chain_in}]null[_videoout]")
 
     # Audio: every speech entry and every music entry is delayed (adelay) to its
@@ -1228,6 +1260,7 @@ register_stage({"name": "layout", "apply": _stage_layout})
 register_stage({"name": "transitions", "apply": _stage_transitions})
 register_stage({"name": "logo", "apply": _stage_logo})
 register_stage({"name": "captions", "apply": _stage_captions})
+register_stage({"name": "text", "apply": _stage_text})
 register_stage({"name": "loudnorm", "apply": _stage_loudnorm})
 register_stage({"name": "reframe", "apply": _stage_reframe})
 register_stage({"name": "cleanup", "apply": _stage_cleanup})
