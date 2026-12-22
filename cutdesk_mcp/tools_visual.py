@@ -162,6 +162,129 @@ def _list_templates(args: Job) -> Job:
     }
 
 
+def _ken_burns(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "ken_burns"))
+    clip_id = str(_require(args, "clip_id", "ken_burns"))
+    start_rect = _require(args, "start_rect", "ken_burns")
+    end_rect = _require(args, "end_rect", "ken_burns")
+    ease = str(args.get("ease", "linear"))
+    if ease not in ("linear", "in", "out", "in-out"):
+        raise ValueError("ease must be one of linear, in, out, in-out")
+    from project import store
+
+    if _dry(args):
+        return _dry_run_result(
+            "ken_burns",
+            {"project_id": project_id, "clip_id": clip_id, "start_rect": start_rect, "end_rect": end_rect, "ease": ease},
+            "Ken Burns would be set for clip '{}' in project '{}' with ease {}".format(clip_id, project_id, ease),
+        )
+    project = store.open_project(project_id)
+    clip = None
+    for track in project.get("tracks", []):
+        for candidate in track.get("clips", []):
+            if candidate.get("clip_id") == clip_id:
+                clip = candidate
+                break
+        if clip is not None:
+            break
+    if clip is None:
+        raise ValueError("unknown clip_id: " + clip_id)
+    if clip.get("still") is not True:
+        raise ValueError("clip '" + clip_id + "' is not a still clip")
+    settings = {"clip_id": clip_id, "asset_ref": clip.get("asset_ref", ""), "start_rect": dict(start_rect), "end_rect": dict(end_rect), "ease": ease}
+    project.setdefault("render_settings", {})["ken_burns"] = settings
+    store.save_project(project)
+    return {"result": {"project_id": project_id, "ken_burns": settings}, "note": "Ken Burns set for clip '{}' in project '{}' with ease {}.".format(clip_id, project_id, ease)}
+
+
+def _cleanup(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "cleanup"))
+    stabilise = args.get("stabilise")
+    denoise = args.get("denoise")
+    sharpen = args.get("sharpen")
+    from project import store
+
+    if _dry(args):
+        return _dry_run_result(
+            "cleanup",
+            {"project_id": project_id, "stabilise": stabilise, "denoise": denoise, "sharpen": sharpen},
+            "cleanup would be set for project '{}' (stabilise {}, denoise {}, sharpen {})".format(project_id, stabilise, denoise, sharpen),
+        )
+    settings = {}
+    if stabilise:
+        if isinstance(stabilise, dict):
+            settings["stabilise"] = stabilise
+        else:
+            settings["stabilise"] = {"width": 1920, "height": 1080}
+    if denoise:
+        if denoise not in ("light", "medium", "strong"):
+            raise ValueError("level must be one of light, medium, strong")
+        settings["denoise"] = denoise
+    if sharpen:
+        if sharpen not in ("light", "medium", "strong"):
+            raise ValueError("strength must be one of light, medium, strong")
+        settings["sharpen"] = sharpen
+    if not settings:
+        raise ValueError("cleanup needs at least one of stabilise, denoise, sharpen")
+    project = store.open_project(project_id)
+    project.setdefault("render_settings", {})["cleanup"] = settings
+    store.save_project(project)
+    return {"result": {"project_id": project_id, "cleanup": settings}, "note": "Cleanup settings saved for project '{}': {}.".format(project_id, settings)}
+
+
+def _lower_third(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "lower_third"))
+    name = str(_require(args, "name", "lower_third"))
+    title = str(_require(args, "title", "lower_third"))
+    start = _require(args, "in", "lower_third")
+    end = _require(args, "out", "lower_third")
+    from project import store
+
+    if _dry(args):
+        return _dry_run_result(
+            "lower_third",
+            {"project_id": project_id, "name": name, "title": title, "in": start, "out": end},
+            "lower third '{}' would be added to project '{}' from {} to {}".format(name, project_id, start, end),
+        )
+    if float(end) <= float(start):
+        raise ValueError("lower_third 'out' must be greater than 'in'")
+    item = {"kind": "lower_third", "name": name, "title": title, "in": float(start), "out": float(end)}
+    project = store.open_project(project_id)
+    render_settings = project.setdefault("render_settings", {})
+    items = render_settings.get("text")
+    if not isinstance(items, list):
+        items = []
+        render_settings["text"] = items
+    items.append(item)
+    store.save_project(project)
+    return {"result": {"project_id": project_id, "text": item}, "note": "Lower third '{}' added to project '{}' from {} to {}.".format(name, project_id, float(start), float(end))}
+
+
+def _picture_in_picture(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "picture_in_picture"))
+    position = str(args.get("position", "top-right"))
+    scale = args.get("scale", 0.3)
+    border = args.get("border", 0)
+    radius = args.get("radius", 0)
+    from project import store
+
+    if _dry(args):
+        return _dry_run_result(
+            "picture_in_picture",
+            {"project_id": project_id, "position": position, "scale": scale, "border": border, "radius": radius},
+            "picture-in-picture would be set for project '{}' at {} with scale {}".format(project_id, position, scale),
+        )
+    if position not in ("top-right", "top-left", "bottom-right", "bottom-left", "center"):
+        raise ValueError("unknown pip position: " + repr(position))
+    if not (0 < float(scale) <= 1):
+        raise ValueError("scale must satisfy 0 < scale <= 1, got " + repr(scale))
+    settings = {"mode": "pip", "position": position, "scale": float(scale), "border": int(border), "radius": int(radius)}
+    project = store.open_project(project_id)
+    project.setdefault("render_settings", {})["layout"] = settings
+    store.save_project(project)
+    return {"result": {"project_id": project_id, "layout": settings}, "note": "Picture-in-picture layout saved for project '{}' at {} with scale {}.".format(project_id, position, float(scale))}
+
+
 def register(registry) -> None:
     """Register the 6 visual tools on *registry*."""
     registry.add(
@@ -238,4 +361,67 @@ def register(registry) -> None:
         "List the available template manifest names under [resources] template_dirs.",
         _schema({}, []),
         _list_templates,
+    )
+    registry.add(
+        "ken_burns",
+        "Set a Ken Burns pan/zoom on a still clip in a project.",
+        _schema(
+            {
+                "project_id": {"type": "string"},
+                "clip_id": {"type": "string"},
+                "start_rect": {"type": "object", "description": "Start rectangle with x, y, w, h."},
+                "end_rect": {"type": "object", "description": "End rectangle with x, y, w, h."},
+                "ease": {"type": "string", "enum": ["linear", "in", "out", "in-out"], "default": "linear"},
+            },
+            ["project_id", "clip_id", "start_rect", "end_rect"],
+        ),
+        _ken_burns,
+        write=True,
+    )
+    registry.add(
+        "cleanup",
+        "Set stabilise, denoise and/or sharpen cleanup settings for a project.",
+        _schema(
+            {
+                "project_id": {"type": "string"},
+                "stabilise": {"type": "object", "description": "True for 1920x1080, or an object with width and height."},
+                "denoise": {"type": "string", "enum": ["light", "medium", "strong"]},
+                "sharpen": {"type": "string", "enum": ["light", "medium", "strong"]},
+            },
+            ["project_id"],
+        ),
+        _cleanup,
+        write=True,
+    )
+    registry.add(
+        "lower_third",
+        "Append a lower-third text overlay to a project's render_settings.",
+        _schema(
+            {
+                "project_id": {"type": "string"},
+                "name": {"type": "string"},
+                "title": {"type": "string"},
+                "in": {"type": "number"},
+                "out": {"type": "number"},
+            },
+            ["project_id", "name", "title", "in", "out"],
+        ),
+        _lower_third,
+        write=True,
+    )
+    registry.add(
+        "picture_in_picture",
+        "Set a picture-in-picture layout for a project.",
+        _schema(
+            {
+                "project_id": {"type": "string"},
+                "position": {"type": "string", "enum": ["top-right", "top-left", "bottom-right", "bottom-left", "center"], "default": "top-right"},
+                "scale": {"type": "number", "default": 0.3},
+                "border": {"type": "number", "default": 0},
+                "radius": {"type": "number", "default": 0},
+            },
+            ["project_id"],
+        ),
+        _picture_in_picture,
+        write=True,
     )
