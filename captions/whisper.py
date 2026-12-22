@@ -10,6 +10,7 @@ from typing import Any
 
 
 DEFAULT_WHISPER_CONFIG = {"model_name": "medium", "device": "cuda"}
+CUDA_MISSING = 'CUDA device unavailable for Whisper; set [whisper] device = "cpu"'
 PUNCTUATION = ",.!?;:"
 
 
@@ -64,7 +65,9 @@ def _cuda_available() -> bool:
     """True when faster-whisper's CUDA runtime is usable on this machine."""
     try:
         import ctranslate2
-
+    except ImportError:
+        return True
+    try:
         return int(ctranslate2.cuda_get_device_count()) > 0
     except Exception:
         return False
@@ -84,7 +87,15 @@ def transcribe(audio_path: str | Path, config: dict[str, Any]) -> list[dict[str,
     _check_av_compatibility()
     from engine.models import get_model
 
-    loaded = get_model("whisper", settings={"backend": "faster-whisper", "name": config["model_name"], "device": config["device"], "compute_type": config.get("compute_type", "default")})
+    model_name = config.get('model') or config.get('model_name')
+    device = str(config.get('device', 'cpu'))
+    compute_type = config.get('compute_type', 'default')
+    if device.lower().startswith('cuda') and not _cuda_available():
+        if not config.get('allow_cpu', True):
+            raise RuntimeError(f'{CUDA_MISSING}; set allow_cpu = true to fall back to CPU')
+        device = 'cpu'
+        compute_type = 'int8'
+    loaded = get_model("whisper", settings={"backend": "faster-whisper", "name": model_name, "device": device, "compute_type": compute_type})
     model = loaded.instance
     with loaded.lease():
         try:
