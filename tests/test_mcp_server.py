@@ -41,6 +41,7 @@ WRITE_TOOL_NAMES = {
     "set_fit", "ripple_delete", "replace_clip", "set_layer_order",
     "render_range", "render_frame", "contact_sheet", "generate_proxy",
     "undo", "redo", "snapshot", "restore_snapshot", "apply_lut", "adjust_color",
+    "split_at_scenes",
 }
 
 
@@ -311,10 +312,10 @@ def test_tool_descriptions_and_names():
         "ripple_delete", "replace_clip", "set_layer_order", "render_range",
         "render_frame", "contact_sheet", "generate_proxy", "qc_basic",
         "undo", "redo", "snapshot", "restore_snapshot", "diff_versions", "get_changelog",
-        "apply_lut", "adjust_color",
+        "apply_lut", "adjust_color", "detect_scenes", "split_at_scenes",
     }
     assert set(tools_module.TOOLS) == expected
-    assert len(tools_module.TOOLS) == 39
+    assert len(tools_module.TOOLS) == 41
     for name, entry in tools_module.TOOLS.items():
         schema, handler = entry
         description = schema.get("description")
@@ -323,9 +324,9 @@ def test_tool_descriptions_and_names():
         assert callable(handler), "tool '{}' has no handler".format(name)
         assert schema.get("type") == "object"
         assert isinstance(schema.get("properties"), dict)
-    # WRITE_TOOLS holds the 29 write names; each exposes dry_run.
+    # WRITE_TOOLS holds the 30 write names; each exposes dry_run.
     assert tools_module.WRITE_TOOLS == WRITE_TOOL_NAMES
-    assert len(tools_module.WRITE_TOOLS) == 29
+    assert len(tools_module.WRITE_TOOLS) == 30
     for name in WRITE_TOOL_NAMES:
         schema = tools_module.TOOLS[name][0]
         assert schema["properties"].get("dry_run", {}).get("type") == "boolean"
@@ -1172,7 +1173,7 @@ def test_write_tools_matches_completed_registry():
         name for name, (schema, _handler) in tools_module.TOOLS.items()
         if "dry_run" in schema.get("properties", {}))
     assert tools_module.WRITE_TOOLS == derived
-    assert len(tools_module.WRITE_TOOLS) == 29
+    assert len(tools_module.WRITE_TOOLS) == 30
 
 
 def test_tools_agent_refresh_includes_late_write_tools_and_excludes_reads():
