@@ -58,6 +58,31 @@ def _render(args: Job) -> Job:
             "note": "Render queued for project '{}'; poll get_job with job_id '{}'.".format(project_id, job_id)}
 
 
+def _export_audio(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "export_audio"))
+    fmt = str(args.get("format", "wav")).lower()
+    import engine.audio_export
+    if fmt not in engine.audio_export.FORMATS:
+        raise ValueError(
+            "export_audio: unknown format '{}'; valid formats are m4a, mp3, wav".format(fmt)
+        )
+    loudness = float(args["loudness"]) if args.get("loudness") is not None else None
+    from project import store
+
+    project = store.open_project(project_id)
+    if not any(track["clips"] for track in project["tracks"]):
+        raise ValueError(
+            "export_audio: project '{}' has no clips".format(project_id)
+        )
+    if _dry(args):
+        return _dry_run_result("export_audio", {"project_id": project_id, "format": fmt, "loudness": loudness},
+                               "audio export would be queued for project '{}' as {}".format(project_id, fmt))
+    job_id = engine.audio_export.export_audio(project, fmt, loudness)
+    _PROJECT_RENDER_JOBS.setdefault(project_id, set()).add(str(job_id))
+    return {"result": {"job_id": job_id, "project_id": project_id, "format": fmt},
+            "note": "Audio export queued for project '{}' as {}; poll get_job with job_id '{}'.".format(project_id, fmt, job_id)}
+
+
 def _get_job(args: Job) -> Job:
     job_id = str(_require(args, "job_id", "get_job"))
     from jobqueue import jobs as jobs_module
@@ -220,12 +245,18 @@ def _qc_basic(args: Job) -> Job:
 
 
 def register(registry) -> None:
-    """Register the 9 render, job and preview tools on *registry*."""
+    """Register the 10 render, job and preview tools on *registry*."""
     registry.add("render",
                  "Queue a render job for a project using a platform preset.",
                  _schema({"project_id": {"type": "string"},
                          "preset": {"type": "string", "default": "shorts"}},
                         ["project_id"]), _render, write=True)
+    registry.add("export_audio",
+                 "Export the project's final audio mix (the same mix as a video render) without picture as a job; writes under the configured output directory, never a media root.",
+                 _schema({"project_id": {"type": "string"},
+                         "format": {"type": "string", "enum": ["wav", "mp3", "m4a"], "default": "wav"},
+                         "loudness": {"type": "number"}},
+                        ["project_id", "format"]), _export_audio, write=True)
     registry.add("get_job",
                  "Return the status and progress of a queued job.",
                  _schema({"job_id": {"type": "string"}}, ["job_id"]), _get_job)
