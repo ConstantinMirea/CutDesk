@@ -117,11 +117,11 @@ def test_template_tools_registered():
     registry = _RecordingRegistry()
     tools_visual.register(registry)
     assert "apply_template" in registry.tools
-    assert "list_templates" in registry.tools
+    assert "list_template_packs" in registry.tools
     assert registry.tools["apply_template"]["write"] is True
     assert set(registry.tools["apply_template"]["schema"]["required"]) == {"project_id", "template"}
-    assert registry.tools["list_templates"]["write"] is False
-    assert not registry.tools["list_templates"]["schema"].get("required")
+    assert registry.tools["list_template_packs"]["write"] is False
+    assert not registry.tools["list_template_packs"]["schema"].get("required")
 
 
 def test_apply_template_handler_returns_result_and_note(template_root):
