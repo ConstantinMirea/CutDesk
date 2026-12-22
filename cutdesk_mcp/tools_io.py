@@ -3,7 +3,8 @@
 Registers one write tool, ``export``, backed lazily by :mod:`engine.export`
 so this module never imports the export machinery at import time. The
 handler follows the shared cutdesk_mcp.tools_core helpers, exactly like the
-other domain modules.
+other domain modules. A1914 added the ``publish`` write tool, backed lazily
+by :mod:`engine.publish` and following the same handler pattern as ``export``.
 """
 
 from __future__ import annotations
@@ -90,6 +91,39 @@ def _import_from_source(args: Job) -> Job:
     }
 
 
+def _publish(args: Job) -> Job:
+    """A1914: submit a finished job to the Reelzy portal publish target.
+
+    Follows the ``_export`` pattern: live publish is refused without approval
+    (``require_approval`` defaults True, ``approved`` defaults False) and the
+    dry-run flag is honoured before the engine module is imported.
+    """
+    job_id = str(_require(args, "job_id", "publish"))
+    target = str(args.get("target", "reelzy"))
+    metadata = args.get("metadata") or {}
+    require_approval = bool(args.get("require_approval", True))
+    dry_run = bool(args.get("dry_run", True))
+    approved = bool(args.get("approved", False))
+    if _dry(args) or dry_run:
+        return _dry_run_result(
+            "publish",
+            {"job_id": job_id, "target": target, "metadata": metadata},
+            "job '{}' would be published to '{}'".format(job_id, target),
+        )
+    from engine import publish as publish_module
+
+    result = publish_module.publish(
+        job_id,
+        target=target,
+        metadata=metadata,
+        require_approval=require_approval,
+        dry_run=False,
+        approved=approved,
+        base_url=args.get("base_url"),
+    )
+    return {"result": result, "note": result["note"]}
+
+
 def register(registry) -> None:
     """Register the export tool on *registry* (a cutdesk_mcp.tools._ToolRegistry)."""
     registry.add(
@@ -161,5 +195,22 @@ def register(registry) -> None:
             ["source"],
         ),
         _import_from_source,
+        write=True,
+    )
+    registry.add(
+        "publish",
+        "Submit a finished job to the configured portal publish target (Reelzy 8b).",
+        _schema(
+            {
+                "job_id": {"type": "string"},
+                "target": {"type": "string", "default": "reelzy"},
+                "metadata": {"type": "object", "default": {}},
+                "require_approval": {"type": "boolean", "default": True},
+                "dry_run": {"type": "boolean", "default": True},
+                "approved": {"type": "boolean", "default": False},
+            },
+            ["job_id"],
+        ),
+        _publish,
         write=True,
     )
