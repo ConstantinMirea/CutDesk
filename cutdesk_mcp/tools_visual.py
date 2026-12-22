@@ -129,8 +129,41 @@ def _remove_background(args: Job) -> Job:
     }
 
 
+def _apply_template(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "apply_template"))
+    template = str(_require(args, "template", "apply_template"))
+    slots = args.get("slots", {})
+    if not isinstance(slots, dict):
+        raise ValueError("apply_template requires 'slots' to be an object mapping slot names to values")
+    from visual import templates
+
+    if _dry(args):
+        return _dry_run_result(
+            "apply_template",
+            {"project_id": project_id, "template": template, "slots": slots},
+            "template '{}' would be applied to project '{}' with slots {}".format(template, project_id, sorted(slots)),
+        )
+    plan = templates.apply_template({"project_id": project_id}, template, slots)
+    return {
+        "result": plan,
+        "note": "Template '{}' plan built for project '{}': {} clip(s) and {} overlay(s) to insert.".format(
+            template, project_id, len(plan.get("clips", [])), len(plan.get("overlays", []))
+        ),
+    }
+
+
+def _list_templates(args: Job) -> Job:
+    from visual import templates
+
+    names = templates.list_templates()
+    return {
+        "result": {"templates": names, "count": len(names)},
+        "note": "Found {} template manifest(s) under template_dirs.".format(len(names)),
+    }
+
+
 def register(registry) -> None:
-    """Register the 4 visual tools on *registry*."""
+    """Register the 6 visual tools on *registry*."""
     registry.add(
         "apply_lut",
         "Apply a .cube LUT to a project's video before the logo overlay.",
@@ -185,4 +218,24 @@ def register(registry) -> None:
         ),
         _remove_background,
         write=True,
+    )
+    registry.add(
+        "apply_template",
+        "Apply a template manifest from template_dirs, substituting slots and returning the clips and overlays to insert.",
+        _schema(
+            {
+                "project_id": {"type": "string"},
+                "template": {"type": "string", "description": "Template manifest name (with or without .json) under [resources] template_dirs."},
+                "slots": {"type": "object", "default": {}, "description": "Slot name to value mapping for the template's required slots."},
+            },
+            ["project_id", "template"],
+        ),
+        _apply_template,
+        write=True,
+    )
+    registry.add(
+        "list_templates",
+        "List the available template manifest names under [resources] template_dirs.",
+        _schema({}, []),
+        _list_templates,
     )
