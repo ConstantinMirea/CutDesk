@@ -234,7 +234,7 @@ def register(registry) -> None:
         write=True,
     )
     registry.add(
-        "list_templates",
+        "list_template_packs",
         "List the available template manifest names under [resources] template_dirs.",
         _schema({}, []),
         _list_templates,
