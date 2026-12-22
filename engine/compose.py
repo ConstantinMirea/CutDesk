@@ -54,6 +54,10 @@ def _clip_src_range(clip: dict, assets: dict) -> tuple[float, float]:
     src_out = float(clip["src_out"]) if clip.get("src_out") is not None else float(clip.get("tl_out", 0) or 0)
     entry = _asset_entry(clip, assets)
     probe = entry.get("probe", {}) if isinstance(entry, dict) else {}
+    if clip.get("still") or clip.get("is_image") or clip.get("image"):
+        return src_in, max(src_in, src_out)
+    if _is_still_clip(clip, assets):
+        return src_in, max(src_in, src_out)
     duration = float(probe.get("duration", 0) or 0)
     if duration and src_out > duration:
         # A src_out past the end of the file is clamped to the asset duration.
@@ -62,6 +66,18 @@ def _clip_src_range(clip: dict, assets: dict) -> tuple[float, float]:
 
 
 _AUDIO_EXTENSIONS = (".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma")
+_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff")
+
+
+def _is_still_clip(clip: dict, assets: dict | None = None) -> bool:
+    """True when *clip* is a still image (explicit flag or image extension)."""
+    if clip.get("still") or clip.get("is_image") or clip.get("image"):
+        return True
+    try:
+        source = _clip_path(clip, assets or {}, {})
+    except ValueError:
+        return False
+    return source.suffix.lower() in _IMAGE_EXTENSIONS
 
 
 def _is_audio_only_clip(clip: dict, track: dict, assets: dict) -> bool:
@@ -349,8 +365,13 @@ def _stage_inputs(ctx: dict[str, Any]) -> None:
         source = _clip_path(clip, assets, project)
         src_in, src_out = span["src_in"], span["src_out"]
         duration = max(0.0, src_out - src_in)
-        argv.extend(["-ss", f"{src_in:.6f}", "-t", f"{duration:.6f}",
-                     "-protocol_whitelist", "file", "-i", str(source)])
+        if _is_still_clip(clip, assets):
+            argv.extend(["-loop", "1", "-framerate", str(preset.fps),
+                         "-t", f"{duration:.6f}",
+                         "-protocol_whitelist", "file", "-i", str(source)])
+        else:
+            argv.extend(["-ss", f"{src_in:.6f}", "-t", f"{duration:.6f}",
+                         "-protocol_whitelist", "file", "-i", str(source)])
         clip_index = argv.count("-i") - 1
         video_inputs.append({"index": clip_index, "kind": "clip", "start": at,
                              "end": at + duration, "clip": clip, "track": track})
@@ -409,13 +430,16 @@ def _stage_inputs(ctx: dict[str, Any]) -> None:
         audio_index = argv.count("-i") - 1
         # The speech bus entry must reference the anullsrc input, not the video
         # input: a fresh entry carrying the anullsrc index.
-        speech_entries.append({"index": audio_index, "clip": clip,
+        speech_entries.append({"index": audio_index, "clip": clip, "silent": True,
                                "at": float(entry.get("start", 0) or 0),
                                "end": entry["end"]})
 
     ctx["video_inputs"] = video_inputs
     ctx["speech_audio"] = speech_entries
     ctx["music_audio"] = music_entries
+    ctx["speech_all_silent"] = bool(speech_entries) and all(
+        entry.get("silent") for entry in speech_entries
+    )
     ctx["audio_labels"] = []
     argv.extend(["-async", "1"])
     if ctx.get("logo_path") is None and not project.get("_no_logo"):
@@ -730,36 +754,20 @@ def _probe_of(clip: dict, assets: dict, key: str):
 def _xfade_pair_fragments(fragments: list, left_label: str, right_label: str,
                           left_entry: dict, right_entry: dict, index: int,
                           ctx: dict[str, Any]) -> str:
-    """Append the normalisation + xfade fragments joining two picture legs.
+    """Append the xfade fragments joining two picture legs.
 
-    Mismatched fps / width / height of the second leg are normalised to the
-    first clip's values with fps / scale filters BEFORE the xfade; the xfade
-    transition is fade (crossfade), fadeblack (dip), slideleft followed by
-    gblur (whip), or the supplied custom expr string. Returns the output label.
+    Both legs have already been normalised to the preset (fit, setsar=1,
+    fps, format=yuv420p, setpts) by _assemble_filtergraph before the join, so
+    no right-leg rescale is applied here. The xfade transition is fade
+    (crossfade), fadeblack (dip), slideleft followed by gblur (whip), or the
+    supplied custom expr string. Returns the output label.
     """
-    assets = ctx["assets"]
-    clip_a = left_entry.get("clip") or {}
-    clip_b = right_entry.get("clip") or {}
+    del ctx
     transition = _transition_of(right_entry) or {}
     kind = transition.get("type")
     duration = float(transition.get("duration", 0.0) or 0.0)
     left_span = max(0.0, float(left_entry.get("end", 0) or 0) - float(left_entry.get("start", 0) or 0))
     offset = max(0.0, left_span - duration)
-    # Normalise a mismatched fps / size of the second leg to the first clip's.
-    normalize: list = []
-    fps_a = _probe_of(clip_a, assets, "fps")
-    fps_b = _probe_of(clip_b, assets, "fps")
-    if fps_a and fps_b and float(fps_a) != float(fps_b):
-        normalize.append("fps={:g}".format(float(fps_a)))
-    width_a = _probe_of(clip_a, assets, "width")
-    height_a = _probe_of(clip_a, assets, "height")
-    width_b = _probe_of(clip_b, assets, "width")
-    height_b = _probe_of(clip_b, assets, "height")
-    if width_a and height_a and (int(width_a), int(height_a)) != (int(width_b or 0), int(height_b or 0)):
-        normalize.append("scale={}:{}".format(int(width_a), int(height_a)))
-    if normalize:
-        fragments.append("{}{}[xfade_r{}]".format(right_label, ",".join(normalize), index))
-        right_label = "[xfade_r{}]".format(index)
     if kind == "whip":
         transition_name = "slideleft"
     elif kind == "custom":
@@ -883,34 +891,34 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     graph: list[str] = []
     video_inputs: list[dict] = ctx.get("video_inputs") or []
 
-    # Video: concat the picture clips in timeline order (each clip's picture is
-    # trimmed to its source range; overlapping clips are ordered by tl_in, so
-    # the later clip in time is later in the concat and wins the overlap).
+    # Video: normalise every picture leg to the preset BEFORE the join (fit,
+    # then setsar=1, fps, format=yuv420p, setpts) so mixed-size clips reach
+    # concat and xfade already identical in size, rate and pixel format. A
+    # kenburns leg already emits preset-sized output, so it only needs the
+    # normalisation suffix; a plain leg gets the fit fragment first. Every
+    # emitted scale keeps force_original_aspect_ratio via _fit_filter.
+    fit_mode = str((ctx["project"].get("render_settings") or {}).get("fit", "blur-pad"))
+    normalise = f"setsar=1,fps={preset.fps:g},format=yuv420p,setpts=PTS-STARTPTS"
     video_labels: list[str] = []
     for position, entry in enumerate(video_inputs):
         fragment = ctx.get("kenburns_filters", {}).get(entry["index"])
         if fragment:
-            graph.append(f"[{entry['index']}:v]{fragment}[kb{position}]")
-            video_labels.append(f"[kb{position}]")
+            graph.append(f"[{entry['index']}:v]{fragment},{normalise}[v{position}]")
+            video_labels.append(f"[v{position}]")
             continue
-        filters = clip_filters(entry.get("clip") or {})
-        if filters:
-            graph.append(f"[{entry['index']}:v]{','.join(filters)}[fx{position}]")
-            video_labels.append(f"[fx{position}]")
+        fit = _fit_filter(fit_mode, preset.width, preset.height)
+        if entry.get("kind") == "gap":
+            # Gap inputs are already preset-sized lavfi color; fitting them is
+            # a harmless no-op that keeps every leg on the same contract.
+            graph.append(f"[{entry['index']}:v]{fit},{normalise}[v{position}]")
         else:
-            video_labels.append(f"[{entry['index']}:v]")
+            filters = clip_filters(entry.get("clip") or {})
+            chain = (",".join(filters) + "," if filters else "") + fit
+            graph.append(f"[{entry['index']}:v]{chain},{normalise}[v{position}]")
+        video_labels.append(f"[v{position}]")
+    ctx["fit_filter"] = _fit_filter(fit_mode, preset.width, preset.height)
     graph.extend(_video_join_fragments(video_labels, video_inputs, ctx))
-
-    # Fit the joined video to the preset (never a bare stretch when the source
-    # aspect differs: every emitted scale carries force_original_aspect_ratio).
-    source_size = _first_probed_size(ctx["assets"])
-    source_width, source_height = source_size if source_size else (0, 0)
-    fit = _fit_filter(
-        str((ctx["project"].get("render_settings") or {}).get("fit", "blur-pad")),
-        preset.width, preset.height, source_width, source_height,
-    )
-    ctx["fit_filter"] = fit
-    graph.append(f"[vcat]{fit}[_fit]")
+    graph.append("[vcat]null[_fit]")
 
     chain_in = "_fit"
     logo_label = _logo_stream_label(ctx)
@@ -993,9 +1001,12 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
         mix_labels = list(speech_labels) + list(music_labels)
         if mix_labels:
             graph.append(_mix_labels(mix_labels, "[amixout]"))
-            graph.append(f"[amixout]aresample=48000,{loudnorm_filter(measured=ctx.get('measured'))}[audioout]")
+            if ctx.get("speech_all_silent") and not music_labels:
+                graph.append("[amixout]aresample=48000,anull[audioout]")
+            else:
+                graph.append(f"[amixout]aresample=48000,{loudnorm_filter(measured=ctx.get('measured'))}[audioout]")
         else:
-            graph.append(f"anullsrc=r=48000:cl=stereo:d=1,{loudnorm_filter(measured=ctx.get('measured'))}[audioout]")
+            graph.append("anullsrc=r=48000:cl=stereo:d=1,aresample=48000,anull[audioout]")
     ctx["graph"] = graph
     return ";".join(graph)
 

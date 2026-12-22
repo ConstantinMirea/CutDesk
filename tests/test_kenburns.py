@@ -182,4 +182,4 @@ def test_build_render_plan_emits_kenburns_before_concat(tmp_path, isolated_confi
     graph = argv[argv.index("-filter_complex") + 1]
     assert "zoompan" in graph
     assert graph.index("scale=") < graph.index("zoompan")
-    assert "[kb0]" in graph
+    assert "[v0]" in graph

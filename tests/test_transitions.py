@@ -133,13 +133,18 @@ def test_mismatched_fps_and_size_normalised_before_xfade(two_video_assets):
     argv = build_render_plan(project, _preset(), two_video_assets,
                              {"prefer": "libx264", "allow_cpu_fallback": True})
     graph = _graph(argv)
-    # The second leg carries fps + scale normalisation to the first clip values.
-    assert "fps=30" in graph
-    assert "scale=1920:1080" in graph
+    preset = _preset()
+    # Both legs are normalised to the preset (fit fragment from _fit_filter,
+    # then setsar=1 / fps / format=yuv420p / setpts) before the xfade; the
+    # xfade right leg is no longer rescaled to the first clip's size or fps.
+    assert "scale=1920:1080" not in graph
+    assert f"setsar=1,fps={preset.fps},format=yuv420p,setpts=PTS-STARTPTS" in graph
+    assert graph.count("setsar=1") >= 2
+    assert graph.count(f"fps={preset.fps}") >= 2
     assert "xfade=transition=fade" in graph
     assert "acrossfade=d=1" in graph
     # Normalisation sits before the xfade in the filtergraph string.
-    assert graph.index("fps=30") < graph.index("xfade=transition=fade")
+    assert graph.index("setsar=1") < graph.index("xfade=transition=fade")
 
 
 def test_dip_maps_to_fadeblack(two_video_assets):
