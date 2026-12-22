@@ -122,6 +122,7 @@ def test_separate_stems_falls_back_to_canonical_registry(tmp_path, monkeypatch):
 
 
 def test_separate_stems_handler_uses_canonical_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("TORCH_HOME", str(tmp_path / "empty_torch_home"))
     asset_id = _import_real_wav(tmp_path, monkeypatch)
     try:
         response = TOOLS["separate_stems"][1]({"asset_id": asset_id})
@@ -199,7 +200,11 @@ def test_separate_stems_video_only_asset_errors(tmp_path):
                        backend=FakeBackend(), demucs_runner=_fake_runner({}))
 
 
-def test_separate_stems_waiting_gpu_when_unavailable(tmp_path):
+def test_separate_stems_waiting_gpu_when_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        engine_config, "get_config",
+        lambda: {"stems": {"model": "htdemucs", "device": "cuda"}},
+    )
     work_dir, _source, asset_id = _make_source(tmp_path)
     with pytest.raises(GpuUnavailable) as excinfo:
         separate_stems(asset_id, work_dir=work_dir, backend=FakeBackend(unavailable=True),
@@ -228,13 +233,18 @@ def test_separate_stems_registers_stems(tmp_path):
         assert registry[stem_id]["probe"]["sha256"] == stem_id
 
 
-def test_separate_stems_demucs_not_configured(tmp_path):
+def test_separate_stems_demucs_not_configured(tmp_path, monkeypatch):
+    monkeypatch.setenv("TORCH_HOME", str(tmp_path / "empty_torch_home"))
     work_dir, _source, asset_id = _make_source(tmp_path)
     with pytest.raises(DemucsNotConfigured, match="demucs not configured"):
         separate_stems(asset_id, work_dir=work_dir, backend=FakeBackend())
 
 
-def test_stems_uses_gpu_lease(tmp_path):
+def test_stems_uses_gpu_lease(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        engine_config, "get_config",
+        lambda: {"stems": {"model": "htdemucs", "device": "cuda"}},
+    )
     work_dir, _source, asset_id = _make_source(tmp_path)
     backend = FakeBackend()
     written = {}
