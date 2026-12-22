@@ -116,6 +116,29 @@ def _create_cutdown(args: Job) -> Job:
             "note": "Added highlight clip '{}' to project '{}'.".format(result["clip"]["clip_id"], project_id)}
 
 
+def _describe_frame(args: Job) -> Job:
+    from visual import describe
+
+    asset_id = str(_require(args, "asset_id", "describe_frame"))
+    t = float(_require(args, "t", "describe_frame"))
+    result = describe.describe_frame(asset_id, t)
+    return {"result": result,
+            "note": "Described frame at {}s of asset '{}'.".format(t, asset_id)}
+
+
+def _describe_range(args: Job) -> Job:
+    from visual import describe
+
+    asset_id = str(_require(args, "asset_id", "describe_range"))
+    start = float(_require(args, "start", "describe_range"))
+    end = float(_require(args, "end", "describe_range"))
+    n_frames = int(args["n_frames"]) if args.get("n_frames") is not None else 3
+    result = describe.describe_range(asset_id, start, end, n_frames=n_frames)
+    return {"result": result,
+            "note": "Described {} frame(s) from {}s to {}s of asset '{}'.".format(
+                n_frames, start, end, asset_id)}
+
+
 def _qc(args: Job) -> Job:
     from visual import qc as qc_module
 
@@ -179,3 +202,17 @@ def register(registry) -> None:
                           "highlight_id": {"type": "string"}},
                          ["project_id", "highlight_id"]),
                  _create_cutdown, write=True)
+    registry.add("describe_frame",
+                 "Describe one frame of a registered asset at a timestamp with the vision model.",
+                 _schema({"asset_id": {"type": "string"},
+                          "t": {"type": "number"}},
+                         ["asset_id", "t"]),
+                 _describe_frame, write=False)
+    registry.add("describe_range",
+                 "Describe n_frames frames sampled evenly across a range of a registered asset with the vision model.",
+                 _schema({"asset_id": {"type": "string"},
+                          "start": {"type": "number"},
+                          "end": {"type": "number"},
+                          "n_frames": {"type": "number", "default": 3}},
+                         ["asset_id", "start", "end"]),
+                 _describe_range, write=False)
