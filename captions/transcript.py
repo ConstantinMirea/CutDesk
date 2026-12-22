@@ -95,6 +95,25 @@ def build_transcript(asset_ref, asset_version, words, clips, lang="en"):
     }
 
 
+def canonical_transcript_path(project_dir) -> Path:
+    """Return the one canonical transcript path: ``<project_dir>/transcript.json``."""
+    return Path(project_dir) / "transcript.json"
+
+
+def write_project_transcript(project_dir, asset_ref, asset_version, words, clips):
+    """Build and write the canonical transcript for *project_dir*; return its path.
+
+    The payload is the :func:`build_transcript` shape (``w-0001`` word ids,
+    sentences and the clips snapshot) written with :func:`save_transcript` at
+    :func:`canonical_transcript_path`, so a second call overwrites the same
+    file. Returns the stored file path as a string.
+    """
+    transcript = build_transcript(asset_ref, asset_version, words, clips)
+    target = canonical_transcript_path(project_dir)
+    save_transcript(transcript, target)
+    return str(target)
+
+
 def save_transcript(transcript, path) -> None:
     """Write *transcript* as JSON at *path* (creating parent folders)."""
     target = Path(path)
