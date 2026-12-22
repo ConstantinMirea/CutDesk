@@ -17,16 +17,34 @@ class OtioExportError(ValueError):
     """Raised for an unexportable project, output path or OTIO import."""
 
 
+class _OtioApi:
+    """Names from the real opentimelineio 0.18.1 API, resolved by _otio()."""
+
+    def __init__(self, schema, opentime, adapters):
+        self.Timeline = schema.Timeline
+        self.Track = schema.Track
+        self.Clip = schema.Clip
+        self.Gap = schema.Gap
+        self.Transition = schema.Transition
+        self.Marker = schema.Marker
+        self.ExternalReference = schema.ExternalReference
+        self.LinearTimeWarp = schema.LinearTimeWarp
+        self.RationalTime = opentime.RationalTime
+        self.TimeRange = opentime.TimeRange
+        self.adapters = adapters
+
+
 def _otio():
     """Import opentimelineio lazily, naming the fix when it is missing."""
     try:
         import opentimelineio as otio
+        from opentimelineio import adapters, opentime, schema
     except ImportError as err:
         raise OtioExportError(
             "otio_export: not configured: opentimelineio is not installed; "
             "install opentimelineio to enable OTIO export"
         ) from err
-    return otio
+    return _OtioApi(schema, opentime, adapters)
 
 
 def _media_path(project, asset_ref):
@@ -59,7 +77,7 @@ def _frames(seconds, fps):
 
 def export_otio(project, path, fps=None) -> dict:
     """Export *project* (times in seconds) to an OTIO file at *path*."""
-    otio = _otio()
+    api = _otio()
     fps = float(fps or project.get("fps") or OTIO_FPS)
 
     tracks = project.get("tracks", []) or []
@@ -79,9 +97,10 @@ def export_otio(project, path, fps=None) -> dict:
         )
 
     warnings = []
-    timeline = otio.Timeline(name=project.get("name", ""), global_start_time=None)
+    timeline = api.Timeline(name=project.get("name", ""), global_start_time=None)
+    otio_tracks = []
     for track in tracks:
-        otio_track = otio.Track(
+        otio_track = api.Track(
             name=track.get("track_id", ""),
             kind="Video" if track.get("kind") == "video" else "Audio",
         )
@@ -92,15 +111,15 @@ def export_otio(project, path, fps=None) -> dict:
             src_out = float(clip["src_out"])
             tl_out = float(clip.get("tl_out", tl_in + (src_out - src_in)))
             if tl_in > cursor:
-                otio_track.tracks.append(
-                    otio.Gap(
-                        source_range=otio.TimeRange(
-                            start_time=otio.RationalTime(_frames(cursor, fps), fps),
-                            duration=otio.RationalTime(_frames(tl_in - cursor, fps), fps),
+                otio_track.append(
+                    api.Gap(
+                        source_range=api.TimeRange(
+                            start_time=api.RationalTime(_frames(cursor, fps), fps),
+                            duration=api.RationalTime(_frames(tl_in - cursor, fps), fps),
                         )
                     )
                 )
-            media_reference = otio.ExternalReference(
+            media_reference = api.ExternalReference(
                 target_url=_media_path(project, clip["asset_ref"])
             )
             speed = clip.get("speed")
@@ -118,62 +137,63 @@ def export_otio(project, path, fps=None) -> dict:
                     tl_frames = _frames(tl_out - tl_in, fps)
                     half_src = int(round(src_frames / 2))
                     half_tl = int(round(tl_frames / 2))
-                    first = otio.Clip(
+                    first = api.Clip(
                         name="{}-1".format(clip["clip_id"]),
-                        source_range=otio.TimeRange(
-                            start_time=otio.RationalTime(_frames(src_in, fps), fps),
-                            duration=otio.RationalTime(half_src, fps),
+                        source_range=api.TimeRange(
+                            start_time=api.RationalTime(_frames(src_in, fps), fps),
+                            duration=api.RationalTime(half_src, fps),
                         ),
                         media_reference=media_reference,
                     )
-                    first.effects.append(otio.LinearTimeWarp(time_scalar=start_speed))
-                    otio_track.tracks.append(first)
-                    second = otio.Clip(
+                    first.effects.append(api.LinearTimeWarp(time_scalar=start_speed))
+                    otio_track.append(first)
+                    second = api.Clip(
                         name="{}-2".format(clip["clip_id"]),
-                        source_range=otio.TimeRange(
-                            start_time=otio.RationalTime(_frames(src_in, fps) + half_src, fps),
-                            duration=otio.RationalTime(int(round(src_frames)) - half_src, fps),
+                        source_range=api.TimeRange(
+                            start_time=api.RationalTime(_frames(src_in, fps) + half_src, fps),
+                            duration=api.RationalTime(int(round(src_frames)) - half_src, fps),
                         ),
                         media_reference=media_reference,
                     )
-                    second.effects.append(otio.LinearTimeWarp(time_scalar=end_speed))
-                    otio_track.tracks.append(second)
+                    second.effects.append(api.LinearTimeWarp(time_scalar=end_speed))
+                    otio_track.append(second)
                 else:
-                    single = otio.Clip(
+                    single = api.Clip(
                         name=clip["clip_id"],
-                        source_range=otio.TimeRange(
-                            start_time=otio.RationalTime(_frames(src_in, fps), fps),
-                            duration=otio.RationalTime(_frames(src_out - src_in, fps), fps),
+                        source_range=api.TimeRange(
+                            start_time=api.RationalTime(_frames(src_in, fps), fps),
+                            duration=api.RationalTime(_frames(src_out - src_in, fps), fps),
                         ),
                         media_reference=media_reference,
                     )
-                    single.effects.append(otio.LinearTimeWarp(time_scalar=start_speed))
-                    otio_track.tracks.append(single)
+                    single.effects.append(api.LinearTimeWarp(time_scalar=start_speed))
+                    otio_track.append(single)
             else:
-                single = otio.Clip(
+                single = api.Clip(
                     name=clip["clip_id"],
-                    source_range=otio.TimeRange(
-                        start_time=otio.RationalTime(_frames(src_in, fps), fps),
-                        duration=otio.RationalTime(_frames(src_out - src_in, fps), fps),
+                    source_range=api.TimeRange(
+                        start_time=api.RationalTime(_frames(src_in, fps), fps),
+                        duration=api.RationalTime(_frames(src_out - src_in, fps), fps),
                     ),
                     media_reference=media_reference,
                 )
                 if isinstance(speed, (int, float)) and not isinstance(speed, bool):
-                    single.effects.append(otio.LinearTimeWarp(time_scalar=float(speed)))
-                otio_track.tracks.append(single)
+                    single.effects.append(api.LinearTimeWarp(time_scalar=float(speed)))
+                otio_track.append(single)
             transition = clip.get("transition_out")
             if isinstance(transition, dict) and transition.get("name"):
                 duration_frames = float(transition.get("duration_frames", 0))
                 half = duration_frames / 2
-                otio_track.tracks.append(
-                    otio.Transition(
+                otio_track.append(
+                    api.Transition(
                         name=transition["name"],
-                        in_offset=otio.RationalTime(half, fps),
-                        out_offset=otio.RationalTime(half, fps),
+                        in_offset=api.RationalTime(half, fps),
+                        out_offset=api.RationalTime(half, fps),
                     )
                 )
             cursor = tl_out
         timeline.tracks.append(otio_track)
+        otio_tracks.append(otio_track)
 
     for marker in project.get("markers", []) or []:
         if "frame" in marker:
@@ -182,12 +202,25 @@ def export_otio(project, path, fps=None) -> dict:
             frame = int(round(float(marker["seconds"]) * fps))
         else:
             continue
-        timeline.markers.append(
-            otio.Marker(
+        target_track = None
+        for wanted in (marker.get("track_id"), marker.get("track")):
+            if wanted:
+                target_track = next((t for t in otio_tracks if t.name == wanted), None)
+                if target_track is not None:
+                    break
+        if target_track is None:
+            target_track = next(
+                (t for t in otio_tracks if str(getattr(t, "kind", "")) == "Video"),
+                otio_tracks[0] if otio_tracks else None,
+            )
+        if target_track is None:
+            continue
+        target_track.markers.append(
+            api.Marker(
                 name=marker.get("name", ""),
-                marked_range=otio.TimeRange(
-                    start_time=otio.RationalTime(frame, fps),
-                    duration=otio.RationalTime(0, fps),
+                marked_range=api.TimeRange(
+                    start_time=api.RationalTime(frame, fps),
+                    duration=api.RationalTime(0, fps),
                 ),
             )
         )
@@ -205,7 +238,7 @@ def export_otio(project, path, fps=None) -> dict:
     parent = Path(str(path)).parent
     if str(parent):
         parent.mkdir(parents=True, exist_ok=True)
-    otio.adapters.write_to_file(timeline, str(path))
+    api.adapters.write_to_file(timeline, str(path))
     return {
         "path": str(path),
         "fps": fps,
@@ -219,23 +252,24 @@ def export_otio(project, path, fps=None) -> dict:
 
 def import_otio(path) -> dict:
     """Read an OTIO file at *path* and report its tracks, clips and markers."""
-    otio = _otio()
+    api = _otio()
     if not Path(str(path)).is_file():
         raise OtioExportError(
             "otio_export: cannot import '{}': file does not exist; "
             "check the path and export the project first".format(path)
         )
-    timeline = otio.adapters.read_from_file(str(path))
+    timeline = api.adapters.read_from_file(str(path))
+    tracks = list(getattr(timeline, "tracks", []) or [])
     clips = 0
-    for track in getattr(timeline, "tracks", []) or []:
-        for child in getattr(track, "tracks", []) or []:
+    for track in tracks:
+        for child in track:
             if hasattr(child, "media_reference") and hasattr(child, "source_range"):
                 clips += 1
     return {
         "timeline": timeline,
-        "tracks": len(getattr(timeline, "tracks", []) or []),
+        "tracks": len(tracks),
         "clips": clips,
-        "markers": len(getattr(timeline, "markers", []) or []),
+        "markers": sum(len(getattr(track, "markers", []) or []) for track in tracks),
     }
 
 
@@ -282,7 +316,7 @@ def compare_roundtrip(project, path, fps=None) -> dict:
     actual = []  # (name, src_start, src_duration, tl_start) in track order
     for track in getattr(timeline, "tracks", []) or []:
         cursor = 0
-        for child in getattr(track, "tracks", []) or []:
+        for child in track:
             if hasattr(child, "media_reference") and hasattr(child, "source_range"):
                 actual.append(
                     (
