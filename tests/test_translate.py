@@ -31,6 +31,12 @@ class FakeProvider:
             raise self.error
         return self.func(text, target_lang, previous=previous, next=next)
 
+    def translate_batch(self, captions, target_lang):
+        self.calls.append({"captions": list(captions), "target_lang": target_lang})
+        if self.error is not None:
+            raise self.error
+        return [self.func(caption, target_lang) for caption in captions]
+
 
 def _cues_project(cues):
     return {"cues": list(cues)}
@@ -76,9 +82,10 @@ def test_translate_captions_keeps_timings(provider):
     assert result["cues"][1]["text"] == "FR:Goodbye"
     assert result["target_lang"] == "fr"
     assert result["burned"] is False and result["queued"] is False
-    # Context is passed to the provider.
-    assert provider.calls[1]["previous"] == "Hello world"
-    assert provider.calls[0]["next"] == "Goodbye"
+    # One batch call carries every caption.
+    assert len(provider.calls) == 1
+    assert provider.calls[0]["captions"] == ["Hello world", "Goodbye"]
+    assert provider.calls[0]["target_lang"] == "fr"
 
 
 def test_glossary_terms_pass_through_untranslated(monkeypatch, configured):
@@ -150,6 +157,8 @@ def test_model_unavailable_queues_job(monkeypatch, configured):
     assert result["queued"] is True
     assert result["cues"][0]["text"] == "Hello"
     assert len(calls) == 1
+    assert len(fake.calls) == 4
+    assert result["message"] == "Translation provider unavailable: the captions are not translated yet; a retry was queued."
 
 
 def test_rtl_ass_alignment(monkeypatch, configured):

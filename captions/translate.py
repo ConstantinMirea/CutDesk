@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -21,6 +22,30 @@ from typing import Any
 GLOSSARY_TERMS = ("PC Flipper", "pcflipper.co.uk")
 _RTL_LANGUAGES = {"ar", "he", "fa", "ur"}
 _ACCEPTED_PROVIDERS = ("ollama", "argos")
+CAPTION_BATCH_SIZE = 40
+MAX_TRANSLATE_RETRIES = 3
+_DEFAULT_TRANSLATE_TIMEOUT = 120
+
+
+def _translate_timeout():
+    """Return ``[translate] timeout_seconds`` as float, defaulting to 120."""
+    try:
+        from engine import config as engine_config
+
+        config = engine_config.get_config()
+    except Exception:
+        return float(_DEFAULT_TRANSLATE_TIMEOUT)
+    table = config.get("translate") if isinstance(config, dict) else None
+    raw = table.get("timeout_seconds") if isinstance(table, dict) else None
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return float(_DEFAULT_TRANSLATE_TIMEOUT)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return float(_DEFAULT_TRANSLATE_TIMEOUT)
+    if not value > 0:
+        return float(_DEFAULT_TRANSLATE_TIMEOUT)
+    return value
 
 
 def _load_cues(project):
@@ -120,6 +145,36 @@ class _OllamaProvider:
             raise
         return str(data.get("response", "")).strip()
 
+    def translate_batch(self, captions, target_lang):
+        prompt = _build_batch_prompt(captions, target_lang)
+        from engine import config as engine_config
+
+        config = engine_config.get_config()
+        table = config.get("translate") if isinstance(config, dict) else None
+        model = table.get("model") if isinstance(table, dict) else None
+        if model is None or not str(model).strip():
+            raise ValueError("not configured: translate.model")
+        base_url = table.get("url") if isinstance(table, dict) else None
+        if base_url is None or not str(base_url).strip():
+            raise ValueError("not configured: translate.url")
+        base_url = str(base_url).strip().rstrip("/")
+        if base_url.endswith("/api/generate"):
+            url = base_url
+        else:
+            url = base_url + "/api/generate"
+        payload = json.dumps({"model": str(model).strip(), "prompt": prompt, "stream": False}).encode("utf-8")
+        request = urllib.request.Request(
+            url, data=payload,
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=_translate_timeout()) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        except urllib.error.URLError as error:
+            raise ConnectionError("ollama: {}".format(error)) from error
+        except TimeoutError:
+            raise
+        return _parse_numbered_response(data["response"], len(captions))
+
 
 class _ArgosProvider:
     """Argos / NLLB on CPU provider (no model download in tests: mocked)."""
@@ -135,6 +190,9 @@ class _ArgosProvider:
             return str(argos_translate.translate(text, "en", target_lang))
         except Exception as error:
             raise ConnectionError("argos: {}".format(error)) from error
+
+    def translate_batch(self, captions, target_lang):
+        return [self.translate(caption, target_lang) for caption in captions]
 
 
 def _provider_from_config():
@@ -166,6 +224,34 @@ def _provider_translate(provider, text, target_lang, previous="", next=""):
         return fn(text, target_lang, previous=previous, next=next)
     except TypeError:
         return fn(text, target_lang)
+
+
+def _build_batch_prompt(captions, target_lang):
+    lines = ["Translate the following captions to {}. Reply with one numbered line per caption, in the same order.".format(target_lang), ""]
+    for index, caption in enumerate(captions, start=1):
+        lines.append("{}. {}".format(index, caption))
+    return "\n".join(lines)
+
+
+def _parse_numbered_response(text, count):
+    found = {}
+    pattern = re.compile(r"^\s*(\d+)[.)]\s*(.+)$")
+    for line in str(text).splitlines():
+        match = pattern.match(line)
+        if match:
+            found[int(match.group(1))] = match.group(2).strip()
+    for number in range(1, count + 1):
+        if number not in found:
+            raise ValueError("missing caption {} in batch translation response".format(number))
+    return [found[number] for number in range(1, count + 1)]
+
+
+def _provider_translate_batch(provider, captions, target_lang):
+    fn = getattr(provider, "translate_batch", None)
+    if fn is None:
+        raise TypeError("translate provider {!r} has no translate_batch method".format(provider))
+    result = fn(captions, target_lang)
+    return [str(item) for item in result]
 
 
 def _protect_glossary(text):
@@ -356,30 +442,36 @@ def translate_captions(project, target_lang, *, dry_run=False, burn=False):
     original = copy.deepcopy(cues)
     provider = _provider_from_config()
     translated = []
-    try:
-        for index, cue in enumerate(cues):
-            previous = original[index - 1].get("text", "") if index > 0 else ""
-            next_text = original[index + 1].get("text", "") if index + 1 < len(original) else ""
-            protected = _protect_glossary(cue.get("text", ""))
-            result = _provider_translate(provider, protected, target_lang,
-                                         previous=previous, next=next_text)
+    for start in range(0, len(cues), CAPTION_BATCH_SIZE):
+        batch_cues = cues[start:start + CAPTION_BATCH_SIZE]
+        batch_texts = [_protect_glossary(cue.get("text", "")) for cue in batch_cues]
+        batch_result = None
+        last_error = None
+        for _attempt in range(MAX_TRANSLATE_RETRIES + 1):
+            try:
+                batch_result = _provider_translate_batch(provider, batch_texts, target_lang)
+                break
+            except (ConnectionError, TimeoutError) as error:
+                last_error = error
+        if batch_result is None:
+            job_id = _enqueue_retry(project, target_lang, burn)
+            return {
+                "cues": original,
+                "srt": _to_srt(original, target_lang),
+                "vtt": _to_vtt(original, target_lang),
+                "ass": _to_ass(original, target_lang),
+                "target_lang": target_lang,
+                "burned": False,
+                "queued": True,
+                "job_id": job_id,
+                "dry_run": bool(dry_run),
+                "message": "Translation provider unavailable: the captions are not translated yet; a retry was queued.",
+            }
+        for cue, result in zip(batch_cues, batch_result):
             restored = _restore_glossary(str(result))
             new_cue = dict(cue)
             new_cue["text"] = _rewrap(restored)
             translated.append(new_cue)
-    except (ConnectionError, TimeoutError):
-        job_id = _enqueue_retry(project, target_lang, burn)
-        return {
-            "cues": original,
-            "srt": _to_srt(original, target_lang),
-            "vtt": _to_vtt(original, target_lang),
-            "ass": _to_ass(original, target_lang),
-            "target_lang": target_lang,
-            "burned": False,
-            "queued": True,
-            "job_id": job_id,
-            "dry_run": bool(dry_run),
-        }
     burned = False
     if burn and not dry_run:
         _burn(translated, target_lang, project)
