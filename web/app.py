@@ -21,6 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 
 from engine import config as engine_config
 from jobqueue import jobs
+from project import approvals as approvals_module
 from project import store
 from timeline.edits import TimelineProject
 
@@ -360,6 +361,95 @@ def create_ui_router(token: str, work_dir=None, session_ttl_seconds: int = 3600,
         response = JSONResponse(status_code=200, content={"ok": True})
         response.delete_cookie(COOKIE_NAME, path="/ui", httponly=True, samesite="strict")
         return response
+
+    @router.get("/api/approvals")
+    def approvals_list(session=Depends(require_session)):
+        if isinstance(session, JSONResponse):
+            return session
+        return {"approvals": approvals_module.list_approvals(work_dir)}
+
+    @router.get("/api/approvals/{approval_id}")
+    def approvals_detail(request: Request, approval_id: str, session=Depends(require_session)):
+        if isinstance(session, JSONResponse):
+            return session
+        project_dir = approvals_module.find_approval_project_dir(approval_id, work_dir)
+        if project_dir is None:
+            return JSONResponse(status_code=404, content={"error": "Approval not found."})
+        try:
+            return approvals_module.get_approval(project_dir, approval_id)
+        except Exception:
+            return JSONResponse(status_code=404, content={"error": "Approval not found."})
+
+    @router.post("/api/approvals/{approval_id}/approve")
+    async def approvals_approve(request: Request, approval_id: str, session=Depends(require_session)):
+        if isinstance(session, JSONResponse):
+            return session
+        provided_csrf = request.headers.get("X-CSRF-Token", "")
+        if not provided_csrf or not hmac.compare_digest(provided_csrf, session["csrf"]):
+            return JSONResponse(status_code=403, content={"error": CSRF_ERROR})
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        comment = body.get("comment", "") if isinstance(body, dict) and isinstance(body.get("comment", ""), str) else ""
+        project_dir = approvals_module.find_approval_project_dir(approval_id, work_dir)
+        if project_dir is None:
+            return JSONResponse(status_code=404, content={"error": "Approval not found."})
+        try:
+            return approvals_module.decide_approval(project_dir, approval_id, "approved", comment)
+        except KeyError:
+            return JSONResponse(status_code=404, content={"error": "Approval not found."})
+
+    @router.post("/api/approvals/{approval_id}/reject")
+    async def approvals_reject(request: Request, approval_id: str, session=Depends(require_session)):
+        if isinstance(session, JSONResponse):
+            return session
+        provided_csrf = request.headers.get("X-CSRF-Token", "")
+        if not provided_csrf or not hmac.compare_digest(provided_csrf, session["csrf"]):
+            return JSONResponse(status_code=403, content={"error": CSRF_ERROR})
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        comment = body.get("comment", "") if isinstance(body, dict) and isinstance(body.get("comment", ""), str) else ""
+        project_dir = approvals_module.find_approval_project_dir(approval_id, work_dir)
+        if project_dir is None:
+            return JSONResponse(status_code=404, content={"error": "Approval not found."})
+        try:
+            return approvals_module.decide_approval(project_dir, approval_id, "rejected", comment)
+        except KeyError:
+            return JSONResponse(status_code=404, content={"error": "Approval not found."})
+
+    @router.get("/approvals/{approval_id}")
+    def approval_page(request: Request, approval_id: str, session=Depends(require_session)):
+        if isinstance(session, JSONResponse):
+            return session
+        project_dir = approvals_module.find_approval_project_dir(approval_id, work_dir)
+        if project_dir is None:
+            return JSONResponse(status_code=404, content={"error": "Approval not found."})
+        try:
+            record = approvals_module.get_approval(project_dir, approval_id)
+        except Exception:
+            return JSONResponse(status_code=404, content={"error": "Approval not found."})
+        import html as _html
+        escaped_id = _html.escape(approval_id, quote=True)
+        message = _html.escape(str(record.get("message", "")))
+        csrf = _html.escape(session.get("csrf", ""), quote=True)
+        page = (
+            "<!DOCTYPE html><html><head><title>Approval {}</title></head><body>"
+            "<h1>Approval {}</h1><p>{}</p>"
+            '<input id="approval-comment" type="text" />'
+            '<button id="approve-{}" type="button" onclick="decide(\'approve\')">Approve</button>'
+            '<button id="reject-{}" type="button" onclick="decide(\'reject\')">Reject</button>'
+            "<script>"
+            "const CSRF = '{}';"
+            "async function decide(action) {{ "
+            "const comment = document.getElementById('approval-comment').value; "
+            "await fetch('/ui/api/approvals/{}/' + action, {{method: 'POST', headers: {{'Content-Type': 'application/json', 'X-CSRF-Token': CSRF}}, body: JSON.stringify({{comment}}) }}); "
+            "}}"
+            "</script></body></html>".format(escaped_id, escaped_id, message, escaped_id, escaped_id, csrf, escaped_id)
+        )
+        return Response(content=page, media_type="text/html")
 
     return router
 
