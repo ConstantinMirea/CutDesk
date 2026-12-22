@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 from pathlib import Path
 
@@ -72,13 +73,10 @@ class TimelineProject:
                     "at": clip_data["tl_in"],
                     "source_duration": None,
                 }
-                for key in ("speed", "reverse", "freeze", "speed_ramp"):
-                    if key in clip_data:
-                        clip[key] = dict(clip_data[key]) if isinstance(clip_data[key], dict) else clip_data[key]
-                # A1974: restore a persisted still-clip flag so a reloaded still
-                # clip still passes the ken_burns check in tools_visual.
-                if clip_data.get("still") is True:
-                    clip["still"] = True
+                for key, value in clip_data.items():
+                    if key in ("clip_id", "asset_ref", "src_in", "src_out", "tl_in", "tl_out"):
+                        continue
+                    clip[key] = copy.deepcopy(value) if isinstance(value, (dict, list)) else value
                 track["clips"].append(clip)
             instance.tracks.append(track)
         # A1823: never reset the counter to 1 after a reload. A persisted
@@ -111,13 +109,10 @@ class TimelineProject:
                     "tl_in": clip["at"],
                     "tl_out": tl_out,
                 }
-                for key in ("speed", "reverse", "freeze", "speed_ramp"):
-                    if key in clip:
-                        saved_clip[key] = dict(clip[key]) if isinstance(clip[key], dict) else clip[key]
-                # A1974: persist the still flag only for still clips, so the
-                # saved shape of non-still clips does not change.
-                if clip.get("still") is True:
-                    saved_clip["still"] = True
+                for key, value in clip.items():
+                    if key in ("id", "asset_id", "in_point", "out_point", "at", "source_duration", "tl_out"):
+                        continue
+                    saved_clip[key] = copy.deepcopy(value) if isinstance(value, (dict, list)) else value
                 new_clips.append(saved_clip)
                 if clip["asset_id"] not in project["asset_refs"]:
                     project["asset_refs"].append(clip["asset_id"])
@@ -183,6 +178,24 @@ class TimelineProject:
             )
         clip_b["transition"] = {"type": type, "duration": duration}
         self.edl_version += 1
+        self._deoverlap_all()
+
+    def set_fade(self, clip_id, fade_in_s=None, fade_out_s=None):
+        _, clip = self._find_clip(clip_id)
+        if clip is None:
+            raise KeyError(clip_id)
+        if fade_in_s is not None:
+            clip["fade_in_s"] = float(fade_in_s)
+        if fade_out_s is not None:
+            clip["fade_out_s"] = float(fade_out_s)
+        self.edl_version += 1
+
+    def set_volume_keyframes(self, clip_id, keyframes):
+        _, clip = self._find_clip(clip_id)
+        if clip is None:
+            raise KeyError(clip_id)
+        clip["volume_keyframes"] = copy.deepcopy(list(keyframes))
+        self.edl_version += 1
 
     def trim(self, clip_id, new_in=None, new_out=None):
         _, clip = self._find_clip(clip_id)
@@ -194,6 +207,7 @@ class TimelineProject:
         clip["in_point"] = float(in_point)
         clip["out_point"] = float(out_point)
         self.edl_version += 1
+        self._deoverlap_all()
 
     def split(self, clip_id, at):
         track, clip = self._find_clip(clip_id)
@@ -214,10 +228,22 @@ class TimelineProject:
             "at": float(at),
             "source_duration": clip["source_duration"],
         }
+        for key, value in list(clip.items()):
+            if key in ("id", "asset_id", "in_point", "out_point", "at", "source_duration"):
+                continue
+            if key == "fade_in_s":
+                continue
+            second_clip[key] = copy.deepcopy(value) if isinstance(value, (dict, list)) else value
+        if "fade_out_s" in clip:
+            second_clip["fade_out_s"] = clip.pop("fade_out_s")
         clips = track["clips"]
         clips.insert(clips.index(clip) + 1, second_clip)
         self.edl_version += 1
+        self._deoverlap_all()
         return second_clip["id"]
+
+    # Alias named in A1983 spec.
+    split_clip = split
 
     def move(self, clip_id, to_track, to_at):
         source_track, clip = self._find_clip(clip_id)
@@ -232,6 +258,7 @@ class TimelineProject:
         clip["at"] = float(to_at)
         destination_track["clips"].append(clip)
         self.edl_version += 1
+        self._deoverlap_all()
 
     def ripple_delete(self, clip_id=None, start=None, end=None, track=None, ripple_all=False):
         target_clip = None
@@ -295,6 +322,7 @@ class TimelineProject:
                     if clip["at"] >= end:
                         clip["at"] -= delta
         self.edl_version += 1
+        self._deoverlap_all()
 
     def replace_audio(self, track_or_clip, asset_id, align="start"):
         if align not in ("start", "sync"):
@@ -362,6 +390,15 @@ class TimelineProject:
                 raise ValueError("missing track id: {!r}".format(track["id"]))
         self.tracks = [self._find_track(tid) for tid in track_ids]
         self.edl_version += 1
+
+    def _deoverlap_all(self):
+        for track in self.tracks:
+            ordered = sorted(track["clips"], key=lambda c: c["at"])
+            prev_end = None
+            for clip in ordered:
+                if prev_end is not None and clip["at"] < prev_end:
+                    clip["at"] = float(prev_end)
+                prev_end = clip["at"] + self._clip_timeline_duration(clip)
 
     def _clip_timeline_duration(self, clip):
         speed = float(clip.get("speed", 1.0) or 1.0)
