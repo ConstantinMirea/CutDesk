@@ -17,6 +17,8 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fastapi.testclient import TestClient
 
@@ -189,6 +191,13 @@ def test_tools_list_includes_input_schema():
     assert len(tools) == len(served_registry)
     names = {entry["name"] for entry in tools}
     assert names == set(served_registry)
+    import registry_expectations
+
+    assert registry_expectations.live_tool_names() <= names
+    assert registry_expectations.write_tool_names() <= names
+    for name in registry_expectations.write_tool_names():
+        entry = next(e for e in tools if e["name"] == name)
+        assert entry["inputSchema"]["properties"].get("dry_run", {}).get("type") == "boolean"
     for entry in tools:
         schema = entry["inputSchema"]
         assert isinstance(schema, dict) and schema, \
