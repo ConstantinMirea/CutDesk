@@ -6,6 +6,16 @@ import re
 from pathlib import Path
 
 _CLIP_ID_SUFFIX = re.compile(r"^clip-(\d+)$")
+# A1974 (COS-445): still-image asset extensions, matched case-insensitively.
+_STILL_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+
+
+def _is_still_asset(asset_id):
+    """True when ``asset_id`` names an image by its extension (A1974)."""
+    if not isinstance(asset_id, str):
+        return False
+    suffix = Path(asset_id).suffix.lower()
+    return suffix in _STILL_EXTENSIONS
 
 
 def _clip_id_number(clip_id):
@@ -65,6 +75,10 @@ class TimelineProject:
                 for key in ("speed", "reverse", "freeze", "speed_ramp"):
                     if key in clip_data:
                         clip[key] = dict(clip_data[key]) if isinstance(clip_data[key], dict) else clip_data[key]
+                # A1974: restore a persisted still-clip flag so a reloaded still
+                # clip still passes the ken_burns check in tools_visual.
+                if clip_data.get("still") is True:
+                    clip["still"] = True
                 track["clips"].append(clip)
             instance.tracks.append(track)
         # A1823: never reset the counter to 1 after a reload. A persisted
@@ -100,6 +114,10 @@ class TimelineProject:
                 for key in ("speed", "reverse", "freeze", "speed_ramp"):
                     if key in clip:
                         saved_clip[key] = dict(clip[key]) if isinstance(clip[key], dict) else clip[key]
+                # A1974: persist the still flag only for still clips, so the
+                # saved shape of non-still clips does not change.
+                if clip.get("still") is True:
+                    saved_clip["still"] = True
                 new_clips.append(saved_clip)
                 if clip["asset_id"] not in project["asset_refs"]:
                     project["asset_refs"].append(clip["asset_id"])
@@ -122,6 +140,11 @@ class TimelineProject:
             "at": float(at),
             "source_duration": self.engine.probe(asset_id) if self.engine is not None else None,
         }
+        # A1974 (COS-445): mark clips whose asset is an image as still clips
+        # by a case-insensitive extension check; the in/out range stays the
+        # display time (timeline duration = out_point - in_point).
+        if _is_still_asset(asset_id):
+            clip["still"] = True
         target_track["clips"].append(clip)
         self.edl_version += 1
         return clip["id"]
