@@ -10,6 +10,7 @@ by login.
 from __future__ import annotations
 
 import hmac
+import json
 import mimetypes
 import secrets
 import time
@@ -32,6 +33,7 @@ NOT_LOGGED_IN_ERROR = "Not logged in or session expired: log in again."
 CSRF_ERROR = "Missing or wrong CSRF token: send X-CSRF-Token from the login response."
 _STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
 _STATIC_TIMELINE = Path(__file__).resolve().parent / "static" / "timeline.js"
+_STATIC_COMPARE = Path(__file__).resolve().parent / "static" / "compare.js"
 MEDIA_FORBIDDEN_ERROR = "Path is outside the allowed media roots."
 MEDIA_NOT_FOUND_ERROR = "Media file not found."
 RANGE_ERROR = "Unsatisfiable or invalid Range header."
@@ -155,6 +157,10 @@ def create_ui_router(token: str, work_dir=None, session_ttl_seconds: int = 3600,
     def timeline_js():
         return FileResponse(_STATIC_TIMELINE, media_type="application/javascript")
 
+    @router.get("/compare.js")
+    def compare_js():
+        return FileResponse(_STATIC_COMPARE, media_type="application/javascript")
+
     @router.get("/media")
     def media(request: Request, path: str = "", session=Depends(require_session)):
         if isinstance(session, JSONResponse):
@@ -208,6 +214,92 @@ def create_ui_router(token: str, work_dir=None, session_ttl_seconds: int = 3600,
                 if at <= t_value < end:
                     clips.append({"track_id": track.get("id"), "clip_id": clip.get("id"), "asset_id": clip.get("asset_id"), "at": at, "in_point": in_point, "out_point": out_point})
         return {"timeline": snapshot, "playhead": {"t": float(t_value), "clips": clips}}
+
+    def _version_duration(project_dir, version_id):
+        try:
+            version_int = int(str(version_id).lstrip("vV"))
+        except (TypeError, ValueError):
+            version_int = None
+        candidates = []
+        if version_int is not None:
+            candidates.append(project_dir / "v{}.json".format(version_int))
+        candidates.append(project_dir / "current.json")
+        for candidate in candidates:
+            try:
+                with candidate.open(encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except Exception:
+                continue
+            if "duration_seconds" in data:
+                try:
+                    return float(data["duration_seconds"])
+                except (TypeError, ValueError):
+                    pass
+            ends = [clip.get("tl_out", 0) for track in data.get("tracks", []) for clip in track.get("clips", [])] + [overlay.get("out", 0) for overlay in data.get("overlays", [])]
+            try:
+                return float(max(ends, default=0.0))
+            except (TypeError, ValueError):
+                return 0.0
+        return 0.0
+
+    @router.get("/api/compare")
+    def compare(request: Request, project: str = "", left: str = "", right: str = "", session=Depends(require_session)):
+        if isinstance(session, JSONResponse):
+            return session
+        if left and left == right:
+            return JSONResponse(status_code=400, content={"error": "left and right must be different versions."})
+        if not project:
+            return JSONResponse(status_code=404, content={"error": "Project not found."})
+        try:
+            loaded = store.open_project(project, work_dir)
+        except Exception:
+            return JSONResponse(status_code=404, content={"error": "Project not found."})
+        base = Path(work_dir) if work_dir is not None else Path(engine_config.work_dir())
+        project_dir = base / "projects" / project
+        base_dir = base.resolve()
+        def resolve_side(version_id):
+            version_dir = base_dir / "projects" / project
+            # History versions live in history.json (project/history.py):
+            # current version and snapshots map labels to version numbers.
+            try:
+                with (version_dir / "history.json").open(encoding="utf-8") as handle:
+                    history_state = json.load(handle)
+            except Exception:
+                history_state = {}
+            if isinstance(history_state, dict) and isinstance(history_state.get("snapshots"), dict) and version_id in history_state["snapshots"]:
+                pass
+            render_path = None
+            source = "preview"
+            for candidate in sorted((version_dir / "renders").glob("*{}*".format(version_id)) if (version_dir / "renders").is_dir() else [], key=lambda p: p.name):
+                if candidate.is_file():
+                    render_path = str(candidate)
+                    source = "render"
+                    break
+            if render_path is None:
+                renders_dir = base_dir / "renders"
+                if renders_dir.is_dir():
+                    for candidate in sorted(renders_dir.glob("*{}*".format(version_id)), key=lambda p: p.name):
+                        if candidate.is_file():
+                            render_path = str(candidate)
+                            source = "render"
+                            break
+            if render_path is None:
+                def _enqueue_preview(version_id=version_id, project_name=project):
+                    try:
+                        previews = base_dir / "previews"
+                        previews.mkdir(parents=True, exist_ok=True)
+                    except Exception:
+                        pass
+                    return {"preview": version_id, "project": project_name}
+                try:
+                    jobs.submit(_enqueue_preview, needs_gpu=False, kind="preview")
+                except Exception:
+                    pass
+                source = "preview"
+                render_path = None
+            return {"version_id": version_id, "render_path": render_path, "duration_seconds": _version_duration(project_dir, version_id), "source": source}
+        sides = [resolve_side(left), resolve_side(right)]
+        return {"left": sides[0], "right": sides[1]}
 
     @router.post("/api/login")
     async def login(request: Request):
