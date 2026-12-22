@@ -122,27 +122,102 @@ def _always(status, body):
     return lambda: (status, body)
 
 
-def test_live_publish_without_approval_is_refused(mock_config):
+def _approved_work_dir(tmp_path, job_id="j1"):
+    from project import approvals as approvals_module
+    from project import store as store_module
+
+    store_module.create_project("demo", "shorts", work_dir=tmp_path)
+    approval_id = approvals_module.request_approval(
+        "demo", render_job_id=job_id, message="approve", work_dir=tmp_path
+    )
+    approvals_module.decide_approval("demo", approval_id, "approved", work_dir=tmp_path)
+    return tmp_path
+
+
+def _patch_config(monkeypatch, config):
+    monkeypatch.setattr(publish_module, "get_config", lambda: config)
+
+
+def _token_spy(monkeypatch):
+    calls = []
+
+    def _spy():
+        calls.append(1)
+        return _FAKE_TOKEN
+
+    monkeypatch.setattr(publish_module, "_reelzy_token", _spy)
+    return calls
+
+
+def test_live_publish_without_approval_is_refused(mock_config, tmp_path, monkeypatch):
+    token_calls = _token_spy(monkeypatch)
     server = _MockServer(_always(200, {"url": "https://example.test/p/j1"}))
     try:
         with pytest.raises(ValueError) as excinfo:
-            publish(
-                "j1",
-                dry_run=False,
-                require_approval=True,
-                approved=False,
-                base_url=server.base_url,
-            )
-        assert str(excinfo.value) == "publish requires approval"
+            publish("j1", dry_run=False, work_dir=tmp_path)
+        assert str(excinfo.value) == "publish requires an approved approval for job 'j1'"
+        assert server.count == 0
+        assert token_calls == []
+    finally:
+        server.close()
+
+
+def test_approved_approval_for_another_job_does_not_count(mock_config, tmp_path, monkeypatch):
+    token_calls = _token_spy(monkeypatch)
+    _approved_work_dir(tmp_path, job_id="other")
+    server = _MockServer(_always(200, {"url": "https://example.test/p/j1"}))
+    try:
+        with pytest.raises(ValueError) as excinfo:
+            publish("j1", dry_run=False, work_dir=tmp_path)
+        assert str(excinfo.value) == "publish requires an approved approval for job 'j1'"
+        assert token_calls == []
         assert server.count == 0
     finally:
         server.close()
 
 
+def test_live_publish_requires_base_url_in_config(tmp_path, monkeypatch):
+    token_calls = _token_spy(monkeypatch)
+    _approved_work_dir(tmp_path)
+    _patch_config(monkeypatch, {"reelzy": {"api_token": _FAKE_TOKEN}})
+    server = _MockServer(_always(200, {"url": "https://example.test/p/j1"}))
+    try:
+        with pytest.raises(ValueError) as excinfo:
+            publish("j1", dry_run=False, work_dir=tmp_path)
+        assert str(excinfo.value) == "reelzy.base_url not configured"
+        assert token_calls == []
+        assert server.count == 0
+    finally:
+        server.close()
+
+
+def test_approved_publish_posts_to_config_base_url(tmp_path, monkeypatch):
+    _approved_work_dir(tmp_path)
+    server = _MockServer(_always(200, {"url": "https://example.test/p/j1"}))
+    try:
+        _patch_config(
+            monkeypatch,
+            {"reelzy": {"api_token": _FAKE_TOKEN, "base_url": server.base_url}},
+        )
+        result = publish("j1", dry_run=False, work_dir=tmp_path)
+        assert result["url"] == "https://example.test/p/j1"
+        assert server.count == 1
+        assert server.requests[0]["path"] == "/publish"
+    finally:
+        server.close()
+
+
+def test_publish_refuses_removed_caller_arguments():
+    with pytest.raises(TypeError):
+        publish("j1", dry_run=False, approved=True)
+    with pytest.raises(TypeError):
+        publish("j1", dry_run=False, base_url="http://example.test")
+
+
 def test_dry_run_makes_no_network_call(mock_config):
     server = _MockServer(_always(200, {"url": "https://example.test/p/j1"}))
     try:
-        result = publish("j1", dry_run=True, base_url=server.base_url)
+        result = publish("j1", dry_run=True)
         assert result["dry_run"] is True
         assert result["job_id"] == "j1"
         assert result["target"] == "reelzy"
@@ -152,16 +227,19 @@ def test_dry_run_makes_no_network_call(mock_config):
         server.close()
 
 
-def test_approved_publish_returns_the_portal_url(mock_config):
+def test_approved_publish_returns_the_portal_url(tmp_path, monkeypatch):
+    _approved_work_dir(tmp_path)
     server = _MockServer(_always(200, {"url": "https://example.test/p/j1"}))
     try:
+        _patch_config(
+            monkeypatch,
+            {"reelzy": {"api_token": _FAKE_TOKEN, "base_url": server.base_url}},
+        )
         result = publish(
             "j1",
             metadata={"title": "demo"},
             dry_run=False,
-            require_approval=True,
-            approved=True,
-            base_url=server.base_url,
+            work_dir=tmp_path,
         )
         assert result["url"] == "https://example.test/p/j1"
         assert result["job_id"] == "j1"
@@ -176,17 +254,16 @@ def test_approved_publish_returns_the_portal_url(mock_config):
         server.close()
 
 
-def test_http_400_raises_runtime_error_with_the_body_message(mock_config):
+def test_http_400_raises_runtime_error_with_the_body_message(tmp_path, monkeypatch):
+    _approved_work_dir(tmp_path)
     server = _MockServer(_always(400, {"message": "bad job"}))
     try:
+        _patch_config(
+            monkeypatch,
+            {"reelzy": {"api_token": _FAKE_TOKEN, "base_url": server.base_url}},
+        )
         with pytest.raises(RuntimeError) as excinfo:
-            publish(
-                "j1",
-                dry_run=False,
-                require_approval=True,
-                approved=True,
-                base_url=server.base_url,
-            )
+            publish("j1", dry_run=False, work_dir=tmp_path)
         assert "bad job" in str(excinfo.value)
         # A 4xx is refused immediately: no retry.
         assert server.count == 1
@@ -194,7 +271,8 @@ def test_http_400_raises_runtime_error_with_the_body_message(mock_config):
         server.close()
 
 
-def test_500_then_200_succeeds_after_retry_with_two_requests(mock_config):
+def test_500_then_200_succeeds_after_retry_with_two_requests(tmp_path, monkeypatch):
+    _approved_work_dir(tmp_path)
     responses = [(500, {"message": "boom"}), (200, {"url": "https://example.test/p/j1"})]
 
     def scripted():
@@ -202,31 +280,24 @@ def test_500_then_200_succeeds_after_retry_with_two_requests(mock_config):
 
     server = _MockServer(scripted)
     try:
-        result = publish(
-            "j1",
-            dry_run=False,
-            require_approval=True,
-            approved=True,
-            base_url=server.base_url,
+        _patch_config(
+            monkeypatch,
+            {"reelzy": {"api_token": _FAKE_TOKEN, "base_url": server.base_url}},
         )
+        result = publish("j1", dry_run=False, work_dir=tmp_path)
         assert result["url"] == "https://example.test/p/j1"
         assert server.count == 2
     finally:
         server.close()
 
 
-def test_missing_token_raises_value_error(mock_config, monkeypatch):
-    monkeypatch.setattr(publish_module, "get_config", lambda: {})
+def test_missing_token_raises_value_error(tmp_path, monkeypatch):
+    _approved_work_dir(tmp_path)
     server = _MockServer(_always(200, {"url": "https://example.test/p/j1"}))
     try:
+        _patch_config(monkeypatch, {"reelzy": {"base_url": server.base_url}})
         with pytest.raises(ValueError) as excinfo:
-            publish(
-                "j1",
-                dry_run=False,
-                require_approval=True,
-                approved=True,
-                base_url=server.base_url,
-            )
+            publish("j1", dry_run=False, work_dir=tmp_path)
         assert str(excinfo.value) == "reelzy.api_token not configured"
         assert server.count == 0
     finally:

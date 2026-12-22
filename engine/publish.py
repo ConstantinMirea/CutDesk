@@ -4,14 +4,16 @@
 
 * ``dry_run=True`` (the default) makes no network call and only reports what
   would be submitted;
-* a live publish with ``require_approval=True`` (the default) is refused with
-  ``ValueError('publish requires approval')`` unless the caller passes
-  ``approved=True``;
+* a live publish (``dry_run=False``) requires a stored approval record
+  for the ``job_id`` with status ``approved``
+  (``project.approvals.has_approved_approval``) and ``reelzy.base_url``
+  from config; the caller can never pass ``approved``,
+  ``require_approval`` or ``base_url``;
 * the Reelzy token is read read-only through the existing config loader
   (:func:`engine.config.get_config`, key ``reelzy.api_token``); a missing
   token raises ``ValueError('reelzy.api_token not configured')``;
-* the request is one JSON POST to ``base_url`` + ``/publish`` with the
-  Bearer token header; HTTP 4xx fails immediately with the response body
+* the request is one JSON POST to the config ``base_url`` + ``/publish``
+  with the Bearer token header; HTTP 4xx fails immediately with the response body
   message, HTTP 5xx and connection errors are retried up to 3 attempts total
   and then raised as ``RuntimeError``.
 
@@ -107,15 +109,13 @@ def publish(
     job_id: Any,
     target: str = "reelzy",
     metadata: Optional[Dict[str, Any]] = None,
-    require_approval: bool = True,
     dry_run: bool = True,
-    base_url: Optional[str] = None,
-    approved: bool = False,
+    work_dir=None,
 ) -> Dict[str, Any]:
     """Submit *job_id* to the *target* portal, or report what would happen.
 
-    Live publish is refused without approval: ``dry_run`` and
-    ``require_approval`` default to True and ``approved`` to False.
+    Live publish requires a stored approved approval for *job_id* and
+    ``reelzy.base_url`` in config; ``dry_run`` defaults to True.
     """
     job_id = str(job_id)
     if dry_run:
@@ -125,10 +125,15 @@ def publish(
             "target": target,
             "note": "publish of '{}' would be submitted to '{}'".format(job_id, target),
         }
-    if require_approval and not approved:
-        raise ValueError("publish requires approval")
+    from project import approvals as approvals_module
+
+    if not approvals_module.has_approved_approval(str(job_id), work_dir=work_dir):
+        raise ValueError("publish requires an approved approval for job '{}'".format(job_id))
+    config = get_config()
+    reelzy_config = config.get("reelzy") if isinstance(config, dict) else None
+    base_url = reelzy_config.get("base_url") if isinstance(reelzy_config, dict) else None
     if not base_url:
-        raise ValueError("publish requires a base_url for a live submission")
+        raise ValueError("reelzy.base_url not configured")
     token = _reelzy_token()
     url = str(base_url).rstrip("/") + PUBLISH_PATH
     payload = {"job_id": job_id, "target": target, "metadata": metadata or {}}
