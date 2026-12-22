@@ -53,14 +53,18 @@ class TimelineProject:
                 number = _clip_id_number(clip_id)
                 if number is not None:
                     highest_number = max(highest_number, number)
-                track["clips"].append({
+                saved_clip = {
                     "id": clip_id,
                     "asset_id": clip_data["asset_ref"],
                     "in_point": clip_data["src_in"],
                     "out_point": clip_data["src_out"],
                     "at": clip_data["tl_in"],
                     "source_duration": None,
-                })
+                }
+                for key in ("speed", "reverse", "freeze", "speed_ramp"):
+                    if key in clip_data:
+                        saved_clip[key] = clip_data[key]
+                track["clips"].append(saved_clip)
             instance.tracks.append(track)
         # A1823: never reset the counter to 1 after a reload. A persisted
         # counter names the next id to mint (clip-N -> id clip-N), and the
@@ -83,15 +87,19 @@ class TimelineProject:
         for track in self.tracks:
             new_clips = []
             for clip in track["clips"]:
-                tl_out = clip["at"] + (clip["out_point"] - clip["in_point"])
-                new_clips.append({
+                tl_out = clip["at"] + self._clip_timeline_duration(clip)
+                saved_clip = {
                     "clip_id": clip["id"],
                     "asset_ref": clip["asset_id"],
                     "src_in": clip["in_point"],
                     "src_out": clip["out_point"],
                     "tl_in": clip["at"],
                     "tl_out": tl_out,
-                })
+                }
+                for key in ("speed", "reverse", "freeze", "speed_ramp"):
+                    if key in clip:
+                        saved_clip[key] = clip[key]
+                new_clips.append(saved_clip)
                 if clip["asset_id"] not in project["asset_refs"]:
                     project["asset_refs"].append(clip["asset_id"])
             new_tracks.append({"track_id": track["id"], "kind": track["kind"], "clips": new_clips})
@@ -271,6 +279,97 @@ class TimelineProject:
         self.tracks = [self._find_track(tid) for tid in track_ids]
         self.edl_version += 1
 
+    def _clip_timeline_duration(self, clip):
+        speed = float(clip.get("speed", 1.0) or 1.0)
+        duration = (clip["out_point"] - clip["in_point"]) / speed
+        freeze = clip.get("freeze")
+        if isinstance(freeze, dict):
+            duration += float(freeze.get("duration", 0.0) or 0.0)
+        return duration
+
+    @staticmethod
+    def _validate_speed(speed):
+        if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not 0.25 <= speed <= 4.0:
+            raise ValueError("speed must be between 0.25 and 4.0; got {!r}".format(speed))
+        return float(speed)
+
+    def set_speed(self, clip_id, speed):
+        _, clip = self._find_clip(clip_id)
+        if clip is None:
+            raise KeyError(clip_id)
+        clip["speed"] = self._validate_speed(speed)
+        self.edl_version += 1
+
+    def set_speed_ramp(self, clip_id, keyframes):
+        track, clip = self._find_clip(clip_id)
+        if clip is None:
+            raise KeyError(clip_id)
+        if not keyframes:
+            raise ValueError("speed ramp requires at least one keyframe")
+        parsed = []
+        for keyframe in keyframes:
+            try:
+                when, speed = keyframe
+            except (TypeError, ValueError):
+                raise ValueError("speed ramp keyframes must be (time, speed) pairs") from None
+            parsed.append((when, speed))
+        times = [when for when, _ in parsed]
+        if any(isinstance(when, bool) or not isinstance(when, (int, float)) or when < 0 for when in times):
+            raise ValueError("ramp keyframe times must be numbers >= 0")
+        if any(times[index] >= times[index + 1] for index in range(len(times) - 1)):
+            raise ValueError("ramp keyframes must be sorted by time with strictly increasing times")
+        if times[0] != 0.0:
+            raise ValueError("first ramp keyframe must be at time 0.0")
+        speeds = [self._validate_speed(speed) for _, speed in parsed]
+        sub_clips = []
+        at = clip["at"]
+        for index, speed in enumerate(speeds):
+            segment_in = clip["in_point"] + float(times[index])
+            segment_out = clip["out_point"] if index == len(speeds) - 1 else clip["in_point"] + float(times[index + 1])
+            sub_clip = {
+                "id": clip["id"] if index == 0 else self._unique_clip_id(),
+                "asset_id": clip["asset_id"],
+                "in_point": float(segment_in),
+                "out_point": float(segment_out),
+                "at": float(at),
+                "source_duration": clip["source_duration"],
+                "speed": speed,
+            }
+            sub_clips.append(sub_clip)
+            at += self._clip_timeline_duration(sub_clip)
+        clips = track["clips"]
+        position = clips.index(clip)
+        clips[position:position + 1] = sub_clips
+        self.edl_version += 1
+
+    def freeze_frame(self, clip_id, at, duration):
+        track, clip = self._find_clip(clip_id)
+        if clip is None:
+            raise KeyError(clip_id)
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)) or duration <= 0:
+            raise ValueError("freeze duration must be positive")
+        if not clip["at"] <= at <= clip["at"] + self._clip_timeline_duration(clip):
+            raise ValueError("freeze_frame at must be inside the clip (including its end)")
+        target = clip
+        if clip["at"] < at < clip["at"] + self._clip_timeline_duration(clip):
+            self.split(clip_id, at)
+            _, target = self._find_clip(clip_id)
+        target["freeze"] = {"at": float(at), "duration": float(duration)}
+        for other in track["clips"]:
+            if other is not target and other["at"] >= float(at):
+                other["at"] += float(duration)
+        self.edl_version += 1
+
+    def reverse(self, clip_id):
+        _, clip = self._find_clip(clip_id)
+        if clip is None:
+            raise KeyError(clip_id)
+        duration = clip["out_point"] - clip["in_point"]
+        if duration > 60.0:
+            raise ValueError("reverse is limited to clips of 60 seconds or less; clip is {:.3f} s".format(duration))
+        clip["reverse"] = True
+        self.edl_version += 1
+
     def get_timeline(self):
         edl = {
             "width": self.width,
@@ -302,7 +401,7 @@ class TimelineProject:
         all_clips = []
         for track in self.tracks:
             for clip in track["clips"]:
-                tl_out = clip["at"] + (clip["out_point"] - clip["in_point"])
+                tl_out = clip["at"] + self._clip_timeline_duration(clip)
                 all_clips.append((track["id"], clip, tl_out))
 
         for track_id, clip, tl_out in all_clips:
