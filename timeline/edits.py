@@ -123,7 +123,6 @@ class TimelineProject:
             "source_duration": self.engine.probe(asset_id) if self.engine is not None else None,
         }
         target_track["clips"].append(clip)
-        self._total_duration += clip["out_point"] - clip["in_point"]
         self.edl_version += 1
         return clip["id"]
 
@@ -134,7 +133,7 @@ class TimelineProject:
         order. The transition is recorded on ``clip_b`` as a dict with the keys
         ``type`` and ``duration``. A non-cut transition with duration ``D``
         overlaps the two clips: the timeline total subtracts ``D`` exactly once
-        (``self._total_duration -= duration`` below).
+        (see ``_recompute_total_duration``, called from ``get_timeline``).
         """
         if type not in ("cut", "crossfade", "dip", "whip", "custom"):
             raise ValueError(
@@ -160,7 +159,6 @@ class TimelineProject:
                 "clip_b does not start exactly where clip_a ends; the clips must be adjacent"
             )
         clip_b["transition"] = {"type": type, "duration": duration}
-        self._total_duration -= duration
         self.edl_version += 1
 
     def trim(self, clip_id, new_in=None, new_out=None):
@@ -435,7 +433,19 @@ class TimelineProject:
         clip["reverse"] = True
         self.edl_version += 1
 
+    def _recompute_total_duration(self):
+        total = 0.0
+        for track in self.tracks:
+            for clip in track["clips"]:
+                total += self._clip_timeline_duration(clip)
+                transition = clip.get("transition")
+                if isinstance(transition, dict):
+                    total -= float(transition.get("duration", 0.0) or 0.0)
+        self._total_duration = total
+        return self._total_duration
+
     def get_timeline(self):
+        self._recompute_total_duration()
         edl = {
             "width": self.width,
             "height": self.height,
