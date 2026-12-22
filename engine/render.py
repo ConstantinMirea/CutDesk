@@ -27,6 +27,8 @@ from engine import ffmpeg as engine_ffmpeg
 from engine import gpu_lock
 from jobqueue import jobs
 
+DEFAULT_AUTO_SPLIT_MB = 100
+
 
 class _LiveModuleProxyType(type):
     def __getattribute__(cls, name):
@@ -208,11 +210,9 @@ def render(project: dict, preset: Preset) -> str:
         # command path any more (the bare scale= stretch is gone for good).
         # The engine plans via compose (assets context) so the argv, loudness
         # pass and fallback handling stay identical to before.
-        plan = engine.plan_render(
-            project, preset,
-            render_assets=render_assets, output_path=output_path,
-            requested_codec=requested_codec, fallback_codec=fallback_codec,
-            duration=duration,
+        plan = prepare_render_plan(
+            engine, project, preset, render_assets, output_path,
+            requested_codec, fallback_codec, duration,
         )
         primary = plan["command"]
         fallback = plan["fallback_command"]
@@ -248,6 +248,7 @@ def render(project: dict, preset: Preset) -> str:
         if video_codec != requested_codec:
             result["video_codec"] = video_codec
             result["requested_video_codec"] = requested_codec
+        result["parts"] = split_output_parts(output_path, preset, _auto_split_mb(project))
         _write_render_manifest(project, preset, output_path, primary, video_codec, result, measured,
                                render_assets)
         return result
@@ -368,6 +369,7 @@ def _write_render_manifest(project: dict, preset: Preset, output_path: Path, arg
         "output_sha256": str(result.get("sha256", "")),
         "duration_seconds": result.get("duration_seconds"),
         "size_bytes": result.get("size_bytes"),
+        "parts": list(result.get("parts", [])),
     }
     sidecar = output_path.parent / (output_path.name + ".render.json")
     sidecar.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -380,6 +382,113 @@ def _retarget(plan: list[str], video_codec: str, output_path: Path) -> list[str]
         argv[argv.index("-c:v") + 1] = video_codec
     argv[-1] = str(output_path)
     return argv
+
+
+def apply_preset_options(command, preset) -> list[str]:
+    """Apply preset audio/bitrate/loudness options to a copy of *command*."""
+    argv = list(command)
+    if not getattr(preset, "audio", True):
+        result: list[str] = []
+        index = 0
+        while index < len(argv):
+            token = argv[index]
+            if token == "-map" and index + 1 < len(argv) and argv[index + 1] == "[audioout]":
+                index += 2
+                continue
+            if token in ("-c:a", "-ar") and index + 1 < len(argv):
+                index += 2
+                continue
+            if token.startswith("[audioout]"):
+                index += 1
+                continue
+            result.append(token)
+            index += 1
+        # Cut filter_complex at first semicolon after [_videoout].
+        if "-filter_complex" in result:
+            idx = result.index("-filter_complex") + 1
+            if idx < len(result):
+                fc = result[idx]
+                pos = fc.find("[_videoout]")
+                if pos != -1:
+                    semi = fc.find(";", pos)
+                    if semi != -1:
+                        result[idx] = fc[:semi]
+        if "-progress" in result:
+            result.insert(result.index("-progress"), "-an")
+        else:
+            result.append("-an")
+        return result
+    if "-c:a" in argv and argv.index("-c:a") + 1 < len(argv):
+        argv[argv.index("-c:a") + 1] = str(getattr(preset, "audio_codec", ""))
+    loudness_target = getattr(preset, "loudness_target", None)
+    if loudness_target is not None and "-filter_complex" in argv:
+        idx = argv.index("-filter_complex") + 1
+        if idx < len(argv):
+            def _fmt(value):
+                return str(int(value)) if float(value).is_integer() else str(value)
+            argv[idx] = re.sub(r"loudnorm=I=[^:;,]+", f"loudnorm=I={_fmt(loudness_target)}", argv[idx])
+    insertions: list[str] = []
+    if getattr(preset, "video_bitrate_cap", None):
+        insertions.extend(["-b:v", str(preset.video_bitrate_cap)])
+    if getattr(preset, "audio_bitrate_cap", None):
+        insertions.extend(["-b:a", str(preset.audio_bitrate_cap)])
+    if getattr(preset, "fast", False):
+        insertions.extend(["-preset", "fast"])
+    if insertions:
+        if "-progress" in argv:
+            argv[argv.index("-progress"):argv.index("-progress")] = insertions
+        else:
+            argv.extend(insertions)
+    return argv
+
+
+def prepare_render_plan(engine, project, preset, render_assets, output_path, requested_codec, fallback_codec, duration) -> dict:
+    if getattr(preset, "audio", True):
+        plan = engine.plan_render(
+            project, preset,
+            render_assets=render_assets, output_path=output_path,
+            requested_codec=requested_codec, fallback_codec=fallback_codec,
+            duration=duration,
+        )
+        if "command" in plan:
+            plan = dict(plan)
+            plan["command"] = apply_preset_options(plan["command"], preset)
+        if plan.get("fallback_command") is not None:
+            plan["fallback_command"] = apply_preset_options(plan["fallback_command"], preset)
+        return plan
+    plan = compose.build_render_plan(project, preset, render_assets)
+    output = Path(output_path)
+    command = apply_preset_options(_retarget(plan, requested_codec, output), preset)
+    fallback = apply_preset_options(_retarget(plan, fallback_codec, output), preset) if fallback_codec else None
+    return {"command": command, "fallback_command": fallback, "output_path": str(output_path), "duration": duration, "nvdec": False, "measured": {}}
+
+
+def _auto_split_mb(project) -> float:
+    try:
+        return float((project or {}).get("auto_split_mb", DEFAULT_AUTO_SPLIT_MB))
+    except (TypeError, ValueError):
+        return float(DEFAULT_AUTO_SPLIT_MB)
+
+
+def split_output_parts(output_path, preset, auto_split_mb=DEFAULT_AUTO_SPLIT_MB) -> list[dict]:
+    path = Path(output_path)
+    limit = int(float(auto_split_mb) * 1024 * 1024)
+    if getattr(preset, "max_bytes", None) is not None:
+        limit = min(limit, int(preset.max_bytes))
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return []
+    if size <= limit:
+        return []
+    pattern = path.parent / f"{path.stem}-part-%03d{path.suffix}"
+    command = ["ffmpeg", "-y", "-i", str(path), "-c", "copy", "-map", "0", "-f", "segment", "-fs", str(limit), str(pattern)]
+    run_ffmpeg(command, lambda *_: None, lambda: None)
+    parts: list[dict] = []
+    for part in sorted(path.parent.glob(f"{path.stem}-part-*{path.suffix}")):
+        if part.is_file():
+            parts.append({"path": str(part), "sha256": _sha256_file(part)})
+    return parts
 
 
 def _is_gpu_codec(codec: str) -> bool:
