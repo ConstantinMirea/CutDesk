@@ -46,6 +46,27 @@ def _require_registered_asset(asset_id: str) -> None:
         ) from None
 
 
+def _asset_kind(asset_id: str) -> str:
+    """A1965: the track kind for a newly created track, derived from the asset.
+
+    A registered asset whose probe has no video stream is audio-only and gets
+    kind "audio"; every other registered asset (video or image) and every
+    unknown or legacy path asset id gets kind "video".
+    """
+    from project import assets
+
+    try:
+        entry = assets.get_asset_info(asset_id)
+    except (ValueError, KeyError, TypeError):
+        return "video"
+    probe = entry.get("probe") if isinstance(entry, dict) else None
+    if not isinstance(probe, dict):
+        return "video"
+    if not probe.get("video_codec") and not probe.get("width") and not probe.get("height"):
+        return "audio"
+    return "video"
+
+
 def _add_clip(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "add_clip"))
     track = str(_require(args, "track", "add_clip"))
@@ -65,7 +86,7 @@ def _add_clip(args: Job) -> Job:
     project = store.open_project(project_id)
     timeline = TimelineProject.from_project(project)
     if timeline._find_track(track) is None:
-        timeline.add_track(track, track)
+        timeline.add_track(track, _asset_kind(asset_id))
     clip_id = timeline.add_clip(track, asset_id, in_point, out_point, at)
     store.save_project(timeline.to_project(project))
     return {"result": {"clip_id": clip_id, "project_id": project_id, "track": track, "asset_id": asset_id},
