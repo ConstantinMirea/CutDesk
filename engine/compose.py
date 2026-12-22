@@ -691,6 +691,68 @@ def audio_filters(clip) -> list[str]:
     return filters
 
 
+def _clip_audio_length(clip) -> float:
+    """A1968: the clip's own audio length in seconds.
+
+    ``src_out - src_in`` wins; a non-positive value falls back to the
+    timeline span ``tl_out - tl_in``. This is the clock the clip's fades
+    are anchored to: a fade-out must start at ``length - fade_out_s`` on
+    the clip's OWN timeline, not at the end of the concatenated stream.
+    """
+    clip_len = float(clip.get("src_out") or 0) - float(clip.get("src_in") or 0)
+    if clip_len <= 0:
+        clip_len = float(clip.get("tl_out") or 0) - float(clip.get("tl_in") or 0)
+    return clip_len
+
+
+def _entry_audio_chain(clip) -> list[str]:
+    """A1968: one clip's audio filter list: own filters, keyframes, fades.
+
+    Shared by the adelay legs (_delayed_labels) and the acrossfade legs so
+    every boundary gets the same envelope treatment; the fades carry
+    ``duration=clip_len`` so the fade-out is anchored at
+    ``clip_len - fade_out_s`` on the clip's own clock.
+    """
+    clip = clip or {}
+    filters = audio_filters(clip)
+    envelope: list[str] = []
+    if clip.get("volume_keyframes"):
+        envelope.append(set_volume("env", clip["volume_keyframes"]))
+    if clip.get("fade_in_s") or clip.get("fade_out_s"):
+        fade_fragment = fade(
+            "env",
+            clip.get("fade_in_s"),
+            clip.get("fade_out_s"),
+            duration=_clip_audio_length(clip),
+        )
+        if fade_fragment:
+            envelope.append(fade_fragment)
+    return filters + envelope
+
+
+def _picture_fade_chain(clip) -> list[str]:
+    """A1968: video fade filters for a picture clip, before the join.
+
+    A clip carrying ``fade_in_s`` / ``fade_out_s`` fades its picture from
+    and to black over the same durations its sound fades: fade-in
+    ``fade=t=in:st=0:d=<in_s>`` and fade-out
+    ``fade=t=out:st=<clip_len - out_s>:d=<out_s>`` (start clamped at 0,
+    clip_len from src_out - src_in, fallback tl_out - tl_in). A clip with
+    no fade durations gets no filter and its label is unchanged.
+    """
+    clip = clip or {}
+    clip_len = _clip_audio_length(clip)
+    chain: list[str] = []
+    in_s = float(clip.get("fade_in_s") or 0) or 0.0
+    out_s = float(clip.get("fade_out_s") or 0) or 0.0
+    if in_s > 0:
+        chain.append(f"fade=t=in:st=0:d={in_s:g}")
+    if out_s > 0:
+        start = max(0.0, clip_len - out_s)
+        chain.append(f"fade=t=out:st={start:g}:d={out_s:g}")
+    return chain
+
+
 # ---------------------------------------------------------------------------
 # A1928: transitions - recorded transitions turn the plain concat join into an
 # xfade chain (fade / fadeblack / slideleft+gblur / a custom expr), each video
@@ -788,32 +850,54 @@ def _xfade_pair_fragments(fragments: list, left_label: str, right_label: str,
 def _acrossfade_fragments(pairs: list) -> tuple[list, list, set]:
     """A1928: one acrossfade per video xfade boundary (audio pairing).
 
-    *pairs* is a list of (left_input_index, right_input_index, duration).
+    *pairs* is a list of (left_clip, right_clip, duration); each clip is the
+    clip dict itself. A1968: each leg carries the clip's envelope chain
+    (_entry_audio_chain: own audio filters, volume keyframes, fades anchored
+    on the clip's own clock) so a crossed boundary never drops the clips'
+    fades; the raw [N:a] labels never reach acrossfade directly.
     Returns (fragments, labels, consumed_input_indices); an audio input feeding
     more than one acrossfade is split with asplit first.
     """
     usage: dict = {}
+    clips_by_index: dict = {}
     for left, _right, _duration in pairs:
-        for index in (left, _right):
+        for clip in (left, _right):
+            index = int(clip["input_index"])
             usage[index] = usage.get(index, 0) + 1
+            clips_by_index[index] = clip.get("clip") or {}
     fragments: list = []
     next_use: dict = {}
     for index, count in usage.items():
         if count > 1:
             split_labels = "".join("[acsp{}_{}]".format(index, use) for use in range(count))
-            fragments.append("[{}:a]asplit={}{}".format(index, count, split_labels))
+            # A1968: the envelope chain applies BEFORE the split, so every
+            # leg of a twice-crossed clip carries the fade/keyframes.
+            chain = _entry_audio_chain(clips_by_index[index])
+            prefix = (",".join(chain).replace("[env]", "") + ",") if chain else ""
+            fragments.append("[{}:a]{}asplit={}{}".format(index, prefix, count, split_labels))
             next_use[index] = 0
+
+    def _leg_label(clip, tag: str) -> str:
+        """A1968: one acrossfade leg - the clip's filtered audio chain."""
+        index = int(clip["input_index"])
+        chain = _entry_audio_chain(clip.get("clip") or {})
+        if not chain:
+            # No envelope at all: the raw input label, as before.
+            return "[{}:a]".format(index)
+        if usage.get(index, 0) > 1:
+            # One input feeds two boundaries: the asplit already split it.
+            return "[acsp{}_{}]".format(index, next_use.get(index, 0))
+        # The envelope chain is relabelled onto a dedicated leg label; the
+        # [env] output of the envelope fragments is dropped so the leg label
+        # feeds the acrossfade filter.
+        return "{}[{}]".format(",".join(chain).replace("[env]", ""), tag)
+
     labels: list = []
-    for left, right, duration in pairs:
-        left_label = (
-            "[acsp{}_{}]".format(left, next_use.get(left, 0)) if usage.get(left, 0) > 1
-            else "[{}:a]".format(left)
-        )
-        right_label = (
-            "[acsp{}_{}]".format(right, next_use.get(right, 0)) if usage.get(right, 0) > 1
-            else "[{}:a]".format(right)
-        )
-        for index in (left, right):
+    for position, (left, right, duration) in enumerate(pairs):
+        left_label = _leg_label(left, "acrossL{}".format(position))
+        right_label = _leg_label(right, "acrossR{}".format(position))
+        for clip in (left, right):
+            index = int(clip["input_index"])
             if usage.get(index, 0) > 1:
                 next_use[index] = next_use.get(index, 0) + 1
         out_label = "[across{}]".format(len(labels))
@@ -913,6 +997,9 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
             graph.append(f"[{entry['index']}:v]{fit},{normalise}[v{position}]")
         else:
             filters = clip_filters(entry.get("clip") or {})
+            # A1968: a clip's picture fades from/to black over the same
+            # durations its sound fades, BEFORE the clip joins the concat/xfade.
+            filters.extend(_picture_fade_chain(entry.get("clip") or {}))
             chain = (",".join(filters) + "," if filters else "") + fit
             graph.append(f"[{entry['index']}:v]{chain},{normalise}[v{position}]")
         video_labels.append(f"[v{position}]")
@@ -963,7 +1050,8 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
                 and _clip_has_audio(left_clip, ctx["assets"])
                 and _clip_has_audio(right_clip, ctx["assets"])):
             boundary_audio_pairs.append((
-                left_entry["index"], right_entry["index"],
+                {"input_index": left_entry["index"], "clip": left_clip},
+                {"input_index": right_entry["index"], "clip": right_clip},
                 float(transition.get("duration", 0.0) or 0.0),
             ))
     across_fragments: list = []
@@ -1026,22 +1114,14 @@ def _delayed_labels(entries: list[dict], preset: Preset, prefix: str = "a") -> t
         delay = "|".join([str(at_ms)] * 2)
         label = f"[{prefix}{position}]"
         clip = entry.get("clip") or {}
-        filters = audio_filters(clip)
-        # A1932: envelope filters sit between the clip's own audio filters
-        # and adelay, so the keyframe clock runs on the clip's audio and
-        # adelay only positions the result on the timeline.
-        envelope: list[str] = []
-        if clip.get("volume_keyframes"):
-            envelope.append(set_volume("env", clip["volume_keyframes"]))
-        if clip.get("fade_in_s") or clip.get("fade_out_s"):
-            fade_fragment = fade(
-                "env",
-                clip.get("fade_in_s"),
-                clip.get("fade_out_s"),
-            )
-            if fade_fragment:
-                envelope.append(fade_fragment)
-        if filters or envelope:
+        own = audio_filters(clip)
+        filters = _entry_audio_chain(clip)
+        # A1932/A1968: envelope filters sit between the clip's own audio
+        # filters and adelay, so the keyframe clock runs on the clip's audio
+        # and the fade-out is anchored at clip_len - fade_out_s on the clip's
+        # own clock; adelay only positions the result on the timeline.
+        envelope = filters[len(own):]
+        if own or envelope:
             chain = ",".join(filters + envelope)
             if envelope:
                 # Re-label the envelope chain onto the bus label: the

@@ -74,13 +74,18 @@ def set_volume(target, keyframes):
     return f"volume='{_volume_expression(keyframes)}':eval=frame{_label(str(target))}"
 
 
-def fade(target, in_s=None, out_s=None, curve="tri"):
+def fade(target, in_s=None, out_s=None, curve="tri", duration=None):
     """Return ``afade`` filters for the given fade-in / fade-out durations.
 
     When both durations are ``None`` the ``MUSIC_BED_DEFAULTS`` music-bed
     defaults apply; a single ``None`` means no fade on that side. Both
     durations of 0 return ``""``. The output of the last filter is labelled
     after *target*.
+
+    A1968: *duration* is the clip's own audio length in seconds. When it is
+    given the fade-out is anchored at ``max(0, duration - out_s)`` so a
+    ``afade=t=out`` never silences a longer clip from its head; without it
+    the fade-out keeps the historical "from the end of the stream" form.
     """
     if in_s is None and out_s is None:
         in_s = MUSIC_BED_DEFAULTS["fade_in_s"]
@@ -97,5 +102,9 @@ def fade(target, in_s=None, out_s=None, curve="tri"):
     if in_s > 0:
         parts.append(f"afade=t=in:st=0:d={_fmt(in_s)}:c={curve}")
     if out_s > 0:
-        parts.append(f"afade=t=out:d={_fmt(out_s)}:c={curve}")
+        if duration is None:
+            out_start = 0.0
+        else:
+            out_start = max(0.0, float(duration) - out_s)
+        parts.append(f"afade=t=out:st={_fmt(out_start)}:d={_fmt(out_s)}:c={curve}")
     return ",".join(parts) + _label(str(target))
