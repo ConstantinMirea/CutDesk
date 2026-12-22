@@ -94,16 +94,19 @@ def _import_from_source(args: Job) -> Job:
 def _publish(args: Job) -> Job:
     """A1914: submit a finished job to the Reelzy portal publish target.
 
-    Follows the ``_export`` pattern: live publish is refused without approval
-    (``require_approval`` defaults True, ``approved`` defaults False) and the
-    dry-run flag is honoured before the engine module is imported.
+    Follows the ``_export`` pattern, but live publish approval comes only
+    from a stored approval record and the base URL only from config, so
+    neither is accepted here; the dry-run flag is honoured before the
+    engine module is imported.
     """
+    if "base_url" in args:
+        raise ValueError("base_url is not accepted; set reelzy.base_url in config")
+    if "approved" in args or "require_approval" in args:
+        raise ValueError("approved and require_approval are not accepted; the web approvals page decides")
     job_id = str(_require(args, "job_id", "publish"))
     target = str(args.get("target", "reelzy"))
     metadata = args.get("metadata") or {}
-    require_approval = bool(args.get("require_approval", True))
     dry_run = bool(args.get("dry_run", True))
-    approved = bool(args.get("approved", False))
     if _dry(args) or dry_run:
         return _dry_run_result(
             "publish",
@@ -116,10 +119,7 @@ def _publish(args: Job) -> Job:
         job_id,
         target=target,
         metadata=metadata,
-        require_approval=require_approval,
         dry_run=False,
-        approved=approved,
-        base_url=args.get("base_url"),
     )
     return {"result": result, "note": result["note"]}
 
@@ -205,9 +205,7 @@ def register(registry) -> None:
                 "job_id": {"type": "string"},
                 "target": {"type": "string", "default": "reelzy"},
                 "metadata": {"type": "object", "default": {}},
-                "require_approval": {"type": "boolean", "default": True},
                 "dry_run": {"type": "boolean", "default": True},
-                "approved": {"type": "boolean", "default": False},
             },
             ["job_id"],
         ),

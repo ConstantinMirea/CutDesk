@@ -187,3 +187,11 @@ def list_approvals(work_dir=None) -> list:
             entry["project"] = name
             entries.append(entry)
     return entries
+
+
+def has_approved_approval(job_id, work_dir=None) -> bool:
+    """True only when a stored approval for *job_id* has status ``approved``."""
+    for entry in list_approvals(work_dir):
+        if entry.get("render_job_id") == str(job_id) and entry.get("status") == "approved":
+            return True
+    return False

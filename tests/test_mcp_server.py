@@ -1207,3 +1207,41 @@ def test_tools_agent_refresh_includes_late_write_tools_and_excludes_reads():
         tools_module.WRITE_TOOLS = original_write_tools
 
 
+def test_publish_tool_schema_has_no_caller_approval_or_base_url():
+    import cutdesk_mcp.tools as tools_module
+    import cutdesk_mcp.tools_io as tools_io_module
+
+    properties = tools_module.TOOLS["publish"][0]["properties"]
+    assert set(properties) == {"job_id", "target", "metadata", "dry_run"}
+    assert properties["dry_run"]["default"] is True
+    assert tools_module.TOOLS["publish"][0]["required"] == ["job_id"]
+
+    publish_module = types.ModuleType("engine.publish")
+    publish_module.publish = mock.MagicMock(return_value={"note": "published"})
+    saved_engine = sys.modules.get("engine")
+    saved_publish = sys.modules.get("engine.publish")
+    sys.modules["engine.publish"] = publish_module
+    # When engine is the session-wide MagicMock, ``from engine import publish``
+    # resolves via the parent attribute (tools_io imports lazily inside _publish).
+    saved_attr = getattr(saved_engine, "publish", None) if saved_engine is not None else None
+    if saved_engine is not None:
+        saved_engine.publish = publish_module
+    try:
+        with pytest.raises(ValueError):
+            tools_io_module._publish({"job_id": "j1", "approved": True})
+        with pytest.raises(ValueError):
+            tools_io_module._publish({"job_id": "j1", "base_url": "http://example.test"})
+        publish_module.publish.assert_not_called()
+    finally:
+        if saved_publish is None:
+            sys.modules.pop("engine.publish", None)
+        else:
+            sys.modules["engine.publish"] = saved_publish
+        if saved_engine is not None:
+            if saved_attr is None:
+                if "publish" in saved_engine.__dict__:
+                    delattr(saved_engine, "publish")
+            else:
+                saved_engine.publish = saved_attr
+
+
