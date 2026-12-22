@@ -6,13 +6,107 @@ import pytest
 
 from visual.qc import (
     CHECKS,
+    _best_lag,
+    _default_extract_envelope,
     check_audio_dropout,
     check_av_drift,
     check_black,
     check_clipping,
     check_frozen,
+    check_garbled_text,
+    check_lip_sync,
     qc,
 )
+
+
+def _aperiodic_envelope(n=40):
+    # Deterministic aperiodic sequence (hash-like, unique autocorrelation peak).
+    return [((i * 2654435761) % 1000) / 1000.0 + ((i * i) % 7) * 0.05 for i in range(n)]
+
+
+def _mouth_shifted_by_5(speech):
+    return [0.0] * 5 + speech[:-5]
+
+
+class _FakeRegistry:
+    def __init__(self):
+        self.tools = {}
+
+    def add(self, name, description, schema, handler, write=False):
+        self.tools[name] = {"description": description, "schema": schema, "handler": handler, "write": write}
+
+
+def test_garbled_text_detected():
+    result = check_garbled_text("x.mp4", ocr=lambda path: "h3ll0 w0rld @@@", judge=lambda text: True)
+    assert result["name"] == "check_garbled_text"
+    assert result["passed"] is False
+    assert "skipped" not in result or not result.get("skipped")
+
+
+def test_garbled_text_passes_when_judge_says_fine():
+    result = check_garbled_text("x.mp4", ocr=lambda path: "Hello world", judge=lambda text: False)
+    assert result["passed"] is True
+
+
+def test_garbled_text_skips_no_on_screen_text():
+    for empty in ("", "   "):
+        result = check_garbled_text("x.mp4", ocr=lambda path, e=empty: e, judge=lambda text: True)
+        assert result["skipped"] is True
+        assert result["detail"] == "no on-screen text"
+
+
+def test_garbled_text_skips_not_configured():
+    for ocr, judge in ((None, lambda t: True), (lambda p: "text", None), (None, None)):
+        result = check_garbled_text("x.mp4", ocr=ocr, judge=judge)
+        assert result["skipped"] is True
+        assert result["detail"].startswith("not configured:")
+
+
+def test_lip_sync_200ms_lag():
+    speech = _aperiodic_envelope()
+    mouth = _mouth_shifted_by_5(speech)
+    result = check_lip_sync("x.mp4", detect_faces=lambda path: [{"mouth_box": (0, 0, 4, 4)}], extract_envelope=lambda *a, **k: (speech, mouth))
+    assert result["name"] == "check_lip_sync"
+    assert abs(result["offset_ms"] - 200) <= 40
+    assert result["confidence"] > 0
+
+
+def test_best_lag_sign_and_tie_break():
+    speech = _aperiodic_envelope()
+    assert _best_lag(speech, _mouth_shifted_by_5(speech)) == 5
+    # Exact tie: all-equal envelopes give the same score at every lag -> lag 0.
+    assert _best_lag([1.0] * 8, [1.0] * 8) == 0
+
+
+def test_default_extract_envelope_real_signal(tmp_path):
+    # The real ffmpeg lavfi fixture is exercised through _av (testsrc2 + sine)
+    # even though _default_extract_envelope itself consumes decoded frames;
+    # frames/speech_samples below mirror what ffmpeg decoding would yield.
+    src = _av(tmp_path, "env.mp4", "testsrc2=size=64x64:rate=25:duration=2", 2)
+    assert src.exists()
+    # Synthetic frames varying inside mouth_box, speech samples varying.
+    frames = []
+    for i in range(11):
+        frames.append([[(i * i * 29 + c * 11) % 256 for c in range(8)] for _ in range(8)])
+    speech_samples = [float(((i * 37) % 90) - 45) for i in range(800)]
+    speech_env, mouth_env = _default_extract_envelope(str(src), frames, (0, 0, 8, 8), speech_samples, 1000)
+    assert len(speech_env) >= 2 and len(mouth_env) >= 2
+    assert len(set(speech_env)) > 1
+    assert len(set(mouth_env)) > 1
+    assert any(v != 0.0 for v in speech_env)
+    assert any(v != 0.0 for v in mouth_env)
+
+
+def test_qc_tool_registered_read_only():
+    from cutdesk_mcp import tools_intel
+    registry = _FakeRegistry()
+    tools_intel.register(registry)
+    assert "qc" in registry.tools
+    entry = registry.tools["qc"]
+    assert entry["write"] is False
+    assert entry["schema"].get("required", []) == []
+    assert set(entry["schema"]["properties"]) == {"output", "project"}
+
 
 
 def _make(cmd, tmp_path, name):

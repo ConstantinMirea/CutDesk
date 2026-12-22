@@ -85,6 +85,18 @@ def _compose_thumbnail(args: Job) -> Job:
                 len(result.get("outputs", [])), asset_id, result.get("time"))}
 
 
+def _qc(args: Job) -> Job:
+    from visual import qc as qc_module
+
+    path = args.get("output") or args.get("project")
+    if not path:
+        return {"result": {"passed": False, "overall": False, "checks": {}, "results": []},
+                "note": "qc requires 'output' or 'project' with a media path."}
+    result = qc_module.qc(path)
+    return {"result": result,
+            "note": "Ran quality checks on '{}' ({}).".format(path, "passed" if result.get("passed") else "failed")}
+
+
 def register(registry) -> None:
     """Register the intelligence tools on *registry*."""
     registry.add("detect_scenes",
@@ -119,3 +131,7 @@ def register(registry) -> None:
                           "work_dir": {"type": "string"}},
                          ["asset_id", "title"]),
                  _compose_thumbnail, write=True)
+    registry.add("qc",
+                 "Run quality checks (black/frozen frames, audio dropout/drift/clipping) on media.",
+                 _schema({"output": {"type": "string"}, "project": {"type": "string"}}, []),
+                 _qc, write=False)
