@@ -9,6 +9,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from timeline.edits import TimelineProject
 
 
+def test_total_duration_derived_via_real_store(tmp_path, monkeypatch):
+    import cutdesk_mcp.tools
+    from project import store
+
+    # store.DEFAULT_WORK_DIR is captured at import time, so redirect both the
+    # env var (per spec) and the store default; monkeypatch restores both.
+    monkeypatch.setenv("CUTDESK_WORK_DIR", str(tmp_path))
+    monkeypatch.setattr(store, "DEFAULT_WORK_DIR", str(tmp_path))
+
+    created = cutdesk_mcp.tools.TOOLS["create_project"][1]({"name": "dur", "preset": "shorts"})
+    project_id = created["result"]["name"]
+    add_clip = cutdesk_mcp.tools.TOOLS["add_clip"][1]
+    first = add_clip({"project_id": project_id, "track": "video", "asset_id": "media/a.mp4",
+                      "in": 0.0, "out": 5.0, "at": 0.0})["result"]["clip_id"]
+    add_clip({"project_id": project_id, "track": "video", "asset_id": "media/b.mp4",
+              "in": 0.0, "out": 3.0, "at": 5.0})
+    total = cutdesk_mcp.tools.TOOLS["get_timeline"][1]({"project_id": project_id})["result"]["edl"]["total_duration"]
+    assert total == pytest.approx(8.0)
+    assert total != 0.0
+    reloaded = TimelineProject.from_project(store.open_project(project_id))
+    assert reloaded.get_timeline()["edl"]["total_duration"] == pytest.approx(total)
+    cutdesk_mcp.tools.TOOLS["trim"][1]({"project_id": project_id, "clip_id": first, "in": 0.0, "out": 4.0})
+    after = cutdesk_mcp.tools.TOOLS["get_timeline"][1]({"project_id": project_id})["result"]["edl"]["total_duration"]
+    assert after == pytest.approx(total - 1.0)
+
+
 def test_add_clip_over_edl():
     project = TimelineProject()
     assert project.add_clip("video", "a1", 0.0, 5.0, 0.0) == "clip-1"
