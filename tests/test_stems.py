@@ -8,16 +8,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import wave
 from pathlib import Path
 
 import pytest
 
+from audio import stems as stems_module
 from audio.stems import (
     DemucsNotConfigured,
     GpuUnavailable,
     StemError,
     separate_stems,
 )
+from cutdesk_mcp.tools import TOOLS
+from engine import config as engine_config
 from project import assets as assets_module
 from timeline.edits import TimelineProject
 
@@ -78,6 +82,70 @@ def _fake_runner(written, *, backend=None):
         if backend is not None:
             written["held"] = backend.acquire_calls
     return runner
+
+
+def _make_real_wav(path: Path) -> Path:
+    """Write a short 0.1s mono 16-bit 8kHz wav with the stdlib wave module."""
+    with wave.open(str(path), "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(8000)
+        wav_file.writeframes(b"\x00\x00" * 800)
+    return path
+
+
+def _import_real_wav(tmp_path: Path, monkeypatch) -> str:
+    """Import a real wav through the real import_asset TOOLS handler.
+
+    CUTDESK_WORK_DIR points at tmp_path and engine.config is reloaded, so
+    import_asset registers under tmp_path (the canonical work dir). The
+    wav sits inside tmp_path, hence inside the allowed media roots.
+    """
+    monkeypatch.setenv("CUTDESK_WORK_DIR", str(tmp_path))
+    engine_config.reload()
+    wav_path = _make_real_wav(tmp_path / "source.wav")
+    imported = TOOLS["import_asset"][1]({"path": str(wav_path)})
+    return imported["result"]["asset_id"]
+
+
+def test_separate_stems_falls_back_to_canonical_registry(tmp_path, monkeypatch):
+    asset_id = _import_real_wav(tmp_path, monkeypatch)
+    result = stems_module.separate_stems(
+        asset_id, stems="both", work_dir=tmp_path / "stems",
+        backend=FakeBackend(), demucs_runner=_fake_runner({}),
+    )
+    assert result["status"] == "done"
+    registry = assets_module.load_registry()
+    for stem_id in (result["stems"]["vocals"], result["stems"]["music"]):
+        assert stem_id in registry
+        assert registry[stem_id]["probe"]["sha256"] == stem_id
+
+
+def test_separate_stems_handler_uses_canonical_fallback(tmp_path, monkeypatch):
+    asset_id = _import_real_wav(tmp_path, monkeypatch)
+    try:
+        response = TOOLS["separate_stems"][1]({"asset_id": asset_id})
+    except (DemucsNotConfigured, ValueError) as err:
+        message = str(err)
+        assert "unknown asset_id" not in message
+        assert "missing asset" not in message.lower()
+        assert "demucs not configured" in message.lower()
+        return
+    payload = response.get("result", {})
+    assert payload.get("status") == "waiting_gpu"
+    assert "unknown asset_id" not in str(payload)
+
+
+def test_separate_stems_unknown_asset_names_canonical_index(tmp_path, monkeypatch):
+    monkeypatch.setenv("CUTDESK_WORK_DIR", str(tmp_path))
+    engine_config.reload()
+    missing_id = "0" * 64
+    with pytest.raises(StemError) as excinfo:
+        stems_module.separate_stems(missing_id, work_dir=tmp_path / "stems",
+                                     backend=FakeBackend(), demucs_runner=_fake_runner({}))
+    message = str(excinfo.value)
+    assert missing_id in message
+    assert str(tmp_path / "assets" / "index.json") in message
 
 
 def test_replace_audio_start_and_sync():
