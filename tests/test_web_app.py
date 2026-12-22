@@ -27,6 +27,18 @@ def clock() -> FakeClock:
 
 @pytest.fixture
 def client(tmp_path, clock):
+    # test_mcp_server's session-wide MagicMock install leaves web.app.jobs
+    # bound to the jobqueue.jobs MagicMock (whose list_jobs() returns []) even
+    # after teardown restores sys.modules. Rebind both bindings to the genuine
+    # module conftest restored before each test.
+    import sys
+    import unittest.mock
+
+    import web.app as web_app_module
+
+    if not isinstance(sys.modules.get("jobqueue.jobs"), unittest.mock.MagicMock):
+        globals()["jobs"] = sys.modules["jobqueue.jobs"]
+        web_app_module.jobs = sys.modules["jobqueue.jobs"]
     (tmp_path / "projects" / "alpha").mkdir(parents=True)
     (tmp_path / "projects" / "demo").mkdir(parents=True)
     app = create_ui_app(
