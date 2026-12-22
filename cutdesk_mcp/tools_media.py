@@ -258,7 +258,7 @@ def _transcribe_caption(args: Job) -> Job:
     # audio stream), never pass the project id. Errors name what to fix.
     try:
         path = assets.resolve_project_media(project_id, asset_id=args.get("asset_id"),
-                                            track_kinds=("voice", "video"), require_audio=True)
+                                            track_kinds=("voice", "video", "audio"), require_audio=True)
     except ValueError as error:
         return {"result": {"error": str(error)},
                 "note": "No audio stream in asset '{}'; add a voice or video clip with audio".format(project_id)}
