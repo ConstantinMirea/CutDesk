@@ -102,6 +102,43 @@ def _registry_count() -> int:
     return len(cutdesk_mcp.tools.TOOLS)
 
 
+PLUGIN_TOOL_NAMES = (
+    "list_presets", "list_fonts", "list_luts", "list_templates", "list_brand_kit",
+)
+
+
+def test_app_build_does_not_pollute_global_tools(gen, monkeypatch):
+    """A1883 regression: building the app must not write plugin tools into TOOLS.
+
+    Importing cutdesk_mcp.server builds the module-level app; create_app()
+    then builds a second one. The module-global cutdesk_mcp.tools.TOOLS must
+    stay at the 41 built-in tools (no mirror/plugin names, generated
+    reference still matches), while the transport's local registry still
+    serves the five plugin/mirror tools alongside the built-ins.
+    """
+    import cutdesk_mcp.server
+    import cutdesk_mcp.tools
+
+    monkeypatch.setenv("CUTDESK_MCP_TOKEN", "test-bearer-a1883")
+    app = cutdesk_mcp.server.create_app()
+    # (a) still 41 built-ins after the app was built
+    assert len(cutdesk_mcp.tools.TOOLS) == 41
+    # (b) no plugin/mirror tool leaked into the global registry
+    for name in PLUGIN_TOOL_NAMES:
+        assert name not in cutdesk_mcp.tools.TOOLS, name
+    # (c) the generated reference still matches the checked-in file
+    assert gen.render_reference() == _reference_text()
+    # (d) the transport's local registry serves the plugin tools + built-ins
+    local_registry = getattr(app.state, "mcp_registry", None)
+    if local_registry is None:
+        import cutdesk_mcp.transport
+
+        local_registry = cutdesk_mcp.transport._build_transport_registry()
+    for name in PLUGIN_TOOL_NAMES:
+        assert name in local_registry, name
+    assert set(cutdesk_mcp.tools.TOOLS) <= set(local_registry)
+
+
 def test_readme_config_and_deliverables():
     """README documents every config.toml key and the Phase 8 sections."""
     with _CONFIG_TOML.open("rb") as handle:

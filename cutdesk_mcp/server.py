@@ -151,7 +151,11 @@ def create_app() -> FastAPI:
         return {"status": "ok", "version": app.version,
                 "tool_count": len(tools_module.TOOLS)}
 
-    register_mcp_routes(app, token)
+    # A1883: register_mcp_routes builds a transport-local registry (a copy of
+    # tools_module.TOOLS plus the resource-mirror tools) and returns it;
+    # tools_module.TOOLS itself is never written, so app builds do not
+    # pollute the module-global built-in registry (41 tools).
+    app.state.mcp_registry = register_mcp_routes(app, token)
 
     return app
 

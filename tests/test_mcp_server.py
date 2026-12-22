@@ -269,6 +269,12 @@ def setup_module() -> None:
     os.environ['CUTDESK_MCP_TOKEN'] = TEST_BEARER
     # Import the server first: it restores the base _TIMELINES export that
     # cutdesk_mcp.tools imports from cutdesk_mcp.tools_core (A1739 removed it).
+    # A1883 fix-forward: purge any pre-cached cutdesk_mcp modules first so the
+    # module-level app is rebuilt fresh against the mocks above and
+    # TEST_BEARER, instead of serving a stale-token app cached by an earlier
+    # test file's import. teardown restores _sys_modules_before.
+    for _n in [n for n in list(sys.modules) if n == 'cutdesk_mcp' or n.startswith('cutdesk_mcp.')]:
+        del sys.modules[_n]
     import cutdesk_mcp.server as server_module  # noqa: F401  (imported for its app)
     import cutdesk_mcp.tools as tools_module
     tools_module._TIMELINES.clear()
