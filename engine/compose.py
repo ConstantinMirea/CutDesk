@@ -526,6 +526,28 @@ def _stage_reframe(ctx: dict[str, Any]) -> None:
     ctx["reframe"] = reframe_mod.reframe(project, **settings)
 
 
+def _stage_cleanup(ctx: dict[str, Any]) -> None:
+    """A1939: stabilise, denoise and sharpen filters when render_settings.cleanup is set."""
+    settings = ((ctx.get("project") or {}).get("render_settings") or {}).get("cleanup")
+    if not settings:
+        return
+    import visual.cleanup as cleanup_mod
+
+    filters = []
+    if settings.get("stabilise"):
+        stab = cleanup_mod.stabilise(
+            settings["stabilise"] if isinstance(settings["stabilise"], dict) else {"width": 1920, "height": 1080},
+            transforms_path=settings.get("transforms_path"),
+        )
+        filters.append(stab["pass2_filter"])
+        ctx["cleanup_note"] = stab["note"]
+    if settings.get("denoise"):
+        filters.append(cleanup_mod.denoise(settings["denoise"]))
+    if settings.get("sharpen"):
+        filters.append(cleanup_mod.sharpen(settings["sharpen"]))
+    ctx["cleanup"] = filters
+
+
 def atempo_chain(speed: float) -> list[str]:
     links = []
     remaining = float(speed)
@@ -1163,4 +1185,5 @@ register_stage({"name": "logo", "apply": _stage_logo})
 register_stage({"name": "captions", "apply": _stage_captions})
 register_stage({"name": "loudnorm", "apply": _stage_loudnorm})
 register_stage({"name": "reframe", "apply": _stage_reframe})
+register_stage({"name": "cleanup", "apply": _stage_cleanup})
 register_stage({"name": "kenburns", "apply": _stage_kenburns})
