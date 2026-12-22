@@ -152,6 +152,18 @@ def remove_silence(project_id, track="audio", threshold_db=-40.0, min_len=0.5,
     return {"ops": ops, "removed_seconds": removed_seconds, "track": track}
 
 
+def _as_scalar_float(value):
+    if hasattr(value, "flat"):
+        if getattr(value, "size", 1) == 0:
+            return 0.0
+        return float(value.flat[0])
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return 0.0
+        return _as_scalar_float(value[0])
+    return float(value)
+
+
 def detect_beats(path):
     """Return ``{"beats": [...], "bpm": float, "confidence": float}``.
 
@@ -185,14 +197,14 @@ def detect_beats(path):
         tempo, beats = librosa.beat.beat_track(y=y, sr=sr, units="time")
     beats = list(beats) if beats is not None else []
     if beats and hasattr(librosa, "frames_to_time") and all(
-        float(b).is_integer() for b in beats
+        _as_scalar_float(b).is_integer() for b in beats
     ):
         try:
-            beats = [float(b) for b in librosa.frames_to_time(beats, sr=sr)]
+            beats = [_as_scalar_float(b) for b in librosa.frames_to_time(beats, sr=sr)]
         except Exception:
             pass
-    beats = sorted(float(b) for b in beats)
-    bpm = float(tempo) if tempo is not None else 0.0
+    beats = sorted(_as_scalar_float(b) for b in beats)
+    bpm = _as_scalar_float(tempo) if tempo is not None else 0.0
     if len(beats) < 2 or bpm <= 0.0:
         confidence = 0.0 if not beats else 0.5
     else:
@@ -240,7 +252,7 @@ def snap_cuts_to_beats(project_id, track="video", music_track="audio",
         else:
             unsnapped.append({"clip_id": clip["clip_id"], "from": tl_in})
     result = {"snapped": snapped, "unsnapped": unsnapped, "beats": beats,
-              "bpm": float(detected.get("bpm", 0.0)), "confidence": confidence}
+              "bpm": _as_scalar_float(detected.get("bpm", 0.0)), "confidence": confidence}
     if dry_run or not snapped:
         return result
     from timeline.edits import TimelineProject
