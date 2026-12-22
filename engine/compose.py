@@ -482,6 +482,52 @@ def _stage_reframe(ctx: dict[str, Any]) -> None:
     ctx["reframe"] = reframe_mod.reframe(project, **settings)
 
 
+def atempo_chain(speed: float) -> list[str]:
+    links = []
+    remaining = float(speed)
+    while remaining > 2.0:
+        links.append(2.0)
+        remaining /= 2.0
+    while remaining < 0.5:
+        links.append(0.5)
+        remaining /= 0.5
+    links.append(remaining)
+    return [f"atempo={link}" for link in links]
+
+
+def _freeze_duration(clip: dict) -> float:
+    freeze = clip.get("freeze")
+    if isinstance(freeze, dict):
+        return float(freeze.get("duration", 0.0) or 0.0)
+    return 0.0
+
+
+def clip_filters(clip) -> list[str]:
+    filters = []
+    if clip.get("reverse"):
+        filters.append("reverse")
+    speed = float(clip.get("speed", 1.0) or 1.0)
+    if speed != 1.0:
+        filters.append(f"setpts=PTS/{speed:g}")
+    duration = _freeze_duration(clip)
+    if duration > 0:
+        filters.append(f"tpad=stop_mode=clone:stop_duration={duration:g}")
+    return filters
+
+
+def audio_filters(clip) -> list[str]:
+    filters = []
+    if clip.get("reverse"):
+        filters.append("areverse")
+    speed = float(clip.get("speed", 1.0) or 1.0)
+    if speed != 1.0:
+        filters.extend(atempo_chain(speed))
+    duration = _freeze_duration(clip)
+    if duration > 0:
+        filters.append(f"apad=pad_dur={duration:g}")
+    return filters
+
+
 def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     """Assemble the final -filter_complex: fit, logo overlay, captions, duck, loudnorm.
 
@@ -498,7 +544,15 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     # Video: concat the picture clips in timeline order (each clip's picture is
     # trimmed to its source range; overlapping clips are ordered by tl_in, so
     # the later clip in time is later in the concat and wins the overlap).
-    video_labels = [f"[{entry['index']}:v]" for entry in video_inputs]
+    video_labels = []
+    for entry in video_inputs:
+        filters = clip_filters(entry["clip"]) if entry.get("kind") == "clip" and isinstance(entry.get("clip"), dict) else []
+        if filters:
+            fx_label = f"[fx{entry['index']}]"
+            graph.append(f"[{entry['index']}:v]{','.join(filters)}{fx_label}")
+            video_labels.append(fx_label)
+        else:
+            video_labels.append(f"[{entry['index']}:v]")
     if len(video_labels) > 1:
         graph.append("".join(video_labels) + f"concat=n={len(video_labels)}:v=1:a=0[vcat]")
     elif video_labels:
@@ -584,7 +638,11 @@ def _delayed_labels(entries: list[dict], preset: Preset, prefix: str = "a") -> t
         at_ms = max(0, int(round(float(entry.get("at", 0) or 0) * 1000)))
         delay = "|".join([str(at_ms)] * 2)
         label = f"[{prefix}{position}]"
-        fragments.append(f"[{entry['index']}:a]adelay={delay}{label}")
+        filters = audio_filters(entry["clip"]) if isinstance(entry.get("clip"), dict) else []
+        if filters:
+            fragments.append(f"[{entry['index']}:a]{','.join(filters)},adelay={delay}{label}")
+        else:
+            fragments.append(f"[{entry['index']}:a]adelay={delay}{label}")
         labels.append(label)
     return fragments, labels
 
