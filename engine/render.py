@@ -29,6 +29,12 @@ from jobqueue import jobs
 
 DEFAULT_AUTO_SPLIT_MB = 100
 
+#: Any failed GPU encoder (_nvenc, _amf, _qsv, ...) retries once with this.
+CPU_FALLBACK_CODEC = "libx264"
+
+#: Tuning values ffmpeg's NVENC encoder knows (p1..p7, lossless, default).
+_NVENC_TUNING = {"p1", "p2", "p3", "p4", "p5", "p6", "p7", "lossless", "default"}
+
 
 class _LiveModuleProxyType(type):
     def __getattribute__(cls, name):
@@ -162,14 +168,20 @@ def render(project: dict, preset: Preset) -> str:
     """Queue a render and return immediately with its job id."""
     duration = _duration_seconds(project)
     output_path = _output_path(project, preset)
-    # ATTEMPT-14 FIX 3 / A1781: h264_nvenc is unusable on boxes whose NVENC
-    # driver is older than the ffmpeg build requires (encoder fails to open).
-    # The NVENC encoder stays preferred; when it fails the identical command is
-    # re-run with -c:v libx264 (only when the CPU fallback is allowed) and the
-    # NVENC error plus the codec actually used are logged on the job. If both
-    # fail, the job fails with both stderr texts logged.
-    requested_codec = str(preset.video_codec)
-    fallback_codec = "libx264" if requested_codec.endswith("_nvenc") else None
+    # ATTEMPT-14 FIX 3 / A1781 / A1980: a preset may name a GPU encoder the
+    # machine cannot open (e.g. h264_nvenc on AMD-only boxes: h264_amf works,
+    # h264_nvenc cannot open). compose.resolve_encoder answers which encoder
+    # to use: its codec wins for GPU presets (AMD -> h264_amf), while a
+    # preset that asks for libx264 (preview) keeps libx264 and never takes
+    # the GPU path. Any failed GPU encoder (_nvenc, _amf, _qsv) retries once
+    # with libx264 (only when the CPU fallback is allowed) and both attempts
+    # are logged on the job. If both fail, the job fails with both errors.
+    requested_codec = _resolve_requested_codec(preset)
+    fallback_codec = (
+        CPU_FALLBACK_CODEC
+        if _is_gpu_codec(requested_codec) and _cpu_fallback_allowed()
+        else None
+    )
     # A1826: project JSON only stores clip asset_ref ids; the asset registry
     # (<work_dir>/assets/index.json) is loaded here and merged under any
     # explicit project["assets"], so the live render path resolves imported
@@ -205,15 +217,23 @@ def render(project: dict, preset: Preset) -> str:
             eta = 0.0 if percent >= 100 else (elapsed * (100 - percent) / percent if percent else None)
             jobs.set_progress(percent, eta)
 
-        # A1781 STEPS 3: a clip-less project fails loudly with compose's
-        # ValueError('project has no clips to render'); there is no fallback
-        # command path any more (the bare scale= stretch is gone for good).
-        # The engine plans via compose (assets context) so the argv, loudness
-        # pass and fallback handling stay identical to before.
+        # A1781 STEPS 3 / A1980 STEPS 4: a clip-less project fails loudly with
+        # compose's ValueError('project has no clips to render'); there is no
+        # fallback command path any more (the bare scale= stretch is gone for
+        # good). The engine plans via compose (assets context) so the argv,
+        # loudness pass and fallback handling stay identical to before; each
+        # command's final -c:v is retargeted to the A1980-resolved codec, which
+        # also drops the encoder-specific tuning options the chosen encoder
+        # does not know (the nvenc p5 preset, the nvenc alt_video_codec).
         plan = prepare_render_plan(
             engine, project, preset, render_assets, output_path,
             requested_codec, fallback_codec, duration,
         )
+        plan["command"] = _drop_encoder_specific_tuning(plan["command"], requested_codec)
+        if plan.get("fallback_command") is not None:
+            plan["fallback_command"] = _drop_encoder_specific_tuning(
+                plan["fallback_command"], fallback_codec
+            )
         primary = plan["command"]
         fallback = plan["fallback_command"]
         measured = plan.get("measured") or {}
@@ -245,7 +265,7 @@ def render(project: dict, preset: Preset) -> str:
             "encoder_version": str(details.get("encoder_version", "ffmpeg")),
             "nvdec": bool(plan.get("nvdec", False)),
         }
-        if video_codec != requested_codec:
+        if video_codec != str(preset.video_codec):
             result["video_codec"] = video_codec
             result["requested_video_codec"] = requested_codec
         result["parts"] = split_output_parts(output_path, preset, _auto_split_mb(project))
@@ -375,13 +395,74 @@ def _write_render_manifest(project: dict, preset: Preset, output_path: Path, arg
     sidecar.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def _is_nvenc_codec(codec: str) -> bool:
+    """True for the NVENC encoder codecs (h264_nvenc, hevc_nvenc)."""
+    return str(codec).endswith("_nvenc")
+
+
+def _known_encoder_names(video_codec) -> set:
+    """Lowercased codec names of the encoder(s) a retarget command knows.
+
+    Only the -c:v codec of the *final* mux matters here: the encoder-specific
+    tuning options the spec names (the nvenc p5 preset, the nvenc
+    alt_video_codec hevc_nvenc) must not appear in an h264_amf or libx264
+    argv, so they are kept only for the encoder that knows them.
+    """
+    names = set()
+    codec = str(video_codec or "").strip().lower()
+    if codec:
+        names.add(codec)
+    if _is_nvenc_codec(codec):
+        names.add("hevc_nvenc")
+    return names
+
+
+def _drop_encoder_specific_tuning(argv, video_codec) -> list:
+    """Drop tuning tokens of encoders other than *video_codec* from argv.
+
+    The NVENC speed preset (``-preset p5``) is kept only for an NVENC final
+    encoder; every other ``-preset`` value is generic libx264/x264 tuning and
+    stays for every encoder. The NVENC alt_video_codec (hevc_nvenc) stays only
+    for an NVENC final encoder, so it never appears in an h264_amf or libx264
+    argv. Generic ``-preset`` values (medium, fast, slow, ...) are untouched.
+    """
+    known = _known_encoder_names(video_codec)
+    if not known:
+        # No final codec chosen: keep every option as composed.
+        return list(argv)
+    drop_preset_value = not any(_is_nvenc_codec(name) for name in known)
+    drop_alt_codec = not any(_is_nvenc_codec(name) for name in known)
+    result = []
+    index = 0
+    while index < len(argv):
+        token = str(argv[index])
+        if token == "-preset" and index + 1 < len(argv) and drop_preset_value:
+            value = str(argv[index + 1])
+            if value.lower() in _NVENC_TUNING:
+                index += 2
+                continue
+        if token == "-c:v" and index + 1 < len(argv) and drop_alt_codec:
+            value = str(argv[index + 1]).strip().lower()
+            if value not in known:
+                index += 2
+                continue
+        result.append(token)
+        index += 1
+    return result
+
+
 def _retarget(plan: list[str], video_codec: str, output_path: Path) -> list[str]:
-    """Return the compose plan with -c:v *video_codec* and the real output path."""
+    """Return the compose plan with -c:v *video_codec* and the real output path.
+
+    The retargeted argv also drops the encoder-specific tuning options the new
+    final encoder does not know (A1980 STEPS 4): the nvenc p5 preset and the
+    nvenc alt_video_codec hevc_nvenc survive only for an NVENC final encoder.
+    """
     argv = list(plan)
     if "-c:v" in argv:
         argv[argv.index("-c:v") + 1] = video_codec
     argv[-1] = str(output_path)
-    return argv
+    return _drop_encoder_specific_tuning(argv, video_codec)
 
 
 def apply_preset_options(command, preset) -> list[str]:
@@ -439,7 +520,13 @@ def apply_preset_options(command, preset) -> list[str]:
             argv[argv.index("-progress"):argv.index("-progress")] = insertions
         else:
             argv.extend(insertions)
-    return argv
+    # A1980 STEPS 4: the chosen final encoder decides which encoder-specific
+    # tuning options survive; drop what it does not know (the nvenc p5 preset,
+    # the nvenc alt_video_codec hevc_nvenc) from an h264_amf or libx264 argv.
+    chosen = ""
+    if "-c:v" in argv and argv.index("-c:v") + 1 < len(argv):
+        chosen = str(argv[argv.index("-c:v") + 1])
+    return _drop_encoder_specific_tuning(argv, chosen)
 
 
 def prepare_render_plan(engine, project, preset, render_assets, output_path, requested_codec, fallback_codec, duration) -> dict:
@@ -491,6 +578,37 @@ def split_output_parts(output_path, preset, auto_split_mb=DEFAULT_AUTO_SPLIT_MB)
     return parts
 
 
+def _resolve_requested_codec(preset) -> str:
+    """The codec the render argv should ask for, per A1980 STEPS 2.
+
+    compose.resolve_encoder answers for GPU presets: when it reports a GPU
+    encoder (is_gpu / gpu_encoder, AMD -> h264_amf) the argv uses that codec
+    instead of preset.video_codec (h264_nvenc). A preset that asks for
+    libx264 (preview) keeps libx264 and never takes the GPU path; when the
+    resolved encoder is not a GPU encoder the preset's own codec stands.
+    """
+    requested = str(preset.video_codec)
+    try:
+        resolved = compose.resolve_encoder()
+    except Exception:
+        # resolve_encoder raises only when auto-detection found no supported
+        # GPU encoder and [encoder] allow_cpu_fallback is false; the preset
+        # codec then stands and the failed-GPU fallback below still applies.
+        return requested
+    gpu_encoder = str(resolved.get("gpu_encoder") or "")
+    if resolved.get("is_gpu") and gpu_encoder:
+        return gpu_encoder
+    return requested
+
+
+def _cpu_fallback_allowed() -> bool:
+    """True when the [encoder] config allows the libx264 CPU fallback."""
+    try:
+        return bool(config.get_config().get("encoder", {}).get("allow_cpu_fallback", True))
+    except Exception:
+        return True
+
+
 def _is_gpu_codec(codec: str) -> bool:
     """True for the GPU H.264 encoders that must run inside a GpuLease."""
     return str(codec).lower() in {"h264_nvenc", "h264_amf", "h264_qsv", "h264_videotoolbox"}
@@ -514,15 +632,21 @@ def _acquire_lease(job_id: str):
     the render proceeds only after that loud warning, so a GPU encode without a
     lease is always visible in the job log.
     """
+    # A1980 STEPS 5: the GPU lease never stops the render. default_backend
+    # raises when the gitignored config.local.toml carries no [gpu] table
+    # (Missing [gpu] lock_dir/host/...); a render that hits that proceeds with
+    # the encoder choice from resolve_encoder on a NullBackend lease (acquire
+    # returns at once) and the missing lock is logged loudly on the job.
     try:
         backend = gpu_lock.default_backend(job_id=job_id)
     except Exception as error:
         jobs.log(
             "WARNING: GPU encoder requires a GPU lease but the lock backend could "
-            f"not be configured ({error}); configure [gpu] in config.local.toml or "
-            "set [encoder] prefer to a CPU encoder (e.g. libx264)"
+            f"not be configured ({error}); the render proceeds without a lease "
+            "on a NullBackend lease (acquire returns at once) - configure "
+            "[gpu] in config.local.toml to serialise GPU encodes on this host"
         )
-        return None
+        backend = gpu_lock.NullBackend()
     lease = gpu_lock.GpuLease(
         backend,
         cancel_check=_lease_cancel_check,
@@ -530,6 +654,9 @@ def _acquire_lease(job_id: str):
     )
     try:
         lease.acquire()
+    except gpu_lock.LeaseCancelled:
+        # A cancelled job must never hold a lease (memory #375): re-raise.
+        raise
     except Exception as error:
         jobs.log(
             "WARNING: GPU encoder requires a GPU lease but acquiring it failed "
