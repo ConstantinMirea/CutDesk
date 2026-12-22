@@ -143,10 +143,37 @@ def _move(args: Job) -> Job:
             "note": "Clip '{}' moved.".format(clip_id)}
 
 
+def _raw_clip(project, tool, clip_id):
+    for track in project.get("tracks", []):
+        for clip in track.get("clips", []):
+            if clip.get("clip_id") == clip_id:
+                return clip
+    raise ValueError("{}: unknown clip_id '{}'".format(tool, clip_id))
+
+
+def _merge_timeline_fields(project_id, snapshot):
+    from project import store
+
+    project = store.open_project(project_id)
+    raw_by_id = {}
+    for track in project.get("tracks", []):
+        for clip in track.get("clips", []):
+            raw_by_id[clip.get("clip_id")] = clip
+    for track in snapshot.get("edl", {}).get("tracks", []):
+        for clip in track.get("clips", []):
+            raw = raw_by_id.get(clip.get("id"))
+            if raw is None:
+                continue
+            for key in ("transition", "fade_in_s", "fade_out_s", "volume_keyframes"):
+                if key in raw:
+                    clip[key] = raw[key]
+
+
 def _get_timeline_tool(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "get_timeline"))
     timeline = _get_timeline(project_id)
     snapshot = timeline.get_timeline()
+    _merge_timeline_fields(project_id, snapshot)
     return {"result": snapshot,
             "note": "Timeline for '{}' has {} track(s).".format(project_id, len(snapshot["edl"]["tracks"]))}
 
@@ -250,6 +277,93 @@ def _freeze_frame(args: Job) -> Job:
     return {"result": timeline.get_timeline(), "note": "Clip '{}' frozen at {} for {}s.".format(clip_id, at, duration)}
 
 
+def _add_transition(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "add_transition"))
+    clip_a = str(_require(args, "clip_a", "add_transition"))
+    clip_b = str(_require(args, "clip_b", "add_transition"))
+    type_ = str(_require(args, "type", "add_transition"))
+    duration = _as_float(_require(args, "duration", "add_transition"), "add_transition", "duration")
+    from project import store
+    from timeline.edits import TimelineProject
+
+    project = store.open_project(project_id)
+    timeline = TimelineProject.from_project(project)
+    timeline.add_transition(clip_a, clip_b, type=type_, duration=duration)
+    if _dry(args):
+        return _dry_run_result("add_transition", timeline.get_timeline(),
+                               "transition '{}' ({}) would be added between '{}' and '{}'".format(type_, duration, clip_a, clip_b))
+    updated = timeline.to_project(project)
+    for track in updated.get("tracks", []):
+        for saved in track.get("clips", []):
+            if saved.get("clip_id") == clip_b:
+                saved["transition"] = {"type": type_, "duration": float(duration)}
+    store.save_project(updated)
+    return {"result": timeline.get_timeline(),
+            "note": "Transition '{}' added between '{}' and '{}'.".format(type_, clip_a, clip_b)}
+
+
+def _set_fade(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "set_fade"))
+    clip_id = str(_require(args, "clip_id", "set_fade"))
+    in_s = _as_float(args["fade_in_s"], "set_fade", "fade_in_s") if args.get("fade_in_s") is not None else None
+    out_s = _as_float(args["fade_out_s"], "set_fade", "fade_out_s") if args.get("fade_out_s") is not None else None
+    if in_s is None and out_s is None:
+        raise ValueError("set_fade requires fade_in_s or fade_out_s")
+    if (in_s is not None and in_s < 0) or (out_s is not None and out_s < 0):
+        raise ValueError("fade duration must not be negative")
+    from project import store
+
+    project = store.open_project(project_id)
+    clip = _raw_clip(project, "set_fade", clip_id)
+    if _dry(args):
+        return _dry_run_result("set_fade",
+                               {"project_id": project_id, "clip_id": clip_id,
+                                "fade_in_s": in_s, "fade_out_s": out_s},
+                               "clip '{}' fades would be set".format(clip_id))
+    if in_s is not None:
+        clip["fade_in_s"] = in_s
+    if out_s is not None:
+        clip["fade_out_s"] = out_s
+    store.save_project(project)
+    return {"result": {"project_id": project_id, "clip_id": clip_id,
+                       "fade_in_s": in_s, "fade_out_s": out_s},
+            "note": "Clip '{}' fades set.".format(clip_id)}
+
+
+def _set_volume_keyframes(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "set_volume_keyframes"))
+    clip_id = str(_require(args, "clip_id", "set_volume_keyframes"))
+    raw_keyframes = _require(args, "keyframes", "set_volume_keyframes")
+    if not isinstance(raw_keyframes, (list, tuple)) or not raw_keyframes:
+        raise ValueError("volume keyframes must be a non-empty list of (time, db) pairs with increasing times")
+    keyframes = []
+    previous_time = None
+    for pair in raw_keyframes:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise ValueError("volume keyframes must be a non-empty list of (time, db) pairs with increasing times")
+        try:
+            time_value = float(pair[0])
+            db_value = float(pair[1])
+        except (TypeError, ValueError):
+            raise ValueError("volume keyframes must be a non-empty list of (time, db) pairs with increasing times") from None
+        if time_value < 0 or (previous_time is not None and time_value <= previous_time):
+            raise ValueError("volume keyframes must be a non-empty list of (time, db) pairs with increasing times")
+        previous_time = time_value
+        keyframes.append([time_value, db_value])
+    from project import store
+
+    project = store.open_project(project_id)
+    clip = _raw_clip(project, "set_volume_keyframes", clip_id)
+    if _dry(args):
+        return _dry_run_result("set_volume_keyframes",
+                               {"project_id": project_id, "clip_id": clip_id, "keyframes": keyframes},
+                               "clip '{}' volume keyframes would be set".format(clip_id))
+    clip["volume_keyframes"] = keyframes
+    store.save_project(project)
+    return {"result": {"project_id": project_id, "clip_id": clip_id, "keyframes": keyframes},
+            "note": "Clip '{}' volume keyframes set.".format(clip_id)}
+
+
 def _reverse(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "reverse"))
     clip_id = str(_require(args, "clip_id", "reverse"))
@@ -325,3 +439,20 @@ def register(registry) -> None:
                  "Reverse a clip in a project timeline.",
                  _schema({"project_id": {"type": "string"}, "clip_id": {"type": "string"}},
                          ["project_id", "clip_id"]), _reverse, write=True)
+    registry.add("add_transition",
+                 "Add a transition between two adjacent clips in a project timeline.",
+                 _schema({"project_id": {"type": "string"}, "clip_a": {"type": "string"},
+                          "clip_b": {"type": "string"},
+                          "type": {"type": "string", "enum": ["cut", "crossfade", "dip", "whip", "custom"]},
+                          "duration": {"type": "number"}},
+                         ["project_id", "clip_a", "clip_b", "type", "duration"]), _add_transition, write=True)
+    registry.add("set_fade",
+                 "Set fade-in and/or fade-out durations on a clip in a project timeline.",
+                 _schema({"project_id": {"type": "string"}, "clip_id": {"type": "string"},
+                          "fade_in_s": {"type": "number"}, "fade_out_s": {"type": "number"}},
+                         ["project_id", "clip_id"]), _set_fade, write=True)
+    registry.add("set_volume_keyframes",
+                 "Set volume keyframes on a clip in a project timeline.",
+                 _schema({"project_id": {"type": "string"}, "clip_id": {"type": "string"},
+                          "keyframes": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}},
+                         ["project_id", "clip_id", "keyframes"]), _set_volume_keyframes, write=True)
