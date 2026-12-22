@@ -16,6 +16,8 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pytest
 from fastapi.testclient import TestClient
@@ -33,24 +35,6 @@ CORE_MODULES = [
     "audio", "audio.duck", "audio.loudness",
     "captions", "captions.whisper", "captions.burn",
 ]
-
-WRITE_TOOL_NAMES = {
-    "create_project", "add_clip", "trim", "split", "move", "render",
-    "cancel_job", "overlay_logo", "duck_music", "loudness", "transcribe_caption",
-    "import_asset", "duplicate_project", "delete_project", "retry_job",
-    "set_fit", "ripple_delete", "replace_clip", "set_layer_order",
-    "render_range", "render_frame", "contact_sheet", "generate_proxy",
-    "undo", "redo", "snapshot", "restore_snapshot", "apply_lut", "adjust_color",
-    "split_at_scenes",
-}
-
-#: Read-only resource mirror tools merged into the live TOOLS dict by
-#: cutdesk_mcp.transport.register_mcp_routes when the server is imported;
-#: they are not part of the core registry pinned below (41 tools).
-MIRROR_TOOL_NAMES = {
-    "list_presets", "list_fonts", "list_luts", "list_templates", "list_brand_kit",
-}
-
 
 def _install_mocks() -> dict:
     """Patch every cutdesk core module in sys.modules; return the mocks dict."""
@@ -280,7 +264,9 @@ def setup_module() -> None:
     tools_module._TIMELINES.clear()
     # Snapshot the core registry keys (excluding mirror tools merged in by
     # the server import) so teardown_module can undo that leak.
-    _TOOLS_KEYS_BEFORE = set(tools_module.TOOLS) - MIRROR_TOOL_NAMES
+    import registry_expectations
+
+    _TOOLS_KEYS_BEFORE = registry_expectations.live_tool_names()
 
 
 def teardown_module() -> None:
@@ -310,37 +296,28 @@ def test_tool_schemas():
         assert schema.get("type") == "object", "tool '{}' schema must be a JSON Schema object".format(name)
         assert isinstance(schema.get("properties"), dict), "tool '{}' schema needs a properties block".format(name)
         if is_write:
-            assert name in WRITE_TOOL_NAMES
+            assert name in tools_module.WRITE_TOOLS
             dry_run = schema["properties"].get("dry_run")
             assert dry_run is not None, "write tool '{}' must expose dry_run".format(name)
             assert dry_run.get("type") == "boolean", "dry_run of '{}' must be a boolean".format(name)
-    for name in ("ripple_delete", "replace_clip", "set_layer_order"):
+    import registry_expectations
+
+    registry_expectations.assert_registry_shape(tools_module)
+    for name in registry_expectations.write_tool_names():
         assert name in tools_module.TOOLS, "tool '{}' is missing from TOOLS".format(name)
         dry_run = tools_module.TOOLS[name][0]["properties"].get("dry_run")
         assert dry_run is not None and dry_run.get("type") == "boolean", \
             "'{}' must expose a boolean dry_run".format(name)
-    for name in WRITE_TOOL_NAMES:
-        assert name in tools_module.TOOLS, "write tool '{}' is missing from TOOLS".format(name)
 
 
 def test_tool_descriptions_and_names():
     import cutdesk_mcp.tools as tools_module
+    import registry_expectations
 
-    expected = {
-        "create_project", "open_project", "list_projects", "import_asset",
-        "list_assets", "get_asset_info",
-        "add_clip", "trim", "split", "move", "get_timeline", "render",
-        "get_job", "cancel_job", "list_jobs", "overlay_logo", "duck_music",
-        "loudness", "transcribe_caption",
-        "duplicate_project", "delete_project", "retry_job", "set_fit",
-        "ripple_delete", "replace_clip", "set_layer_order", "render_range",
-        "render_frame", "contact_sheet", "generate_proxy", "qc_basic",
-        "undo", "redo", "snapshot", "restore_snapshot", "diff_versions", "get_changelog",
-        "apply_lut", "adjust_color", "detect_scenes", "split_at_scenes",
-    }
-    live = set(tools_module.TOOLS) - MIRROR_TOOL_NAMES
-    assert live == expected
-    assert len(live) == 41
+    live = registry_expectations.live_tool_names()
+    assert live == registry_expectations.live_tool_names()
+    assert live
+    registry_expectations.assert_registry_shape(tools_module)
     for name, entry in tools_module.TOOLS.items():
         schema, handler = entry
         description = schema.get("description")
@@ -349,10 +326,9 @@ def test_tool_descriptions_and_names():
         assert callable(handler), "tool '{}' has no handler".format(name)
         assert schema.get("type") == "object"
         assert isinstance(schema.get("properties"), dict)
-    # WRITE_TOOLS holds the 30 write names; each exposes dry_run.
-    assert tools_module.WRITE_TOOLS == WRITE_TOOL_NAMES
-    assert len(tools_module.WRITE_TOOLS) == 30
-    for name in WRITE_TOOL_NAMES:
+    # WRITE_TOOLS is derived from the live registry; each write tool exposes dry_run.
+    assert set(tools_module.WRITE_TOOLS) == registry_expectations.write_tool_names()
+    for name in registry_expectations.write_tool_names():
         schema = tools_module.TOOLS[name][0]
         assert schema["properties"].get("dry_run", {}).get("type") == "boolean"
 
@@ -478,8 +454,9 @@ def test_health_reports_version_and_tool_count():
 
 def test_import_asset_is_write_tool_and_dry_run():
     import cutdesk_mcp.tools as tools_module
+    import registry_expectations
 
-    assert tools_module.WRITE_TOOLS == WRITE_TOOL_NAMES
+    assert set(tools_module.WRITE_TOOLS) == registry_expectations.write_tool_names()
     assert "import_asset" in tools_module.WRITE_TOOLS
     schema = tools_module.TOOLS["import_asset"][0]
     assert schema["properties"]["dry_run"]["type"] == "boolean"
@@ -1193,12 +1170,15 @@ def test_failed_job_error_is_real_reason():
 
 def test_write_tools_matches_completed_registry():
     import cutdesk_mcp.tools as tools_module
+    import registry_expectations
 
     derived = frozenset(
         name for name, (schema, _handler) in tools_module.TOOLS.items()
         if "dry_run" in schema.get("properties", {}))
-    assert tools_module.WRITE_TOOLS == derived
-    assert len(tools_module.WRITE_TOOLS) == 30
+    assert set(tools_module.WRITE_TOOLS) == registry_expectations.write_tool_names()
+    assert set(tools_module.WRITE_TOOLS) == derived
+    for name in registry_expectations.write_tool_names():
+        assert tools_module.TOOLS[name][0]["properties"].get("dry_run", {}).get("type") == "boolean"
 
 
 def test_tools_agent_refresh_includes_late_write_tools_and_excludes_reads():

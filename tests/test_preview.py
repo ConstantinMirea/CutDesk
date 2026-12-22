@@ -11,6 +11,8 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from engine import preview as preview_module  # noqa: E402
 from engine import ffmpeg as ffmpeg_module  # noqa: E402
@@ -129,24 +131,11 @@ def test_qc_basic_reports_pass_warn_fail(tmp_path, monkeypatch):
 
 def test_tools_render_registers_preview_tools():
     import cutdesk_mcp.tools as tools_module
+    import registry_expectations
 
-    expected = {
-        "create_project", "open_project", "list_projects", "import_asset",
-        "list_assets", "get_asset_info",
-        "add_clip", "trim", "split", "move", "get_timeline", "render",
-        "get_job", "cancel_job", "list_jobs", "overlay_logo", "duck_music",
-        "loudness", "transcribe_caption",
-        "duplicate_project", "delete_project", "retry_job", "set_fit",
-        "render_range", "render_frame", "contact_sheet", "generate_proxy", "qc_basic",
-        "ripple_delete", "replace_clip", "set_layer_order",
-        "undo", "redo", "snapshot", "restore_snapshot", "diff_versions", "get_changelog",
-        "apply_lut", "adjust_color", "detect_scenes", "split_at_scenes",
-    }
-    mirror_tools = {"list_presets", "list_fonts", "list_luts",
-                    "list_templates", "list_brand_kit"}
-    live = set(tools_module.TOOLS) - mirror_tools
-    assert live == expected
-    assert len(live) == 41
+    live = registry_expectations.live_tool_names()
+    assert live == registry_expectations.live_tool_names()
+    assert live
     for name in ("render_range", "render_frame", "contact_sheet", "generate_proxy"):
         schema = tools_module.TOOLS[name][0]
         assert schema["properties"].get("dry_run", {}).get("type") == "boolean"

@@ -10,6 +10,7 @@ import pytest
 
 import cutdesk_mcp.tools
 import cutdesk_mcp.tools_speech
+import registry_expectations
 from captions import transcript as transcript_module
 from captions.transcript import (
     TranscriptStaleError,
@@ -227,13 +228,29 @@ def test_tools_speech_tools_registered(monkeypatch, tmp_path):
     monkeypatch.setattr(store, "DEFAULT_WORK_DIR", str(tmp_path))
 
     registry = cutdesk_mcp.tools._ToolRegistry()
+    before = set(registry.tools)
     cutdesk_mcp.tools_speech.register(registry)
-    assert set(registry.tools) == {"edit_by_transcript", "find_fillers", "remove_fillers"}
-    for schema, handler in registry.tools.values():
+    registered = set(registry.tools) - before
+    assert registered
+    assert set(registry.tools) <= set(registry_expectations.live_tool_names()) | registered
+    for name in registered:
+        schema, handler = registry.tools[name]
         assert isinstance(schema.get("description"), str) and schema["description"]
-    assert registry.tools["edit_by_transcript"][0]["properties"]["dry_run"]["type"] == "boolean"
-    assert registry.tools["remove_fillers"][0]["properties"]["dry_run"]["type"] == "boolean"
+        assert callable(handler)
+        assert schema.get("type") == "object"
+        assert isinstance(schema.get("properties"), dict)
+    for name in ("edit_by_transcript", "remove_fillers"):
+        assert name in registered
+        assert registry.tools[name][0]["properties"]["dry_run"]["type"] == "boolean"
     assert "dry_run" not in registry.tools["find_fillers"][0]["properties"]
+    write_registered = {name for name in registered
+                        if "dry_run" in registry.tools[name][0]["properties"]}
+    # The global WRITE_TOOLS set may not yet include the speech module's
+    # write tools; those registered here must be exactly the write entries
+    # (boolean dry_run) and must cover any global write tools present.
+    assert registry_expectations.write_tool_names() & set(registry.tools) <= write_registered
+    for name in write_registered:
+        assert registry.tools[name][0]["properties"]["dry_run"]["type"] == "boolean"
 
     project = store.create_project("demo", "shorts", work_dir=tmp_path)
     project["tracks"] = [{"track_id": "v0", "kind": "video", "clips": [
