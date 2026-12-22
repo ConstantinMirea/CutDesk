@@ -107,6 +107,53 @@ def _run_recipe(args: Job) -> Job:
             "note": "Ran recipe '{}' as project '{}' (job '{}').".format(name, result["project_id"], result["job_id"])}
 
 
+def _run_recipe_batch(args: Job) -> Job:
+    name = str(_require(args, "name", "run_recipe_batch"))
+    inputs = args.get("inputs")
+    if not isinstance(inputs, list) or not all(isinstance(item, dict) for item in inputs):
+        raise ValueError("run_recipe_batch requires 'inputs' as a list of objects")
+    callback_url = args.get("callback_url")
+    if callback_url is not None:
+        callback_url = str(callback_url)
+    if _dry(args):
+        return _dry_run_result("run_recipe_batch", {"name": name, "items": len(inputs)},
+                               "recipe '{}' would run {} item(s) as a batch".format(name, len(inputs)))
+    from jobqueue import batch
+
+    record = batch.start_batch(name, inputs, callback_url=callback_url)
+    return {"result": record, "note": "Started batch '{}' for recipe '{}'.".format(record["batch_id"], name)}
+
+
+def _get_batch(args: Job) -> Job:
+    batch_id = str(_require(args, "batch_id", "get_batch"))
+    from jobqueue import batch
+
+    return {"result": batch.get_batch(batch_id)}
+
+
+def _retry_batch_item(args: Job) -> Job:
+    batch_id = str(_require(args, "batch_id", "retry_batch_item"))
+    raw_index = _require(args, "index", "retry_batch_item")
+    if isinstance(raw_index, bool) or not isinstance(raw_index, int):
+        raise ValueError("retry_batch_item requires 'index' to be an integer")
+    if _dry(args):
+        return _dry_run_result("retry_batch_item", {"batch_id": batch_id, "index": raw_index},
+                               "batch item {} would be retried".format(raw_index))
+    from jobqueue import batch
+
+    return {"result": batch.retry_batch_item(batch_id, raw_index)}
+
+
+def _cancel_batch(args: Job) -> Job:
+    batch_id = str(_require(args, "batch_id", "cancel_batch"))
+    if _dry(args):
+        return _dry_run_result("cancel_batch", {"batch_id": batch_id},
+                               "batch '{}' would be cancelled".format(batch_id))
+    from jobqueue import batch
+
+    return {"result": batch.cancel_batch(batch_id)}
+
+
 def _plan_edit(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "plan_edit"))
     goal = str(_require(args, "goal", "plan_edit"))
@@ -175,6 +222,15 @@ def register(registry) -> None:
     registry.add("apply_plan", "Apply a stored edit plan, rolling back on the first failed op.",
                  _schema({"project_id": {"type": "string"}, "plan_id": {"type": "string"}},
                          ["project_id", "plan_id"]), _apply_plan, write=True)
+    registry.add("run_recipe_batch", "Run a recipe over many input dicts as a batch of GPU child jobs.",
+                 _schema({"name": {"type": "string"}, "inputs": {"type": "array", "items": {"type": "object"}},
+                          "callback_url": {"type": "string"}}, ["name", "inputs"]), _run_recipe_batch, write=True)
+    registry.add("get_batch", "Return a batch record with per-item statuses.",
+                 _schema({"batch_id": {"type": "string"}}, ["batch_id"]), _get_batch)
+    registry.add("retry_batch_item", "Retry one failed batch item individually.",
+                 _schema({"batch_id": {"type": "string"}, "index": {"type": "integer"}}, ["batch_id", "index"]), _retry_batch_item, write=True)
+    registry.add("cancel_batch", "Cancel a batch and its pending child jobs.",
+                 _schema({"batch_id": {"type": "string"}}, ["batch_id"]), _cancel_batch, write=True)
     _refresh_aggregator_write_tools(registry)
 
 
