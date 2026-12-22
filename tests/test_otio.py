@@ -378,6 +378,14 @@ def test_export_otio_real_and_register(otio_stub, project, tmp_path, monkeypatch
     assert "export_otio" in registry.tools
     assert registry.tools["export_otio"]["write"] is True
     assert set(registry.tools["export_otio"]["schema"]["required"]) == {"project_id", "path"}
-    import registry_expectations
-    assert "export_otio" in registry_expectations.live_tool_names()
-    assert "export_otio" in registry_expectations.write_tool_names()
+    import cutdesk_mcp.tools
+    assert "export_otio" in cutdesk_mcp.tools.TOOLS
+    assert cutdesk_mcp.tools.TOOLS["export_otio"][0]["properties"]["dry_run"]["type"] == "boolean"
+
+
+def test_export_otio_in_live_tools():
+    import cutdesk_mcp.tools
+
+    # A1948: this job's tools must be in the live registry, not only on a
+    # test-local registry.
+    assert "export_otio" in cutdesk_mcp.tools.TOOLS

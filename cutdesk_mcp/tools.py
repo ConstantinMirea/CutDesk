@@ -33,9 +33,12 @@ from cutdesk_mcp.tools_core import (
 )
 import cutdesk_mcp.tools_core
 import cutdesk_mcp.tools_agent
+import cutdesk_mcp.tools_audio
 import cutdesk_mcp.tools_intel
 import cutdesk_mcp.tools_media
+import cutdesk_mcp.tools_io
 import cutdesk_mcp.tools_render
+import cutdesk_mcp.tools_speech
 import cutdesk_mcp.tools_timeline
 import cutdesk_mcp.tools_visual
 
@@ -74,6 +77,7 @@ class _ToolRegistry:
 
 
 def _build_registry() -> Dict[str, Tuple[Dict[str, Any], Handler]]:
+    global WRITE_TOOLS
     registry = _ToolRegistry()
     cutdesk_mcp.tools_core.register(registry)
     cutdesk_mcp.tools_timeline.register(registry)
@@ -82,8 +86,17 @@ def _build_registry() -> Dict[str, Tuple[Dict[str, Any], Handler]]:
     cutdesk_mcp.tools_visual.register(registry)
     cutdesk_mcp.tools_render.register(registry)
     cutdesk_mcp.tools_agent.register(registry)
+    cutdesk_mcp.tools_audio.register(registry)
+    cutdesk_mcp.tools_speech.register(registry)
+    cutdesk_mcp.tools_io.register(registry)
     import engine.plugins
     engine.plugins.load_plugins(registry)
+    # A1948: domain modules refresh WRITE_TOOLS from their own (partial)
+    # registry during register(); resync from the completed registry so
+    # tools_audio/tools_speech/tools_io write tools are included.
+    WRITE_TOOLS = frozenset(
+        name for name, (schema, _handler) in registry.tools.items()
+        if "dry_run" in schema.get("properties", {}))
     return registry.tools
 
 
