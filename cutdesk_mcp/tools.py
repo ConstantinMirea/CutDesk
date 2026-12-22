@@ -47,6 +47,10 @@ WRITE_TOOLS = frozenset({
     "create_project", "add_clip", "trim", "split", "move", "render",
     "cancel_job", "overlay_logo", "duck_music", "loudness", "transcribe_caption",
     "import_asset", "apply_lut", "adjust_color", "split_at_scenes",
+    "duplicate_project", "delete_project", "retry_job", "set_fit",
+    "ripple_delete", "replace_clip", "set_layer_order",
+    "render_range", "render_frame", "contact_sheet", "generate_proxy",
+    "undo", "redo", "snapshot", "restore_snapshot",
 })
 
 
