@@ -45,10 +45,16 @@ def _error_obj(code: int, message: str, request_id: Any = None) -> Dict[str, Any
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
-def _tools_list_result() -> Dict[str, Any]:
-    """MCP tools/list result; every entry carries a non-empty object schema."""
+def _tools_list_result(registry=None) -> Dict[str, Any]:
+    """MCP tools/list result; every entry carries a non-empty object schema.
+
+    Defaults to the module-global built-in registry; a transport-local
+    registry (builtins + plugin/mirror tools) is passed by the app.
+    """
+    if registry is None:
+        registry = tools_module.TOOLS
     tools = []
-    for name, (schema, handler) in tools_module.TOOLS.items():
+    for name, (schema, handler) in registry.items():
         entry_schema = dict(schema)
         entry_schema.setdefault("type", "object")
         tools.append({"name": name, "description": entry_schema.get("description", ""),
@@ -69,8 +75,15 @@ def _tools_call_params(message: Dict[str, Any]) -> Tuple[Optional[str], Dict[str
     return name, arguments
 
 
-def _handle_request(message: Dict[str, Any], sessions: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Answer one JSON-RPC request; returns None for a notification."""
+def _handle_request(message: Dict[str, Any], sessions: Dict[str, Any],
+                    registry=None) -> Optional[Dict[str, Any]]:
+    """Answer one JSON-RPC request; returns None for a notification.
+
+    ``registry`` is the transport-local served registry (builtins +
+    plugin/mirror tools); defaults to the module-global built-in registry.
+    """
+    if registry is None:
+        registry = tools_module.TOOLS
     request_id = message.get("id")
     method = message.get("method")
     if not isinstance(method, str):
@@ -106,15 +119,15 @@ def _handle_request(message: Dict[str, Any], sessions: Dict[str, Any]) -> Option
                                           "text": json.dumps(payload, sort_keys=True)}]}}
 
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": request_id, "result": _tools_list_result()}
+        return {"jsonrpc": "2.0", "id": request_id, "result": _tools_list_result(registry)}
 
     if method == "tools/call":
         name, arguments = _tools_call_params(message)
-        entry = tools_module.TOOLS.get(name) if name else None
+        entry = registry.get(name) if name else None
         if entry is None:
             return _error_obj(METHOD_NOT_FOUND,
                               "unknown tool '{}'; known tools are {}".format(
-                                  name, sorted(tools_module.TOOLS)), request_id)
+                                  name, sorted(registry)), request_id)
         schema, handler = entry
         is_write = "dry_run" in schema.get("properties", {})
         if is_write and "dry_run" not in arguments:
@@ -144,19 +157,39 @@ def _handle_request(message: Dict[str, Any], sessions: Dict[str, Any]) -> Option
     return _error_obj(METHOD_NOT_FOUND, "unknown method '{}'".format(method), request_id)
 
 
-def register_mcp_routes(app: FastAPI, token: str) -> None:
-    """Attach the streamable-HTTP /mcp routes (POST 200/202/401/403/413/405, GET 405)."""
-    # Register the read-only resource mirror tools into the live registry so
-    # they appear in tools/list; skip any name already present.
+def _build_transport_registry() -> Dict[str, Any]:
+    """Transport-local registry: copy of TOOLS plus the resource mirror tools.
+
+    Never writes to ``tools_module.TOOLS`` (A1883): the served registry
+    lives on the transport/app instance so app builds do not pollute the
+    module-global built-in registry (41 tools) used by gen_mcp_reference.
+    """
+    local = dict(tools_module.TOOLS)
     _existing_registry = getattr(tools_module, "_ToolRegistry", None)
     try:
         _registry = _existing_registry()
-        for _name, (_schema, _handler) in tools_module.TOOLS.items():
+        for _name, (_schema, _handler) in local.items():
             _registry.tools[_name] = (_schema, _handler)
         cutdesk_mcp.resources.register(_registry)
-        tools_module.TOOLS.update(_registry.tools)
+        local.update(_registry.tools)
     except Exception:
         pass
+    return local
+
+
+def register_mcp_routes(app: FastAPI, token: str,
+                         registry: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Attach the streamable-HTTP /mcp routes (POST 200/202/401/403/413/405, GET 405).
+
+    Builds (or accepts) a transport-local registry seeded from a copy of
+    ``tools_module.TOOLS`` and returns it; also stored as
+    ``app.state.mcp_registry``. The module-global registry is untouched.
+    """
+    if registry is None:
+        registry = _build_transport_registry()
+    else:
+        registry = dict(registry)
+    app.state.mcp_registry = registry
     sessions: Dict[str, Any] = {"session_id": None}
 
     def _authorized(request: Request) -> bool:
@@ -220,7 +253,7 @@ def register_mcp_routes(app: FastAPI, token: str) -> None:
             if not isinstance(message, dict):
                 responses.append(_error_obj(INVALID_REQUEST, "batch entry must be a JSON-RPC object"))
                 continue
-            answer = _handle_request(message, sessions)
+            answer = _handle_request(message, sessions, registry)
             if answer is not None:
                 responses.append(answer)
 
@@ -243,4 +276,6 @@ def register_mcp_routes(app: FastAPI, token: str) -> None:
             )
         return JSONResponse(status_code=405,
                             content={"error": "GET /mcp is not supported; use POST /mcp (streamable HTTP)"})
+
+    return registry
 
