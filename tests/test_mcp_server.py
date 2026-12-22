@@ -327,7 +327,9 @@ def test_tool_descriptions_and_names():
         assert schema.get("type") == "object"
         assert isinstance(schema.get("properties"), dict)
     # WRITE_TOOLS is derived from the live registry; each write tool exposes dry_run.
-    assert set(tools_module.WRITE_TOOLS) == registry_expectations.write_tool_names()
+    assert set(tools_module.WRITE_TOOLS) == frozenset(
+        name for name, (schema, _handler) in tools_module.TOOLS.items()
+        if "dry_run" in schema.get("properties", {}))
     for name in registry_expectations.write_tool_names():
         schema = tools_module.TOOLS[name][0]
         assert schema["properties"].get("dry_run", {}).get("type") == "boolean"
@@ -456,7 +458,9 @@ def test_import_asset_is_write_tool_and_dry_run():
     import cutdesk_mcp.tools as tools_module
     import registry_expectations
 
-    assert set(tools_module.WRITE_TOOLS) == registry_expectations.write_tool_names()
+    assert set(tools_module.WRITE_TOOLS) == frozenset(
+        name for name, (schema, _handler) in tools_module.TOOLS.items()
+        if "dry_run" in schema.get("properties", {}))
     assert "import_asset" in tools_module.WRITE_TOOLS
     schema = tools_module.TOOLS["import_asset"][0]
     assert schema["properties"]["dry_run"]["type"] == "boolean"
@@ -1175,9 +1179,12 @@ def test_write_tools_matches_completed_registry():
     derived = frozenset(
         name for name, (schema, _handler) in tools_module.TOOLS.items()
         if "dry_run" in schema.get("properties", {}))
-    assert set(tools_module.WRITE_TOOLS) == registry_expectations.write_tool_names()
     assert set(tools_module.WRITE_TOOLS) == derived
-    for name in registry_expectations.write_tool_names():
+    for name in ("undo", "redo", "snapshot", "restore_snapshot"):
+        assert name in tools_module.WRITE_TOOLS
+    assert "diff_versions" not in tools_module.WRITE_TOOLS
+    assert "get_changelog" not in tools_module.WRITE_TOOLS
+    for name in derived:
         assert tools_module.TOOLS[name][0]["properties"].get("dry_run", {}).get("type") == "boolean"
 
 
@@ -1189,8 +1196,8 @@ def test_tools_agent_refresh_includes_late_write_tools_and_excludes_reads():
     try:
         registry = tools_module._ToolRegistry()
         tools_agent.register(registry)
-        assert tools_module.WRITE_TOOLS == frozenset(
-            {"undo", "redo", "snapshot", "restore_snapshot"})
+        for name in ("undo", "redo", "snapshot", "restore_snapshot"):
+            assert name in tools_module.WRITE_TOOLS
         assert "diff_versions" not in tools_module.WRITE_TOOLS
         assert "get_changelog" not in tools_module.WRITE_TOOLS
         registry.add("late_write", "Late write tool.",

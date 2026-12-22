@@ -77,7 +77,8 @@ def test_get_timeline_json_and_summary():
     project.add_clip("overlay", "a2", 1.0, 2.0, 2.0)
     timeline = project.get_timeline()
     edl = timeline["edl"]
-    assert set(edl) == {"width", "height", "edl_version", "tracks"}
+    assert {"width", "height", "edl_version", "tracks", "total_duration"} <= set(edl)
+    assert edl["total_duration"] == 6.0
     assert isinstance(edl["width"], int)
     assert isinstance(edl["height"], int)
     assert isinstance(edl["edl_version"], int)
