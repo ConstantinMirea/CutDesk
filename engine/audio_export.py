@@ -68,23 +68,51 @@ def build_audio_export_plan(project: dict, output_format, loudness, output_path)
     assets = engine_render._resolve_render_assets(project)
     plan = compose.build_render_plan(project, platforms.get_preset("shorts"), assets)
     idx = plan.index("-filter_complex")
+    prefix = plan[:idx]
     graph = plan[idx + 1]
-    # Drop the unused picture prefix: everything up to and including the
-    # "[_videoout]" fragment feeds the video concat; the audio fragments after
-    # the first ";" that closes it are the complete audio-only chain (same
-    # cut engine.render.apply_preset_options makes for silent presets).
-    video_out = graph.find("[_videoout]")
-    if video_out != -1:
-        semi = graph.find(";", video_out)
-        if semi != -1:
-            graph = graph[semi:]
+    # Drop only picture chains nothing uses: split the graph on ";" and
+    # keep a chain only when its output label is consumed by another kept
+    # chain, starting from the [audioout] chain. Picture chains (whose
+    # outputs only feed other picture chains, ending in [_videoout]) are
+    # therefore dropped, while every audio chain and its input labels are
+    # kept. This also drops the ";" that ends the picture part, so the
+    # result has no leading/trailing/doubled ";", no empty chain and no
+    # unconnected output label.
+    chains = [chain.strip() for chain in graph.split(";") if chain.strip()]
+    output_of = []
+    for chain in chains:
+        match = re.search(r"\[([^\]]+)\]\s*$", chain)
+        output_of.append(match.group(1) if match else None)
+    keep = [False] * len(chains)
+    # Seed with the chain producing [audioout] (mapped by the argv below).
+    for position, label in enumerate(output_of):
+        if label == "audioout":
+            keep[position] = True
+    changed = True
+    while changed:
+        changed = False
+        for position, label in enumerate(output_of):
+            if label is None or keep[position]:
+                continue
+            needed = f"[{label}]"
+            if any(keep[other] and needed in chains[other]
+                   for other in range(len(chains)) if other != position):
+                keep[position] = True
+                changed = True
+    # Chains with no output label cannot be dropped on label grounds; keep
+    # them only if some kept chain would otherwise be left unconnected is
+    # not decidable here, and in practice every compose chain ends in a
+    # label, so keep no-output chains as-is.
+    for position, label in enumerate(output_of):
+        if label is None:
+            keep[position] = True
+    graph = ";".join(chain for chain, kept in zip(chains, keep) if kept)
     if loudness is not None:
         def _fmt(value):
             return str(int(value)) if float(value).is_integer() else str(value)
 
         graph = re.sub(r"loudnorm=I=[^:;,]+", f"loudnorm=I={_fmt(loudness)}", graph)
-    return [
-        "ffmpeg", "-y",
+    return prefix + [
         "-filter_complex", graph,
         "-map", "[audioout]",
         "-vn",
