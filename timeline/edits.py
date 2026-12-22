@@ -11,9 +11,41 @@ _STILL_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 
 
 def _is_still_asset(asset_id):
-    """True when ``asset_id`` names an image by its extension (A1974)."""
+    """True when ``asset_id`` names an image by its extension (A1974).
+
+    A1975: a 64-hex asset id has no extension, so resolve it through the
+    asset registry (``project.assets.get_asset_info``) and check the
+    recorded path extension, or a still-looking probe (no positive duration
+    but a positive width or height). Any lookup failure falls through to
+    the id-extension check below.
+    """
     if not isinstance(asset_id, str):
         return False
+    if len(asset_id) == 64 and all(char in "0123456789abcdefABCDEF" for char in asset_id):
+        try:
+            from project import assets
+
+            entry = assets.get_asset_info(asset_id)
+            if isinstance(entry, dict):
+                path = entry.get("path")
+                if isinstance(path, str) and Path(path).suffix.lower() in _STILL_EXTENSIONS:
+                    return True
+                probe = entry.get("probe")
+                if isinstance(probe, dict):
+                    duration = probe.get("duration")
+                    no_duration = duration is None or (
+                        isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration <= 0
+                    )
+                    has_dimensions = any(
+                        isinstance(probe.get(key), (int, float))
+                        and not isinstance(probe.get(key), bool)
+                        and probe.get(key) > 0
+                        for key in ("width", "height")
+                    )
+                    if no_duration and has_dimensions:
+                        return True
+        except Exception:
+            pass
     suffix = Path(asset_id).suffix.lower()
     return suffix in _STILL_EXTENSIONS
 
@@ -177,7 +209,7 @@ class TimelineProject:
             raise ValueError(
                 "transition duration {} exceeds a clip's timeline duration".format(duration)
             )
-        if clip_b["at"] != clip_a["at"] + duration_a:
+        if abs(clip_b["at"] - (clip_a["at"] + duration_a)) > 0.001 + 1e-9:
             raise ValueError(
                 "clip_b does not start exactly where clip_a ends; the clips must be adjacent"
             )
