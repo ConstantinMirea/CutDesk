@@ -38,6 +38,27 @@ def _export(args: Job) -> Job:
     }
 
 
+def _export_otio(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "export_otio"))
+    path = str(_require(args, "path", "export_otio"))
+    fps = args.get("fps")
+    if _dry(args):
+        return _dry_run_result(
+            "export_otio",
+            {"project_id": project_id, "path": path, "fps": fps},
+            "project '{}' would be exported to OTIO at '{}'".format(project_id, path),
+        )
+    from project import store
+    from engine import otio_export
+
+    result = otio_export.export_otio(store.open_project(project_id), path, fps=fps)
+    return {
+        "result": result,
+        "note": result["note"]
+        + ("; warnings: " + "; ".join(result["warnings"]) if result["warnings"] else ""),
+    }
+
+
 def _list_source_assets(args: Job) -> Job:
     source = str(_require(args, "source", "list_source_assets"))
     since = args.get("since")
@@ -89,6 +110,21 @@ def register(registry) -> None:
             ["source", "dest"],
         ),
         _export,
+        write=True,
+    )
+    registry.add(
+        "export_otio",
+        "Export a CutDesk project timeline and markers to an OpenTimelineIO file.",
+        _schema(
+            {
+                "project_id": {"type": "string"},
+                "path": {"type": "string"},
+                "fps": {"type": "number"},
+                "dry_run": {"type": "boolean", "default": False},
+            },
+            ["project_id", "path"],
+        ),
+        _export_otio,
         write=True,
     )
     registry.add(
