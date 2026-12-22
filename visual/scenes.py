@@ -31,13 +31,16 @@ def _resolve_work_dir(work_dir=None):
 def resolve_asset_path(asset_id, work_dir=None):
     """Resolve *asset_id* through ``<work_dir>/assets/index.json``.
 
-    The registry maps an asset id to a file name under
-    ``<work_dir>/assets/``. A missing index, an unknown id or a name that
-    escapes the assets directory all raise the same fix-it ValueError.
+    The registry maps a 64-hex sha256 asset id to an entry dict with a
+    ``"path"`` key (see ``project.assets.register_asset``). A missing or
+    unreadable index, a non-object index, an unknown id or an entry that is
+    not a dict with a non-empty string ``"path"`` all raise the same fix-it
+    ValueError. A valid entry is delegated to
+    ``project.assets.resolve_asset_path`` so the file is re-hashed and any
+    changed-since-import ValueError surfaces unchanged.
     """
     base = _resolve_work_dir(work_dir)
-    assets_dir = base / "assets"
-    index_path = assets_dir / "index.json"
+    index_path = base / "assets" / "index.json"
     error = ValueError(
         "unknown asset_id '{}': add it to {} (assets registry)".format(asset_id, index_path)
     )
@@ -47,15 +50,15 @@ def resolve_asset_path(asset_id, work_dir=None):
         raise error from None
     if not isinstance(registry, dict):
         raise error
-    name = registry.get(asset_id)
-    if not isinstance(name, str) or not name:
+    entry = registry.get(asset_id)
+    if not isinstance(entry, dict):
         raise error
-    candidate = (assets_dir / name).resolve()
-    try:
-        candidate.relative_to(assets_dir.resolve())
-    except ValueError:
-        raise error from None
-    return candidate
+    path_value = entry.get("path")
+    if not isinstance(path_value, str) or not path_value:
+        raise error
+    from project import assets as _assets
+
+    return Path(_assets.resolve_asset_path(asset_id, work_dir))
 
 
 class FfmpegSceneDetector:
