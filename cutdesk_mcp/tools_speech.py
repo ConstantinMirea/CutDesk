@@ -108,8 +108,33 @@ def _remove_fillers(args: Job) -> Job:
                      removed["delete"], _dry(args), "remove_fillers")
 
 
+def _translate_captions(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "translate_captions"))
+    target_lang = str(_require(args, "target_lang", "translate_captions"))
+    dry_run = _dry(args)
+    store, transcript_module, project, transcript = _load_project_and_transcript(
+        project_id, "translate_captions")
+    project = dict(project)
+    project["transcript"] = transcript
+    try:
+        from captions import translate as translate_module
+
+        result = translate_module.translate_captions(
+            project, target_lang, dry_run=dry_run, burn=bool(args.get("burn", False)))
+    except Exception as error:
+        raise ValueError("translate_captions: {}".format(error)) from None
+    note = "Translated {} caption cue(s) to '{}' for project '{}'.".format(
+        len(result.get("cues", [])), target_lang, project_id)
+    if result.get("queued"):
+        note = "Translation provider unavailable; retry queued for project '{}' to '{}'.".format(
+            project_id, target_lang)
+    if dry_run:
+        return _dry_run_result("translate_captions", result, note)
+    return {"result": result, "note": note}
+
+
 def register(registry) -> None:
-    """Register the 3 speech tools on *registry*."""
+    """Register the 4 speech tools on *registry*."""
     registry.add("edit_by_transcript",
                  "Delete words, sentences or text spans by transcript id and ripple the timeline.",
                  _schema({"project_id": {"type": "string"},
@@ -125,3 +150,10 @@ def register(registry) -> None:
                  _schema({"project_id": {"type": "string"},
                           "lang": {"type": "string", "default": "en"}},
                          ["project_id"]), _remove_fillers, write=True)
+    registry.add("translate_captions",
+                 "Translate a project's caption cues to a target language, keeping timings.",
+                 _schema({"project_id": {"type": "string"},
+                          "target_lang": {"type": "string"},
+                          "dry_run": {"type": "boolean", "default": False},
+                          "burn": {"type": "boolean", "default": False}},
+                         ["project_id", "target_lang"]), _translate_captions, write=True)
