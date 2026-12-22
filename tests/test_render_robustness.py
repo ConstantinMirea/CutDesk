@@ -288,13 +288,14 @@ def test_protocol_whitelist_file_in_built_argv(monkeypatch, tmp_path, project, n
     def fake_ffmpeg(command, progress_callback, cancel_callback):
         captured.append(list(command))
         codec = command[command.index("-c:v") + 1] if "-c:v" in command else ""
-        if codec.endswith("_nvenc"):
-            # The preferred NVENC encoder fails so the libx264 fallback runs.
+        if codec.endswith(("_nvenc", "_amf", "_qsv")):
+            # The preferred GPU encoder fails so the libx264 fallback runs.
             raise RuntimeError("ffmpeg failed: h264_nvenc: Failed to open encoder")
         Path(command[-1]).write_bytes(b"payload")
         return {"encoder_version": "ffmpeg"}
 
     monkeypatch.setattr(render_module, "run_ffmpeg", fake_ffmpeg)
+    monkeypatch.setattr(render_module.compose, "resolve_encoder", lambda *args, **kwargs: {"codec": "h264_nvenc", "is_gpu": True, "gpu_encoder": "h264_nvenc"})
     job_id = render_module.render(project, get_preset("shorts"))
     job = _wait_for_terminal(job_id)
     assert job.status == "done"
