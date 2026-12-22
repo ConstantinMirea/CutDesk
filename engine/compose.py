@@ -48,10 +48,40 @@ def _asset_sha256(path: str) -> str:
     return digest.hexdigest()
 
 
+_STILL_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+_STILL_IMAGE_CODECS = ("png", "mjpeg", "webp", "bmp")
+
+
+def _is_still_image(clip: dict, assets: dict, source: Path | None = None) -> bool:
+    """True for still-image assets (by path suffix or probed video codec)."""
+    entry = _asset_entry(clip, assets)
+    probe = entry.get("probe", {}) if isinstance(entry, dict) else {}
+    if str(probe.get("video_codec") or "").lower() in _STILL_IMAGE_CODECS:
+        return True
+    path_value = ""
+    if source is not None:
+        path_value = str(source)
+    elif entry is not None and entry.get("path"):
+        path_value = str(entry["path"])
+    else:
+        for key in ("path", "source", "input_path"):
+            if clip.get(key):
+                path_value = str(clip[key])
+                break
+    return bool(path_value) and Path(path_value).suffix.lower() in _STILL_IMAGE_EXTENSIONS
+
+
 def _clip_src_range(clip: dict, assets: dict) -> tuple[float, float]:
-    """Return (src_in, src_out clamped to the asset duration) for a clip."""
+    """Return (src_in, src_out clamped to the asset duration) for a clip.
+
+    Still images are not clamped to the probed file duration: their length is
+    the timeline length (src_out - src_in, or tl_out - tl_in when src_out is
+    absent), and _stage_inputs loops the image for that duration.
+    """
     src_in = float(clip.get("src_in", 0) or 0)
     src_out = float(clip["src_out"]) if clip.get("src_out") is not None else float(clip.get("tl_out", 0) or 0)
+    if _is_still_image(clip, assets):
+        return src_in, max(src_in, src_out)
     entry = _asset_entry(clip, assets)
     probe = entry.get("probe", {}) if isinstance(entry, dict) else {}
     duration = float(probe.get("duration", 0) or 0)
@@ -349,8 +379,13 @@ def _stage_inputs(ctx: dict[str, Any]) -> None:
         source = _clip_path(clip, assets, project)
         src_in, src_out = span["src_in"], span["src_out"]
         duration = max(0.0, src_out - src_in)
-        argv.extend(["-ss", f"{src_in:.6f}", "-t", f"{duration:.6f}",
-                     "-protocol_whitelist", "file", "-i", str(source)])
+        if _is_still_image(clip, assets, source):
+            argv.extend(["-loop", "1", "-framerate", str(preset.fps),
+                         "-t", f"{duration:.6f}",
+                         "-protocol_whitelist", "file", "-i", str(source)])
+        else:
+            argv.extend(["-ss", f"{src_in:.6f}", "-t", f"{duration:.6f}",
+                         "-protocol_whitelist", "file", "-i", str(source)])
         clip_index = argv.count("-i") - 1
         video_inputs.append({"index": clip_index, "kind": "clip", "start": at,
                              "end": at + duration, "clip": clip, "track": track})
@@ -737,29 +772,15 @@ def _xfade_pair_fragments(fragments: list, left_label: str, right_label: str,
     transition is fade (crossfade), fadeblack (dip), slideleft followed by
     gblur (whip), or the supplied custom expr string. Returns the output label.
     """
-    assets = ctx["assets"]
-    clip_a = left_entry.get("clip") or {}
-    clip_b = right_entry.get("clip") or {}
     transition = _transition_of(right_entry) or {}
     kind = transition.get("type")
     duration = float(transition.get("duration", 0.0) or 0.0)
     left_span = max(0.0, float(left_entry.get("end", 0) or 0) - float(left_entry.get("start", 0) or 0))
     offset = max(0.0, left_span - duration)
-    # Normalise a mismatched fps / size of the second leg to the first clip's.
-    normalize: list = []
-    fps_a = _probe_of(clip_a, assets, "fps")
-    fps_b = _probe_of(clip_b, assets, "fps")
-    if fps_a and fps_b and float(fps_a) != float(fps_b):
-        normalize.append("fps={:g}".format(float(fps_a)))
-    width_a = _probe_of(clip_a, assets, "width")
-    height_a = _probe_of(clip_a, assets, "height")
-    width_b = _probe_of(clip_b, assets, "width")
-    height_b = _probe_of(clip_b, assets, "height")
-    if width_a and height_a and (int(width_a), int(height_a)) != (int(width_b or 0), int(height_b or 0)):
-        normalize.append("scale={}:{}".format(int(width_a), int(height_a)))
-    if normalize:
-        fragments.append("{}{}[xfade_r{}]".format(right_label, ",".join(normalize), index))
-        right_label = "[xfade_r{}]".format(index)
+    # Both legs already reach here preset-normalised (width, height, SAR, fps
+    # and pixel format) by _assemble_filtergraph, so the right leg needs no
+    # fps/scale rescale to the first clip's probed values - rescaling it here
+    # would stretch the fitted picture.
     if kind == "whip":
         transition_name = "slideleft"
     elif kind == "custom":
@@ -886,31 +907,41 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     # Video: concat the picture clips in timeline order (each clip's picture is
     # trimmed to its source range; overlapping clips are ordered by tl_in, so
     # the later clip in time is later in the concat and wins the overlap).
+    # Normalise every picture leg to the preset BEFORE joining, so concat
+    # and every xfade receive legs with the same width, height, SAR, fps,
+    # pixel format and timebase. The fit fragment (crop / pad / blur-pad)
+    # comes from the project's render_settings fit; existing clip/kenburns
+    # filters ride in front of it, then setsar/fps/format/setpts.
+    fit_mode = str((ctx["project"].get("render_settings") or {}).get("fit", "blur-pad"))
+    fit = _fit_filter(fit_mode, preset.width, preset.height)
+    ctx["fit_filter"] = fit
+    normalise_tail = f"setsar=1,fps={preset.fps},format=yuv420p,setpts=PTS-STARTPTS"
     video_labels: list[str] = []
     for position, entry in enumerate(video_inputs):
+        out_label = f"[v{position}]"
+        prefix = f"[{entry['index']}:v]"
+        head: list[str] = []
         fragment = ctx.get("kenburns_filters", {}).get(entry["index"])
         if fragment:
-            graph.append(f"[{entry['index']}:v]{fragment}[kb{position}]")
-            video_labels.append(f"[kb{position}]")
-            continue
-        filters = clip_filters(entry.get("clip") or {})
-        if filters:
-            graph.append(f"[{entry['index']}:v]{','.join(filters)}[fx{position}]")
-            video_labels.append(f"[fx{position}]")
+            head.append(fragment)
         else:
-            video_labels.append(f"[{entry['index']}:v]")
+            head.extend(clip_filters(entry.get("clip") or {}))
+        if ";" in fit:
+            # blur-pad: prefix the first chain, append the label to the last
+            # chain, and insert the normalisation tail before the label.
+            chains = fit.split(";")
+            if head:
+                chains[0] = ",".join(head) + "," + chains[0]
+            graph.append(prefix + chains[0] + ";" + ";".join(chains[1:]) + f",{normalise_tail}{out_label}")
+        else:
+            chain = ",".join(head + [fit, normalise_tail])
+            graph.append(f"{prefix}{chain}{out_label}")
+        video_labels.append(out_label)
     graph.extend(_video_join_fragments(video_labels, video_inputs, ctx))
 
-    # Fit the joined video to the preset (never a bare stretch when the source
-    # aspect differs: every emitted scale carries force_original_aspect_ratio).
-    source_size = _first_probed_size(ctx["assets"])
-    source_width, source_height = source_size if source_size else (0, 0)
-    fit = _fit_filter(
-        str((ctx["project"].get("render_settings") or {}).get("fit", "blur-pad")),
-        preset.width, preset.height, source_width, source_height,
-    )
-    ctx["fit_filter"] = fit
-    graph.append(f"[vcat]{fit}[_fit]")
+    # Legs already match the preset, so the joined result only passes
+    # through into [_fit] (preserving the downstream chain) - no second fit.
+    graph.append("[vcat]null[_fit]")
 
     chain_in = "_fit"
     logo_label = _logo_stream_label(ctx)
