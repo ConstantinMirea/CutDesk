@@ -107,6 +107,38 @@ def _run_recipe(args: Job) -> Job:
             "note": "Ran recipe '{}' as project '{}' (job '{}').".format(name, result["project_id"], result["job_id"])}
 
 
+def _plan_edit(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "plan_edit"))
+    goal = str(_require(args, "goal", "plan_edit"))
+    assets = _require(args, "assets", "plan_edit")
+    if not isinstance(assets, list) or not assets or not all(isinstance(a, str) for a in assets):
+        raise ValueError("plan_edit requires 'assets' to be a non-empty list of asset_id strings")
+    preset = args.get("preset")
+    if preset is not None:
+        preset = str(preset)
+    if _dry(args):
+        return _dry_run_result("plan_edit", {"project_id": project_id, "goal": goal, "assets": assets},
+                               "plan for goal '{}' would be created for project '{}'".format(goal, project_id))
+    from project import plans, store
+
+    plan = plans.create_plan(store._project_dir(project_id, None), goal, assets, preset=preset)
+    return {"result": plan, "plan_id": plan["plan_id"], "ops": plan["ops"],
+            "preview": plan["preview"], "summary": plan["summary"],
+            "created_at": plan["created_at"], "expires_at": plan["expires_at"],
+            "note": plan["summary"]}
+
+
+def _apply_plan(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "apply_plan"))
+    plan_id = str(_require(args, "plan_id", "apply_plan"))
+    if _dry(args):
+        return _dry_run_result("apply_plan", {"project_id": project_id, "plan_id": plan_id},
+                               "plan '{}' would be applied to project '{}'".format(plan_id, project_id))
+    from project import plans, store
+
+    return plans.apply_plan(store._project_dir(project_id, None), plan_id)
+
+
 def _get_changelog(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "get_changelog"))
     from project import history, store
@@ -136,6 +168,13 @@ def register(registry) -> None:
                          ["project_id", "name", "params"]), _save_recipe, write=True)
     registry.add("run_recipe", "Create a new project from a saved recipe, bind inputs and queue its render.",
                  _schema({"name": {"type": "string"}, "inputs": {"type": "object"}}, ["name"]), _run_recipe, write=True)
+    registry.add("plan_edit", "Create a deterministic edit plan for a goal from the given assets.",
+                 _schema({"project_id": {"type": "string"}, "goal": {"type": "string"},
+                          "assets": {"type": "array", "items": {"type": "string"}}, "preset": {"type": "string"}},
+                         ["project_id", "goal", "assets"]), _plan_edit, write=True)
+    registry.add("apply_plan", "Apply a stored edit plan, rolling back on the first failed op.",
+                 _schema({"project_id": {"type": "string"}, "plan_id": {"type": "string"}},
+                         ["project_id", "plan_id"]), _apply_plan, write=True)
     _refresh_aggregator_write_tools(registry)
 
 
