@@ -46,6 +46,39 @@ def _require_registered_asset(asset_id: str) -> None:
         ) from None
 
 
+def _asset_kind(asset_id: str) -> str:
+    """Track kind ("video" or "audio") for a newly created track for *asset_id*.
+
+    Video and image assets map to "video" (a probe with a video codec or
+    non-zero dimensions); audio-only probes map to "audio". Legacy
+    non-hex relative path ids, unregistered ids and probes without any
+    stream fall back to "video". Callers run
+    :func:`_require_registered_asset` first so an unknown 64-hex id still
+    raises before this helper is consulted.
+    """
+    if not (len(asset_id) == 64 and all(char in "0123456789abcdefABCDEF" for char in asset_id)):
+        return "video"
+    from project import assets
+
+    try:
+        info = assets.get_asset_info(asset_id)
+    except ValueError:
+        return "video"
+    probe = info.get("probe") if isinstance(info, dict) else None
+    if not isinstance(probe, dict):
+        return "video"
+    try:
+        width = int(probe.get("width") or 0)
+        height = int(probe.get("height") or 0)
+    except (TypeError, ValueError):
+        width = height = 0
+    if probe.get("video_codec") or width > 0 or height > 0:
+        return "video"
+    if probe.get("audio_codec") is not None or probe.get("audio_channels") is not None:
+        return "audio"
+    return "video"
+
+
 def _add_clip(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "add_clip"))
     track = str(_require(args, "track", "add_clip"))
@@ -65,7 +98,7 @@ def _add_clip(args: Job) -> Job:
     project = store.open_project(project_id)
     timeline = TimelineProject.from_project(project)
     if timeline._find_track(track) is None:
-        timeline.add_track(track, track)
+        timeline.add_track(track, _asset_kind(asset_id))
     clip_id = timeline.add_clip(track, asset_id, in_point, out_point, at)
     store.save_project(timeline.to_project(project))
     return {"result": {"clip_id": clip_id, "project_id": project_id, "track": track, "asset_id": asset_id},
