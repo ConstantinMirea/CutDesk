@@ -157,6 +157,13 @@ def create_app() -> FastAPI:
     # pollute the module-global built-in registry (41 tools).
     app.state.mcp_registry = register_mcp_routes(app, token)
 
+    # A1976: mount the web UI router with the same token load_token()
+    # resolved above; work_dir is left None so web/app.py falls back to
+    # engine_config.work_dir().
+    from web.app import create_ui_router
+
+    app.include_router(create_ui_router(token))
+
     return app
 
 
