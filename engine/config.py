@@ -133,6 +133,15 @@ def gpu() -> dict:
     }
 
 
+def stems() -> dict:
+    """Stem separation settings with defaults."""
+    table = get_config().get("stems", {})
+    return {
+        "model": table.get("model", "htdemucs"),
+        "device": table.get("device", "cpu"),
+    }
+
+
 def encoder() -> dict:
     """Encoder settings; vcodec follows prefer/allow_cpu_fallback rules."""
     table = get_config().get("encoder", {})

@@ -18,5 +18,9 @@ vcodec = "h264_nvenc"
 crf = 23
 preset = "p5"
 
+[stems]
+model = "htdemucs"
+device = "cpu"
+
 [resources]
 lut_dirs = []

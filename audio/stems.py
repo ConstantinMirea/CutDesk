@@ -13,6 +13,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import subprocess
+import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -51,20 +55,68 @@ def _has_audio(probe) -> bool:
     return isinstance(channels, int) and not isinstance(channels, bool) and channels > 0
 
 
+_DEMUCS_MODEL_FILES = {"htdemucs": "955717e8-8726e21a.th"}
+
+
+def _torch_checkpoints_dir() -> Path:
+    return Path(os.environ.get("TORCH_HOME") or (Path.home() / ".cache" / "torch")) / "hub" / "checkpoints"
+
+
 def _default_demucs_runner(source_path, stems_dir, stems):
-    """Real demucs runner: lazy import, fail closed when demucs is absent."""
-    try:
-        import demucs  # noqa: F401
-    except ImportError as err:
+    """Real demucs runner: subprocess argv list, no shell, no downloads."""
+    from engine import config as engine_config
+
+    settings = engine_config.stems()
+    model = settings.get("model", "htdemucs")
+    device = settings.get("device", "cpu")
+    if model not in _DEMUCS_MODEL_FILES:
         raise DemucsNotConfigured(
-            "demucs not configured: demucs is not installed; tests inject demucs_runner"
-        ) from err
-    # demucs is installed but no model/backend is wired into this job; fail
-    # closed rather than downloading a model or calling a GPU at runtime.
-    raise DemucsNotConfigured(
-        "demucs not configured: demucs is installed but no demucs model/backend "
-        "is configured; tests inject demucs_runner"
-    )
+            "demucs not configured: unknown demucs model {!r}; known models: {}".format(
+                model, ", ".join(sorted(_DEMUCS_MODEL_FILES))
+            )
+        )
+    checkpoint = _torch_checkpoints_dir() / _DEMUCS_MODEL_FILES[model]
+    if not checkpoint.is_file():
+        raise DemucsNotConfigured(
+            "demucs not configured: missing demucs model checkpoint {}".format(checkpoint)
+        )
+    stems_dir = Path(stems_dir)
+    stems_dir.mkdir(parents=True, exist_ok=True)
+    wanted = ["vocals", "music"] if stems == "both" else [stems]
+    # demucs writes vocals.wav and no_vocals.wav; "music" maps to no_vocals.
+    source_name = {"vocals": "vocals.wav", "music": "no_vocals.wav"}
+    tmp_out = Path(tempfile.mkdtemp(prefix=".demucs-", dir=str(stems_dir)))
+    try:
+        argv = [
+            sys.executable, "-m", "demucs.separate",
+            "-n", str(model),
+            "--two-stems", "vocals",
+            "-d", str(device),
+            "-o", str(tmp_out),
+            str(source_path),
+        ]
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=1800, check=False)
+        if result.returncode != 0:
+            output = result.stderr if result.stderr else result.stdout
+            lines = [line for line in (output or "").splitlines() if line.strip()]
+            tail = "\n".join(lines[-20:])
+            raise StemError(
+                "demucs failed for {!r} with returncode {}; last error lines:\n{}".format(
+                    str(source_path), result.returncode, tail
+                )
+            )
+        found = {}
+        for name in wanted:
+            matches = sorted(tmp_out.rglob(source_name[name]))
+            if not matches:
+                raise StemError(
+                    "demucs did not produce {} for {!r} under {}".format(source_name[name], str(source_path), tmp_out)
+                )
+            found[name] = matches[0]
+        for name in wanted:
+            os.replace(found[name], stems_dir / "{}.wav".format(name))
+    finally:
+        shutil.rmtree(tmp_out, ignore_errors=True)
 
 
 def _save_registry(index, index_file: Path) -> None:
@@ -105,22 +157,7 @@ def separate_stems(asset_id, stems="both", work_dir=None, backend=None, demucs_r
             "asset {!r} file {!r} is missing; re-import the asset".format(asset_id, str(source_path))
         )
 
-    from engine.gpu_lock import GpuLease
-
-    if backend is None:
-        from engine.gpu_lock import default_backend
-
-        try:
-            backend = default_backend()
-        except DemucsNotConfigured:
-            raise
-        except RuntimeError as err:
-            raise GpuUnavailable(
-                "waiting_gpu: GPU lock not configured: {}".format(err)
-            ) from err
-    if backend.is_unavailable():
-        raise GpuUnavailable("waiting_gpu: GPU host unavailable")
-
+    device = engine_config.stems()["device"]
     runner = demucs_runner if demucs_runner is not None else _default_demucs_runner
 
     wanted = ["vocals", "music"] if stems == "both" else [stems]
@@ -128,8 +165,26 @@ def separate_stems(asset_id, stems="both", work_dir=None, backend=None, demucs_r
     stems_dir = work_dir / "stems" / asset_sha256
     stems_dir.mkdir(parents=True, exist_ok=True)
 
-    with GpuLease(backend) as lease:
+    if device == "cpu":
         runner(str(source_path), stems_dir, stems)
+    else:
+        from engine.gpu_lock import GpuLease
+
+        if backend is None:
+            from engine.gpu_lock import default_backend
+
+            try:
+                backend = default_backend()
+            except DemucsNotConfigured:
+                raise
+            except RuntimeError as err:
+                raise GpuUnavailable(
+                    "waiting_gpu: GPU lock not configured: {}".format(err)
+                ) from err
+        if backend.is_unavailable():
+            raise GpuUnavailable("waiting_gpu: GPU host unavailable")
+        with GpuLease(backend) as lease:
+            runner(str(source_path), stems_dir, stems)
 
     produced = {}
     for name in wanted:
