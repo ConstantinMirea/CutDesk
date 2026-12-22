@@ -427,6 +427,7 @@ def recover() -> None:
         paths = sorted(directory.glob("*.json"))
     except Exception:
         return
+    requeued = False
     for path in paths:
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
@@ -439,12 +440,37 @@ def recover() -> None:
             continue
         status = record.get("status")
         try:
-            if status in {"queued", "running", "waiting_gpu"}:
-                loaded = _job_from_record(record, job_id)
-                loaded._args = tuple(record.get("args") or []) if isinstance(record.get("args"), list) else tuple()
-                loaded._kwargs = dict(record["kwargs"]) if isinstance(record.get("kwargs"), dict) else {}
-                loaded.error = "interrupted by restart"
-                loaded.retryable = True
+            if status == "queued" and record.get("kind") in _kinds:
+                kind = record.get("kind")
+                loaded = Job(
+                    job_id=job_id,
+                    status="queued",
+                    kind=kind,
+                    callback_url=record.get("callback_url"),
+                    needs_gpu=bool(record.get("needs_gpu", False)),
+                    _fn=_kinds[kind],
+                    _args=tuple(record.get("args") or []) if isinstance(record.get("args"), list) else tuple(),
+                    _kwargs=dict(record["kwargs"]) if isinstance(record.get("kwargs"), dict) else {},
+                    output=deepcopy(record.get("output")) if isinstance(record.get("output"), dict) else {},
+                )
+                with _condition:
+                    if job_id not in _jobs:
+                        _jobs[job_id] = loaded
+                        _pending.append(job_id)
+                        _condition.notify()
+                        requeued = True
+            elif status in {"running", "waiting_gpu"} or (status == "queued" and record.get("kind") not in _kinds):
+                loaded = Job(
+                    job_id=job_id,
+                    status="failed",
+                    error="interrupted by restart",
+                    retryable=True,
+                    kind=record.get("kind"),
+                    needs_gpu=bool(record.get("needs_gpu", False)),
+                    callback_url=record.get("callback_url"),
+                    _args=tuple(record.get("args") or []) if isinstance(record.get("args"), list) else tuple(),
+                    _kwargs=dict(record["kwargs"]) if isinstance(record.get("kwargs"), dict) else {},
+                )
                 loaded.log("interrupted by restart")
                 with _condition:
                     _jobs[job_id] = loaded
@@ -458,6 +484,8 @@ def recover() -> None:
                         _jobs[job_id] = loaded
         except Exception:
             continue
+    if requeued:
+        _ensure_worker()
 
 
 try:
