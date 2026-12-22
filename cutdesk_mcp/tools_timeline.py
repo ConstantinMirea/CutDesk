@@ -213,8 +213,62 @@ def _set_layer_order(args: Job) -> Job:
     return {"result": timeline.get_timeline(), "note": "Layer order set to {}.".format(track_ids)}
 
 
+def _speed(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "speed"))
+    clip_id = str(_require(args, "clip_id", "speed"))
+    speed = _as_float(_require(args, "speed", "speed"), "speed", "speed")
+    from project import store
+    from timeline.edits import TimelineProject
+
+    project = store.open_project(project_id)
+    timeline = TimelineProject.from_project(project)
+    if _dry(args):
+        timeline.set_speed(clip_id, speed)
+        return _dry_run_result("speed", timeline.get_timeline(),
+                               "clip '{}' speed would be set to {}".format(clip_id, speed))
+    timeline.set_speed(clip_id, speed)
+    store.save_project(timeline.to_project(project))
+    return {"result": timeline.get_timeline(), "note": "Clip '{}' speed set to {}.".format(clip_id, speed)}
+
+
+def _freeze_frame(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "freeze_frame"))
+    clip_id = str(_require(args, "clip_id", "freeze_frame"))
+    at = _as_float(_require(args, "at", "freeze_frame"), "freeze_frame", "at")
+    duration = _as_float(_require(args, "duration", "freeze_frame"), "freeze_frame", "duration")
+    from project import store
+    from timeline.edits import TimelineProject
+
+    project = store.open_project(project_id)
+    timeline = TimelineProject.from_project(project)
+    if _dry(args):
+        timeline.freeze_frame(clip_id, at, duration)
+        return _dry_run_result("freeze_frame", timeline.get_timeline(),
+                               "clip '{}' would be frozen at {} for {}s".format(clip_id, at, duration))
+    timeline.freeze_frame(clip_id, at, duration)
+    store.save_project(timeline.to_project(project))
+    return {"result": timeline.get_timeline(), "note": "Clip '{}' frozen at {} for {}s.".format(clip_id, at, duration)}
+
+
+def _reverse(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "reverse"))
+    clip_id = str(_require(args, "clip_id", "reverse"))
+    from project import store
+    from timeline.edits import TimelineProject
+
+    project = store.open_project(project_id)
+    timeline = TimelineProject.from_project(project)
+    if _dry(args):
+        timeline.reverse(clip_id)
+        return _dry_run_result("reverse", timeline.get_timeline(),
+                               "clip '{}' would be reversed".format(clip_id))
+    timeline.reverse(clip_id)
+    store.save_project(timeline.to_project(project))
+    return {"result": timeline.get_timeline(), "note": "Clip '{}' reversed.".format(clip_id)}
+
+
 def register(registry) -> None:
-    """Register the 8 timeline tools on *registry*."""
+    """Register the 11 timeline tools on *registry*."""
     registry.add("add_clip",
                  "Add a clip from an imported asset to a project timeline track.",
                  _schema({"project_id": {"type": "string"}, "track": {"type": "string"},
@@ -257,3 +311,17 @@ def register(registry) -> None:
                  _schema({"project_id": {"type": "string"},
                           "track_ids": {"type": "array", "items": {"type": "string"}}},
                         ["project_id", "track_ids"]), _set_layer_order, write=True)
+    registry.add("speed",
+                 "Set a clip's playback speed (0.25-4.0) in a project timeline.",
+                 _schema({"project_id": {"type": "string"}, "clip_id": {"type": "string"},
+                          "speed": {"type": "number"}},
+                         ["project_id", "clip_id", "speed"]), _speed, write=True)
+    registry.add("freeze_frame",
+                 "Freeze a clip's frame for a duration in a project timeline.",
+                 _schema({"project_id": {"type": "string"}, "clip_id": {"type": "string"},
+                          "at": {"type": "number"}, "duration": {"type": "number"}},
+                         ["project_id", "clip_id", "at", "duration"]), _freeze_frame, write=True)
+    registry.add("reverse",
+                 "Reverse a clip in a project timeline.",
+                 _schema({"project_id": {"type": "string"}, "clip_id": {"type": "string"}},
+                         ["project_id", "clip_id"]), _reverse, write=True)
