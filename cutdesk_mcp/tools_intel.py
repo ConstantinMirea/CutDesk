@@ -85,6 +85,37 @@ def _compose_thumbnail(args: Job) -> Job:
                 len(result.get("outputs", [])), asset_id, result.get("time"))}
 
 
+def _find_highlights(args: Job) -> Job:
+    from visual import highlights
+
+    asset_id = str(_require(args, "asset_id", "find_highlights"))
+    n = int(args["n"]) if args.get("n") is not None else 5
+    length_s = float(args["length_s"]) if args.get("length_s") is not None else 30.0
+    result = highlights.find_highlights(asset_id, n, length_s=length_s)
+    return {"result": result,
+            "note": "Found {} highlight window(s) for asset '{}'.".format(len(result), asset_id)}
+
+
+def _create_cutdown(args: Job) -> Job:
+    from project import store
+    from visual import highlights
+
+    project_id = str(_require(args, "project_id", "create_cutdown"))
+    highlight_id = _require(args, "highlight_id", "create_cutdown")
+    project = store.open_project(project_id)
+    if _dry(args):
+        asset_id, start, end = highlights._parse_highlight(highlight_id)
+        return _dry_run_result(
+            "create_cutdown",
+            {"project_id": project_id, "asset_id": asset_id, "start_s": start, "end_s": end},
+            "cutdown for asset '{}' ({}-{}s) would be added to project '{}'".format(asset_id, start, end, project_id))
+    result = highlights.create_cutdown(project, highlight_id)
+    if not result.get("saved"):
+        store.save_project(project)
+    return {"result": result,
+            "note": "Added highlight clip '{}' to project '{}'.".format(result["clip"]["clip_id"], project_id)}
+
+
 def _qc(args: Job) -> Job:
     from visual import qc as qc_module
 
@@ -135,3 +166,16 @@ def register(registry) -> None:
                  "Run quality checks (black/frozen frames, audio dropout/drift/clipping) on media.",
                  _schema({"output": {"type": "string"}, "project": {"type": "string"}}, []),
                  _qc, write=False)
+    registry.add("find_highlights",
+                 "Find the highest-scored highlight windows in a registered asset.",
+                 _schema({"asset_id": {"type": "string"},
+                          "n": {"type": "number", "default": 5},
+                          "length_s": {"type": "number", "default": 30.0}},
+                         ["asset_id"]),
+                 _find_highlights, write=False)
+    registry.add("create_cutdown",
+                 "Add the clip for a highlight to a project's timeline.",
+                 _schema({"project_id": {"type": "string"},
+                          "highlight_id": {"type": "string"}},
+                         ["project_id", "highlight_id"]),
+                 _create_cutdown, write=True)
