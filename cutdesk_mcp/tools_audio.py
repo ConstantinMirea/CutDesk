@@ -104,6 +104,52 @@ def _snap_cuts_to_beats(args: Job) -> Job:
     return {"result": result, "note": "Snapped {} cut(s) to beats.".format(len(result.get("snapped", [])))}
 
 
+def _replace_audio(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "replace_audio"))
+    target = str(_require(args, "track_or_clip", "replace_audio"))
+    asset_id = str(_require(args, "asset_id", "replace_audio"))
+    align = str(args.get("align", "start"))
+    if _dry(args):
+        return _dry_run_result("replace_audio",
+                               {"project_id": project_id, "track_or_clip": target,
+                                "asset_id": asset_id, "align": align},
+                               "audio for '{}' would be replaced with asset '{}' (align={})".format(target, asset_id, align))
+    from project import store
+    from timeline.edits import TimelineProject
+
+    project = store.open_project(project_id)
+    timeline = TimelineProject.from_project(project)
+    try:
+        timeline.replace_audio(target, asset_id, align=align)
+    except KeyError as err:
+        raise ValueError("replace_audio: unknown clip or track {!r}; check the track_or_clip id".format(target)) from err
+    store.save_project(timeline.to_project(project))
+    return {"result": {"project_id": project_id, "track_or_clip": target,
+                       "asset_id": asset_id, "align": align,
+                       "edl_version": timeline.edl_version},
+            "note": "Audio for '{}' replaced with asset '{}'. ".format(target, asset_id) + ("" if align == "start" else "Clips aligned to the nearest preceding video clip start.")}
+
+
+def _separate_stems(args: Job) -> Job:
+    asset_id = str(_require(args, "asset_id", "separate_stems"))
+    stems = str(args.get("stems", "both"))
+    work_dir = args.get("work_dir")
+    if _dry(args):
+        return _dry_run_result("separate_stems",
+                               {"asset_id": asset_id, "stems": stems},
+                               "stems '{}' would be separated for asset '{}'".format(stems, asset_id))
+    from audio import stems as stems_module
+
+    try:
+        result = stems_module.separate_stems(asset_id, stems=stems, work_dir=work_dir)
+    except stems_module.GpuUnavailable as err:
+        return {"result": {"status": "waiting_gpu", "asset_id": asset_id, "stems": stems,
+                           "error": str(err)}, "note": str(err)}
+    except (stems_module.DemucsNotConfigured, stems_module.StemError) as err:
+        raise ValueError("separate_stems: {}".format(err)) from err
+    return {"result": result, "note": "Stems separated for asset '{}' into {}.".format(asset_id, result.get("dir"))}
+
+
 def register(registry) -> None:
     """Register the voice_chain tool on *registry* (a cutdesk_mcp.tools._ToolRegistry)."""
     registry.add("voice_chain",
@@ -137,3 +183,16 @@ def register(registry) -> None:
                          "music_track": {"type": "string", "default": "audio"},
                          "tolerance": {"type": "number", "default": 0.05}},
                         ["project_id"]), _snap_cuts_to_beats, write=True)
+    registry.add("replace_audio",
+                 "Replace the audio of a clip (clip-N) or every audio clip on a track with a new asset.",
+                 _schema({"project_id": {"type": "string"},
+                         "track_or_clip": {"type": "string"},
+                         "asset_id": {"type": "string"},
+                         "align": {"type": "string", "default": "start"}},
+                        ["project_id", "track_or_clip", "asset_id"]), _replace_audio, write=True)
+    registry.add("separate_stems",
+                 "Separate an audio asset into vocals and/or music stems with demucs under the GPU lease.",
+                 _schema({"asset_id": {"type": "string"},
+                         "stems": {"type": "string", "default": "both"},
+                         "work_dir": {"type": "string"}},
+                        ["asset_id"]), _separate_stems, write=True)
