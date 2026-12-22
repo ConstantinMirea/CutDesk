@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse, Response
 
 from cutdesk_mcp import tools as tools_module
 import cutdesk_mcp.resources
+import cutdesk_mcp.versions as versions
 
 #: JSON-RPC error code for an unavailable or unknown resource.
 RESOURCE_ERROR = -32002
@@ -45,7 +46,7 @@ def _error_obj(code: int, message: str, request_id: Any = None) -> Dict[str, Any
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
-def _tools_list_result(registry=None) -> Dict[str, Any]:
+def _tools_list_result(registry=None, schema_version="v1") -> Dict[str, Any]:
     """MCP tools/list result; every entry carries a non-empty object schema.
 
     Defaults to the module-global built-in registry; a transport-local
@@ -59,7 +60,7 @@ def _tools_list_result(registry=None) -> Dict[str, Any]:
         entry_schema.setdefault("type", "object")
         tools.append({"name": name, "description": entry_schema.get("description", ""),
                       "inputSchema": entry_schema})
-    return {"tools": tools}
+    return versions.adapt_tools_list({"tools": tools}, schema_version)
 
 
 def _tools_call_params(message: Dict[str, Any]) -> Tuple[Optional[str], Dict[str, Any]]:
@@ -76,7 +77,7 @@ def _tools_call_params(message: Dict[str, Any]) -> Tuple[Optional[str], Dict[str
 
 
 def _handle_request(message: Dict[str, Any], sessions: Dict[str, Any],
-                    registry=None) -> Optional[Dict[str, Any]]:
+                    registry=None, schema_version="v1") -> Optional[Dict[str, Any]]:
     """Answer one JSON-RPC request; returns None for a notification.
 
     ``registry`` is the transport-local served registry (builtins +
@@ -119,7 +120,7 @@ def _handle_request(message: Dict[str, Any], sessions: Dict[str, Any],
                                           "text": json.dumps(payload, sort_keys=True)}]}}
 
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": request_id, "result": _tools_list_result(registry)}
+        return {"jsonrpc": "2.0", "id": request_id, "result": _tools_list_result(registry, schema_version)}
 
     if method == "tools/call":
         name, arguments = _tools_call_params(message)
@@ -228,6 +229,12 @@ def register_mcp_routes(app: FastAPI, token: str,
         if not _origin_ok(request):
             return JSONResponse(status_code=403,
                                 content={"error": "Origin '{}' is not allowed".format(request.headers.get("origin"))})
+        try:
+            schema_version = versions.select_schema_version(
+                request.query_params.get("schema"),
+                request.headers.get("X-CutDesk-Schema"))
+        except versions.UnknownSchemaVersion as error:
+            return JSONResponse(status_code=400, content={"error": str(error)})
         body = await _read_body(request)
         if body is None:
             return JSONResponse(status_code=413,
@@ -253,7 +260,7 @@ def register_mcp_routes(app: FastAPI, token: str,
             if not isinstance(message, dict):
                 responses.append(_error_obj(INVALID_REQUEST, "batch entry must be a JSON-RPC object"))
                 continue
-            answer = _handle_request(message, sessions, registry)
+            answer = _handle_request(message, sessions, registry, schema_version)
             if answer is not None:
                 responses.append(answer)
 
