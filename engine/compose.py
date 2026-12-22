@@ -525,6 +525,209 @@ def audio_filters(clip) -> list[str]:
     return filters
 
 
+# ---------------------------------------------------------------------------
+# A1928: transitions - recorded transitions turn the plain concat join into an
+# xfade chain (fade / fadeblack / slideleft+gblur / a custom expr), each video
+# xfade paired with an acrossfade for the two clips' audio.
+# ---------------------------------------------------------------------------
+
+_XFADE_TRANSITION_NAMES = {"crossfade": "fade", "dip": "fadeblack"}
+_CUSTOM_EXPR_ALLOWED = re.compile(r"^[A-Za-z0-9_.\-:/+* ]+$")
+
+
+def _validate_transition(clip: dict) -> None:
+    r"""A1928: validate a clip's recorded transition dict, if any.
+
+    ``type`` must be one of cut, crossfade, dip, whip, custom; a non-cut
+    transition needs a positive duration; a custom expr must be non-empty and
+    contain only characters from [A-Za-z0-9_.\-:/+* ].
+    """
+    transition = clip.get("transition")
+    if not isinstance(transition, dict):
+        return
+    kind = transition.get("type")
+    if kind not in ("cut", "crossfade", "dip", "whip", "custom"):
+        raise ValueError(
+            "unknown transition type: {!r} (use one of cut, crossfade, dip, whip, custom)".format(kind)
+        )
+    duration = float(transition.get("duration", 0.0) or 0.0)
+    if kind != "cut" and duration <= 0:
+        raise ValueError("transition duration must be positive for type {!r}".format(kind))
+    if kind == "custom":
+        expr = str(transition.get("expr", "") or "")
+        if not expr or not _CUSTOM_EXPR_ALLOWED.match(expr):
+            raise ValueError(
+                "custom transition expr must be non-empty and contain only "
+                "[A-Za-z0-9_.\\-:/+* ]: {!r}".format(expr)
+            )
+
+
+def _transition_of(entry: dict) -> dict | None:
+    """The validated transition dict for a video input entry, else None."""
+    clip = entry.get("clip") or {}
+    transition = clip.get("transition")
+    if not isinstance(transition, dict):
+        return None
+    kind = transition.get("type")
+    if kind in (None, "cut"):
+        return None
+    duration = float(transition.get("duration", 0.0) or 0.0)
+    if duration <= 0:
+        return None
+    return transition
+
+
+def _probe_of(clip: dict, assets: dict, key: str):
+    """A probed asset value for *clip* (None when the asset is not probed)."""
+    entry = _asset_entry(clip, assets)
+    probe = entry.get("probe", {}) if isinstance(entry, dict) else {}
+    value = probe.get(key) if isinstance(probe, dict) else None
+    return value
+
+
+def _xfade_pair_fragments(fragments: list, left_label: str, right_label: str,
+                          left_entry: dict, right_entry: dict, index: int,
+                          ctx: dict[str, Any]) -> str:
+    """Append the normalisation + xfade fragments joining two picture legs.
+
+    Mismatched fps / width / height of the second leg are normalised to the
+    first clip's values with fps / scale filters BEFORE the xfade; the xfade
+    transition is fade (crossfade), fadeblack (dip), slideleft followed by
+    gblur (whip), or the supplied custom expr string. Returns the output label.
+    """
+    assets = ctx["assets"]
+    clip_a = left_entry.get("clip") or {}
+    clip_b = right_entry.get("clip") or {}
+    transition = _transition_of(right_entry) or {}
+    kind = transition.get("type")
+    duration = float(transition.get("duration", 0.0) or 0.0)
+    left_span = max(0.0, float(left_entry.get("end", 0) or 0) - float(left_entry.get("start", 0) or 0))
+    offset = max(0.0, left_span - duration)
+    # Normalise a mismatched fps / size of the second leg to the first clip's.
+    normalize: list = []
+    fps_a = _probe_of(clip_a, assets, "fps")
+    fps_b = _probe_of(clip_b, assets, "fps")
+    if fps_a and fps_b and float(fps_a) != float(fps_b):
+        normalize.append("fps={:g}".format(float(fps_a)))
+    width_a = _probe_of(clip_a, assets, "width")
+    height_a = _probe_of(clip_a, assets, "height")
+    width_b = _probe_of(clip_b, assets, "width")
+    height_b = _probe_of(clip_b, assets, "height")
+    if width_a and height_a and (int(width_a), int(height_a)) != (int(width_b or 0), int(height_b or 0)):
+        normalize.append("scale={}:{}".format(int(width_a), int(height_a)))
+    if normalize:
+        fragments.append("{}{}[xfade_r{}]".format(right_label, ",".join(normalize), index))
+        right_label = "[xfade_r{}]".format(index)
+    if kind == "whip":
+        transition_name = "slideleft"
+    elif kind == "custom":
+        transition_name = str(transition.get("expr", "") or "")
+    else:
+        transition_name = _XFADE_TRANSITION_NAMES.get(str(kind), "fade")
+    out_label = "[xfade_out{}]".format(index)
+    fragments.append("{}{}xfade=transition={}:duration={:g}:offset={:g}{}".format(
+        left_label, right_label, transition_name, duration, offset, out_label,
+    ))
+    if kind == "whip":
+        blurred = "[xfade_whip{}]".format(index)
+        fragments.append("{}gblur=sigma=30{}".format(out_label, blurred))
+        return blurred
+    return out_label
+
+
+def _acrossfade_fragments(pairs: list) -> tuple[list, list, set]:
+    """A1928: one acrossfade per video xfade boundary (audio pairing).
+
+    *pairs* is a list of (left_input_index, right_input_index, duration).
+    Returns (fragments, labels, consumed_input_indices); an audio input feeding
+    more than one acrossfade is split with asplit first.
+    """
+    usage: dict = {}
+    for left, _right, _duration in pairs:
+        for index in (left, _right):
+            usage[index] = usage.get(index, 0) + 1
+    fragments: list = []
+    next_use: dict = {}
+    for index, count in usage.items():
+        if count > 1:
+            split_labels = "".join("[acsp{}_{}]".format(index, use) for use in range(count))
+            fragments.append("[{}:a]asplit={}{}".format(index, count, split_labels))
+            next_use[index] = 0
+    labels: list = []
+    for left, right, duration in pairs:
+        left_label = (
+            "[acsp{}_{}]".format(left, next_use.get(left, 0)) if usage.get(left, 0) > 1
+            else "[{}:a]".format(left)
+        )
+        right_label = (
+            "[acsp{}_{}]".format(right, next_use.get(right, 0)) if usage.get(right, 0) > 1
+            else "[{}:a]".format(right)
+        )
+        for index in (left, right):
+            if usage.get(index, 0) > 1:
+                next_use[index] = next_use.get(index, 0) + 1
+        out_label = "[across{}]".format(len(labels))
+        fragments.append("{}{}acrossfade=d={:g}{}".format(left_label, right_label, duration, out_label))
+        labels.append(out_label)
+    return fragments, labels, set(usage)
+
+
+def _video_join_fragments(video_labels: list, video_inputs: list, ctx: dict[str, Any]) -> list:
+    """Join the picture legs, using xfade at recorded transition boundaries.
+
+    Without transitions the legs join with the plain concat filter (unchanged
+    behaviour). A clip carrying a non-cut transition opens an xfade boundary:
+    the concat runs on either side of the boundary are joined across it with an
+    xfade (see _xfade_pair_fragments). The final label is always [vcat].
+    """
+    preset: Preset = ctx["preset"]
+    if not video_labels:
+        return [f"color=c=black:s={preset.width}x{preset.height}:r={preset.fps}[vcatsrc];[vcatsrc]null[vcat]"]
+    boundaries = [
+        position for position in range(1, len(video_inputs))
+        if _transition_of(video_inputs[position]) is not None
+    ]
+    if not boundaries:
+        if len(video_labels) > 1:
+            return ["".join(video_labels) + "concat=n={}:v=1:a=0[vcat]".format(len(video_labels))]
+        return ["{}setpts=PTS-STARTPTS[vcat]".format(video_labels[0])]
+    # Split the legs at each transition boundary into concat groups, then chain
+    # the groups across the boundaries with xfade.
+    groups: list = []
+    start = 0
+    for position in boundaries:
+        groups.append((start, position))
+        start = position
+    groups.append((start, len(video_labels)))
+    fragments: list = []
+    group_labels: list = []
+    for index, (begin, end) in enumerate(groups):
+        if end - begin > 1:
+            fragments.append("".join(video_labels[begin:end]) + "concat=n={}:v=1:a=0[vcatg{}]".format(end - begin, index))
+            group_labels.append("[vcatg{}]".format(index))
+        else:
+            group_labels.append(video_labels[begin])
+    chain_label = group_labels[0]
+    for index in range(1, len(group_labels)):
+        boundary = boundaries[index - 1]
+        chain_label = _xfade_pair_fragments(
+            fragments, chain_label, group_labels[index],
+            video_inputs[boundary - 1], video_inputs[boundary], index - 1, ctx,
+        )
+    fragments.append("{}null[vcat]".format(chain_label))
+    return fragments
+
+
+def _stage_transitions(ctx: dict[str, Any]) -> None:
+    """A1928: validate every transition recorded on a picture clip."""
+    project: dict = ctx["project"]
+    for track in _timeline_tracks(project):
+        if str(track.get("kind", "")).lower() in _AUDIO_TRACK_KINDS:
+            continue
+        for clip in track.get("clips", []):
+            _validate_transition(clip)
+
+
 def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     """Assemble the final -filter_complex: fit, logo overlay, captions, duck, loudnorm.
 
@@ -549,12 +752,7 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
             video_labels.append(f"[fx{position}]")
         else:
             video_labels.append(f"[{entry['index']}:v]")
-    if len(video_labels) > 1:
-        graph.append("".join(video_labels) + f"concat=n={len(video_labels)}:v=1:a=0[vcat]")
-    elif video_labels:
-        graph.append(f"{video_labels[0]}setpts=PTS-STARTPTS[vcat]")
-    else:
-        graph.append(f"color=c=black:s={preset.width}x{preset.height}:r={preset.fps}[vcatsrc];[vcatsrc]null[vcat]")
+    graph.extend(_video_join_fragments(video_labels, video_inputs, ctx))
 
     # Fit the joined video to the preset (never a bare stretch when the source
     # aspect differs: every emitted scale carries force_original_aspect_ratio).
@@ -589,7 +787,36 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     # carries render_settings.duck: the music bus is sidechain-compressed keyed
     # by the speech bus (the saved threshold/ratio/attack/release are used).
     # No music track -> no duck stage; music only -> music passes unducked.
-    speech_fragments, speech_labels = _delayed_labels(ctx.get("speech_audio") or [], preset, "sp")
+    # A1928: every video xfade boundary is paired with an acrossfade for the
+    # two clips' audio; the crossed audio replaces the two adelayed legs.
+    boundary_audio_pairs: list = []
+    for position in range(1, len(video_inputs)):
+        left_entry = video_inputs[position - 1]
+        right_entry = video_inputs[position]
+        transition = _transition_of(right_entry)
+        if transition is None:
+            continue
+        left_clip = left_entry.get("clip") or {}
+        right_clip = right_entry.get("clip") or {}
+        if (left_entry.get("kind") == "clip" and right_entry.get("kind") == "clip"
+                and _clip_has_audio(left_clip, ctx["assets"])
+                and _clip_has_audio(right_clip, ctx["assets"])):
+            boundary_audio_pairs.append((
+                left_entry["index"], right_entry["index"],
+                float(transition.get("duration", 0.0) or 0.0),
+            ))
+    across_fragments: list = []
+    across_labels: list = []
+    consumed_audio_inputs: set = set()
+    if boundary_audio_pairs:
+        across_fragments, across_labels, consumed_audio_inputs = _acrossfade_fragments(boundary_audio_pairs)
+        graph.extend(across_fragments)
+    speech_entries = [
+        entry for entry in (ctx.get("speech_audio") or [])
+        if entry.get("index") not in consumed_audio_inputs
+    ]
+    speech_fragments, speech_labels = _delayed_labels(speech_entries, preset, "sp")
+    speech_labels = speech_labels + across_labels
     music_fragments, music_labels = _delayed_labels(ctx.get("music_audio") or [], preset, "mu")
     graph.extend(speech_fragments)
     graph.extend(music_fragments)
@@ -783,6 +1010,7 @@ def build_render_plan(project: dict, preset: Preset, assets: Any, config: dict |
         "config": config if config is not None else engine_config.encoder(),
         "argv": ["ffmpeg", "-y"],
         "graph": [],
+        "transitions": [],
         "logo_path": None,
         "logo_index": None,
         "measured": None,
@@ -857,9 +1085,10 @@ def substitute_loudnorm(argv: list[str], measured: dict) -> list[str]:
     return updated
 
 
-# The default stage registry, in order: inputs -> logo -> captions -> loudnorm.
-# Later features register more stages into STAGES.
+# The default stage registry, in order: inputs -> transitions -> logo ->
+# captions -> loudnorm. Later features register more stages into STAGES.
 register_stage({"name": "inputs", "apply": _stage_inputs})
+register_stage({"name": "transitions", "apply": _stage_transitions})
 register_stage({"name": "logo", "apply": _stage_logo})
 register_stage({"name": "captions", "apply": _stage_captions})
 register_stage({"name": "loudnorm", "apply": _stage_loudnorm})

@@ -24,6 +24,7 @@ class TimelineProject:
         self.height = height
         self.engine = engine
         self.edl_version = 0
+        self._total_duration = 0.0
         self._next_clip_number = 1
         self._existing_clip_ids = set()
         self._persisted = False
@@ -122,8 +123,45 @@ class TimelineProject:
             "source_duration": self.engine.probe(asset_id) if self.engine is not None else None,
         }
         target_track["clips"].append(clip)
+        self._total_duration += clip["out_point"] - clip["in_point"]
         self.edl_version += 1
         return clip["id"]
+
+    def add_transition(self, clip_a, clip_b, type="cut", duration=0.0):
+        """A1928: record a transition between two adjacent video-track clips.
+
+        ``clip_a`` and ``clip_b`` are clip ids on the video track, in timeline
+        order. The transition is recorded on ``clip_b`` as a dict with the keys
+        ``type`` and ``duration``. A non-cut transition with duration ``D``
+        overlaps the two clips: the timeline total subtracts ``D`` exactly once
+        (``self._total_duration -= duration`` below).
+        """
+        if type not in ("cut", "crossfade", "dip", "whip", "custom"):
+            raise ValueError(
+                "unknown transition type: {!r} (use one of cut, crossfade, dip, whip, custom)".format(type)
+            )
+        _, clip_a = self._find_clip(clip_a)
+        _, clip_b = self._find_clip(clip_b)
+        if clip_a is None:
+            raise KeyError(clip_a)
+        if clip_b is None:
+            raise KeyError(clip_b)
+        duration_a = clip_a["out_point"] - clip_a["in_point"]
+        duration_b = clip_b["out_point"] - clip_b["in_point"]
+        duration = float(duration)
+        if type != "cut" and duration <= 0:
+            raise ValueError("transition duration must be positive for type {!r}".format(type))
+        if duration > duration_a or duration > duration_b:
+            raise ValueError(
+                "transition duration {} exceeds a clip's timeline duration".format(duration)
+            )
+        if clip_b["at"] != clip_a["at"] + duration_a:
+            raise ValueError(
+                "clip_b does not start exactly where clip_a ends; the clips must be adjacent"
+            )
+        clip_b["transition"] = {"type": type, "duration": duration}
+        self._total_duration -= duration
+        self.edl_version += 1
 
     def trim(self, clip_id, new_in=None, new_out=None):
         _, clip = self._find_clip(clip_id)
@@ -402,6 +440,7 @@ class TimelineProject:
             "width": self.width,
             "height": self.height,
             "edl_version": self.edl_version,
+            "total_duration": self._total_duration,
             "tracks": self.tracks,
         }
         if self._persisted:
