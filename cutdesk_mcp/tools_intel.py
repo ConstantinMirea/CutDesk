@@ -85,6 +85,21 @@ def _compose_thumbnail(args: Job) -> Job:
                 len(result.get("outputs", [])), asset_id, result.get("time"))}
 
 
+def _run_qc(args: Job) -> Job:
+    from visual import qc as qc_module
+
+    report = qc_module.qc(
+        args.get("output"), args.get("project"),
+        project_data=args.get("project_data"),
+        detect_faces=args.get("detect_faces"),
+        ocr=args.get("ocr"),
+        judge=args.get("judge"),
+        extract_envelope=args.get("extract_envelope"),
+    )
+    return {"result": report,
+            "note": "{} quality for {}".format(report["overall"], report["source"])}
+
+
 def register(registry) -> None:
     """Register the intelligence tools on *registry*."""
     registry.add("detect_scenes",
@@ -119,3 +134,8 @@ def register(registry) -> None:
                           "work_dir": {"type": "string"}},
                          ["asset_id", "title"]),
                  _compose_thumbnail, write=True)
+    registry.add("qc",
+                 "Run the CutDesk quality checks (black, frozen, audio dropout, clipping, A/V drift, garbled text, lip sync) on an output file or project and return status with timestamps.",
+                 _schema({"output": {"type": "string"}, "project": {"type": "string"}},
+                         []),
+                 _run_qc, write=False)
