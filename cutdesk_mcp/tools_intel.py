@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict
 
-from cutdesk_mcp.tools_core import _dry, _dry_run_result, _require, _schema
+from cutdesk_mcp.tools_core import _dry, _dry_run_result, _require, _schema, _with_dry_run
 
 Job = Dict[str, Any]
 Handler = Callable[[Job], Job]
@@ -51,8 +51,41 @@ def _split_at_scenes(args: Job) -> Job:
                 clip_id, result.get("splits", 0), project_id, result.get("version"))}
 
 
+def _pick_thumbnails(args: Job) -> Job:
+    from visual import thumbnail
+
+    asset_id = str(_require(args, "asset_id", "pick_thumbnails"))
+    n = int(args["n"]) if args.get("n") is not None else 5
+    result = thumbnail.pick_thumbnails(asset_id, n=n)
+    return {"result": result,
+            "note": "Picked {} thumbnail candidate(s) for asset '{}'.".format(
+                len(result.get("candidates", [])), asset_id)}
+
+
+def _compose_thumbnail(args: Job) -> Job:
+    from visual import thumbnail
+
+    asset_id = str(_require(args, "asset_id", "compose_thumbnail"))
+    title = args.get("title")
+    if title is None or not str(title).strip():
+        raise ValueError("compose_thumbnail requires 'title'; pass a non-empty title string")
+    seek = float(args["time"]) if args.get("time") is not None else 0.0
+    template = str(args.get("template", "youtube"))
+    logo_path = args.get("logo_path")
+    if _dry(args):
+        return _dry_run_result(
+            "compose_thumbnail",
+            {"asset_id": asset_id, "title": str(title), "time": seek,
+             "template": template, "logo_path": logo_path},
+            "thumbnail for asset '{}' titled '{}' would be composed".format(asset_id, title))
+    result = thumbnail.compose_thumbnail(asset_id, str(title), template=template,
+                                         logo_path=logo_path, time=seek)
+    return {"result": result,
+            "note": "Composed {} thumbnail(s) for asset '{}'.".format(len(result.get("outputs", [])), asset_id)}
+
+
 def register(registry) -> None:
-    """Register the 2 intelligence tools on *registry*."""
+    """Register the 4 intelligence tools on *registry*."""
     registry.add("detect_scenes",
                  "Detect shots in a registered asset with scene detection and return the shot boundaries.",
                  _schema({"asset_id": {"type": "string"},
@@ -69,3 +102,18 @@ def register(registry) -> None:
                           "adaptive": {"type": "boolean", "default": False}},
                          ["project_id", "clip_id"]),
                  _split_at_scenes, write=True)
+    registry.add("pick_thumbnails",
+                 "Sample and score frames of a registered asset and return the best thumbnail candidates.",
+                 _schema({"asset_id": {"type": "string"},
+                          "n": {"type": "integer", "default": 5}},
+                         ["asset_id"]),
+                 _pick_thumbnails, write=False)
+    registry.add("compose_thumbnail",
+                 "Compose 1280x720 and 1080x1920 thumbnails with a title and logo for an asset.",
+                 _with_dry_run(_schema({"asset_id": {"type": "string"},
+                                        "title": {"type": "string"},
+                                        "time": {"type": "number", "default": 0.0},
+                                        "template": {"type": "string", "default": "youtube"},
+                                        "logo_path": {"type": "string"}},
+                                       ["asset_id", "title"])),
+                 _compose_thumbnail, write=True)
