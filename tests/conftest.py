@@ -46,7 +46,7 @@ _GUARDED_NAMES = (
     "timeline", "timeline.edits",
     "engine.probe", "engine.ffmpeg",
     "jobqueue", "jobqueue.jobs",
-    "audio", "audio.duck", "audio.loudness",
+    "audio", "audio.duck", "audio.envelope", "audio.loudness",
     "captions", "captions.whisper", "captions.burn",
 )
 
@@ -222,7 +222,7 @@ def _capture_genuine() -> None:
                  "timeline", "timeline.edits",
                  "engine.probe", "engine.ffmpeg",
                  "jobqueue", "jobqueue.jobs",
-                 "audio", "audio.duck", "audio.loudness",
+                 "audio", "audio.duck", "audio.envelope", "audio.loudness",
                  "captions", "captions.whisper", "captions.burn"):
         module = sys.modules.get(name)
         if _is_real(module) and name not in _GENUINE:
@@ -384,7 +384,7 @@ def _rebind_parent_attributes() -> None:
             ("jobqueue", ("jobs",)),
             ("presets", ("platforms",)),
             ("visual", ("overlay",)),
-            ("audio", ("duck", "loudness")),
+            ("audio", ("duck", "loudness", "envelope")),
             ("captions", ("whisper", "burn"))):
         parent_module = sys.modules.get(parent)
         if parent_module is None or not _is_real(parent_module):
