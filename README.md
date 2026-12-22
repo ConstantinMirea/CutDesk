@@ -74,6 +74,8 @@ All runtime settings live in the TOML files at the repo root. `config.toml` is t
 | `[gpu]` | `timeout_seconds` | `3600` | How long a job waits for the GPU lock before giving up. |
 | `[gpu]` | `lock_dir` | unset | Where the file-lock backend keeps its lock; set in the gitignored `config.local.toml` together with `host`, `coder`, `endpoint` and `port` when the board lock is used. |
 | `[resources]` | `lut_dirs` | `[]` | Folders holding `.cube` LUT files for the colour tools; set real folders in the gitignored `config.local.toml` under the same `[resources] lut_dirs` key. |
+| `[translate]` | `model` | not present | Ollama model name to use, e.g. `qwen4:latest`. Required when the `ollama` provider is used; a missing or empty value raises `ValueError("not configured: translate.model")`. |
+| `[translate]` | `url` | not present | Ollama base URL, e.g. `http://localhost:11434`. The request URL is this base plus `/api/generate` (or the value itself when it already ends in `/api/generate`). |
 
 ## Install, upgrade and uninstall
 
