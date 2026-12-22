@@ -6,6 +6,7 @@ A local, agentic video editor driven over MCP. AI agents edit videos through a t
 
 - Engine: ffmpeg, behind a swappable abstraction. Encoding currently falls back to CPU libx264 because NVENC fails to open on Matisse.
 - Captions: local faster-whisper (word-level timestamps), burned-in and SRT/VTT.
+- Translation: `translate_captions` sends captions to the provider as one numbered list per request (at most 40 captions), reads `[translate] timeout_seconds` from config with default 120, retries a failed batch at most 3 times, and when the provider is unavailable the answer says the captions are not translated yet and a retry was queued.
 - Output presets: live presets are shorts, reels and tiktok, all 1080x1920 (9:16); 16:9 and 4:5 are planned.
 - Licence: MIT (see LICENSE). Borrowed tools are attributed in THIRD-PARTY.md.
 
