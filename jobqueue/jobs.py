@@ -439,16 +439,44 @@ def recover() -> None:
             continue
         status = record.get("status")
         try:
-            if status in {"queued", "running", "waiting_gpu"}:
+            if status in {"running", "waiting_gpu"}:
                 loaded = _job_from_record(record, job_id)
                 loaded._args = tuple(record.get("args") or []) if isinstance(record.get("args"), list) else tuple()
                 loaded._kwargs = dict(record["kwargs"]) if isinstance(record.get("kwargs"), dict) else {}
+                loaded.status = "failed"
                 loaded.error = "interrupted by restart"
                 loaded.retryable = True
                 loaded.log("interrupted by restart")
                 with _condition:
                     _jobs[job_id] = loaded
                 _persist(loaded)
+            elif status == "queued":
+                loaded = _job_from_record(record, job_id)
+                loaded._args = tuple(record.get("args") or []) if isinstance(record.get("args"), list) else tuple()
+                loaded._kwargs = dict(record["kwargs"]) if isinstance(record.get("kwargs"), dict) else {}
+                handler = _kinds.get(loaded.kind) if loaded.kind else None
+                if handler is not None:
+                    try:
+                        result = handler(*loaded._args, **loaded._kwargs)
+                    except Exception as error:
+                        loaded.status = "failed"
+                        loaded.error = str(error)
+                        loaded.log(str(error))
+                    else:
+                        if isinstance(result, dict):
+                            loaded.output.update(result)
+                        loaded.progress = 100.0
+                        loaded.eta_seconds = 0.0
+                        loaded.status = "done"
+                        loaded.log("done")
+                    with _condition:
+                        _jobs[job_id] = loaded
+                    _persist(loaded)
+                else:
+                    loaded.status = "queued"
+                    with _condition:
+                        _jobs[job_id] = loaded
+                    _persist(loaded)
             elif status in {"done", "failed", "cancelled"}:
                 loaded = _job_from_record(record, job_id)
                 loaded._args = tuple(record.get("args") or []) if isinstance(record.get("args"), list) else tuple()

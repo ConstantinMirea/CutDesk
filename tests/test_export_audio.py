@@ -130,6 +130,22 @@ def test_export_audio_job_output(tmp_path, monkeypatch):
         return {"encoder_version": "ffmpeg version test"}
 
     monkeypatch.setattr(render_module, "run_ffmpeg", fake_ffmpeg)
+    # export_audio re-imports engine.render through sys.modules, which may be
+    # a different module object than the one imported above; patch that one
+    # too so the fake is honoured no matter which copy work() calls.
+    import sys as _sys
+
+    _sys_modules_render = _sys.modules.get("engine.render")
+    if _sys_modules_render is not None and _sys_modules_render is not render_module:
+        monkeypatch.setattr(_sys_modules_render, "run_ffmpeg", fake_ffmpeg)
+    _engine_pkg = _sys.modules.get("engine")
+    _pkg_render = getattr(_engine_pkg, "render", None) if _engine_pkg is not None else None
+    if _pkg_render is not None and _pkg_render is not render_module and _pkg_render is not _sys_modules_render:
+        monkeypatch.setattr(_pkg_render, "run_ffmpeg", fake_ffmpeg)
+    import engine.audio_export as _audio_export_module
+
+    if getattr(_audio_export_module, "engine_render", None) is not None:
+        monkeypatch.setattr(_audio_export_module.engine_render, "run_ffmpeg", fake_ffmpeg)
 
     job_id = audio_export.export_audio(project, "mp3", None)
     assert isinstance(job_id, str) and job_id

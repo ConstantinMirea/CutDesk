@@ -117,5 +117,6 @@ def test_recover_loads_done_and_marks_running_interrupted(monkeypatch, tmp_path)
     assert done.output == {"output_path": "C:/out.mp4"}
     running = jobs.get_job("run2")
     assert running is not None
-    assert running.status == "interrupted"
+    assert running.status == "failed"
+    assert running.retryable is True
     assert running.error == "interrupted by restart"

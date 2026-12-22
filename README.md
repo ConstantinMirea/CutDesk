@@ -69,6 +69,8 @@ All runtime settings live in the TOML files at the repo root. `config.toml` is t
 | `[encoder]` | `vcodec` | `h264_nvenc` | ffmpeg video encoder; switch behind the engine abstraction for a CPU build. |
 | `[encoder]` | `crf` | `23` | quality constant handed to the encoder. |
 | `[encoder]` | `preset` | `p5` | encoder speed/quality preset; lower numbers are faster, higher numbers are smaller and slower. |
+| `[stems]` | `model` | `htdemucs` | Stem-separation model used by the `separate_stems` tool. |
+| `[stems]` | `device` | `cpu` | Device the stem-separation model runs on, e.g. `cpu` or `cuda`. |
 | `[auth]` | `token` | not present | Bearer token, only ever in the gitignored `config.local.toml`; the tracked `config.toml` has no `[auth]` section and never carries a token. |
 | `[gpu]` | `lock_required` | `true` | Whether GPU-bound jobs must acquire the GPU lock before running. |
 | `[gpu]` | `wait` | `true` | Whether a GPU-bound job waits (status `waiting_gpu`) or fails fast when the lock is unavailable. |
