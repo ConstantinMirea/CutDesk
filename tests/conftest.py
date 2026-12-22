@@ -200,6 +200,11 @@ _MCP_BEARER_ENV = "CUTDESK_MCP_TOKEN"
 _MCP_BEARER_SENTINEL = "".join(("pytest", "-session-", "token", "-a1813"))
 
 
+def session_bearer_token() -> str:
+    """A1813: the bearer token shared by the session's MCP apps and their tests."""
+    return _MCP_BEARER_SENTINEL
+
+
 def _is_real(module) -> bool:
     """True when the module is a genuine module, not a MagicMock stand-in."""
     return not isinstance(module, unittest.mock.MagicMock)
