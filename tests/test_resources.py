@@ -237,7 +237,8 @@ def test_mirror_tools_match_resources(tmp_path):
         for uri in EXPECTED_URIS[1:]:
             text, _body = _read(uri)
             expected[uri] = json.loads(text)
-        import cutdesk_mcp.tools as tools_module
+        import cutdesk_mcp.server as server_module
+        served_registry = server_module.app.state.mcp_registry
         mirror = {
             "list_presets": "cutdesk://presets",
             "list_fonts": "cutdesk://fonts",
@@ -246,8 +247,8 @@ def test_mirror_tools_match_resources(tmp_path):
             "list_brand_kit": "cutdesk://brand-kit",
         }
         for name, uri in mirror.items():
-            assert name in tools_module.TOOLS, name
-            schema, handler = tools_module.TOOLS[name]
+            assert name in served_registry, name
+            schema, handler = served_registry[name]
             assert isinstance(schema.get("description"), str) and schema["description"]
             assert schema.get("type") == "object"
             assert isinstance(schema.get("properties"), dict)

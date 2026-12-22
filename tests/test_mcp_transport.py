@@ -178,16 +178,17 @@ def test_initialize_negotiates_protocol_version():
 
 
 def test_tools_list_includes_input_schema():
-    import cutdesk_mcp.tools as tools_module
+    import cutdesk_mcp.server as server_module
 
     client = _client()
+    served_registry = server_module.app.state.mcp_registry
     response = client.post("/mcp", json=_rpc("tools/list"), headers=AUTH_HEADER)
     assert response.status_code == 200, response.text
     body = response.json()
     tools = body["result"]["tools"]
-    assert len(tools) == len(tools_module.TOOLS)
+    assert len(tools) == len(served_registry)
     names = {entry["name"] for entry in tools}
-    assert names == set(tools_module.TOOLS)
+    assert names == set(served_registry)
     for entry in tools:
         schema = entry["inputSchema"]
         assert isinstance(schema, dict) and schema, \
