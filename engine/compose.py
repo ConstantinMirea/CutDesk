@@ -472,6 +472,49 @@ def _stage_loudnorm(ctx: dict[str, Any]) -> None:
     del ctx
 
 
+def _stage_kenburns(ctx: dict[str, Any]) -> None:
+    """A1934: build Ken Burns / 2.5D filters for picture clips when set."""
+    project = ctx.get("project") or {}
+    settings = (project.get("render_settings") or {}).get("ken_burns")
+    if not settings:
+        return
+    preset = ctx["preset"]
+    import visual.kenburns as kenburns_mod
+
+    for entry in ctx.get("video_inputs") or []:
+        if entry.get("kind") != "clip":
+            continue
+        clip = entry.get("clip") or {}
+        spec = clip.get("ken_burns")
+        if not spec and isinstance(settings, dict):
+            spec = settings.get(clip.get("asset_ref"))
+        if not spec and isinstance(settings, dict) and "start_rect" in settings:
+            spec = settings
+        if not spec or "start_rect" not in spec or "end_rect" not in spec:
+            continue
+        kb_clip = dict(clip)
+        asset_entry = _asset_entry(clip, ctx.get("assets") or {})
+        if asset_entry and isinstance(asset_entry.get("probe"), dict):
+            kb_clip.setdefault("probe", asset_entry["probe"])
+        if "width" not in kb_clip and asset_entry:
+            probe = asset_entry.get("probe") or {}
+            if probe.get("width"):
+                kb_clip["width"] = probe["width"]
+            if probe.get("height"):
+                kb_clip["height"] = probe["height"]
+        fragment = kenburns_mod.ken_burns(
+            kb_clip, spec["start_rect"], spec["end_rect"],
+            spec.get("ease", "linear"),
+            output_size=(preset.width, preset.height), fps=preset.fps,
+        )
+        ctx.setdefault("kenburns_filters", {})[entry["index"]] = fragment
+        if spec.get("parallax"):
+            layers = kenburns_mod.parallax_2_5d(
+                kb_clip, spec.get("depth_model"), spec.get("shift", 12)
+            )
+            ctx.setdefault("parallax_layers", {})[entry["index"]] = layers
+
+
 def _stage_reframe(ctx: dict[str, Any]) -> None:
     """A1753: reframe slot - no-op unless render_settings.reframe is set."""
     project = ctx.get("project") or {}
@@ -747,6 +790,11 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     # the later clip in time is later in the concat and wins the overlap).
     video_labels: list[str] = []
     for position, entry in enumerate(video_inputs):
+        fragment = ctx.get("kenburns_filters", {}).get(entry["index"])
+        if fragment:
+            graph.append(f"[{entry['index']}:v]{fragment}[kb{position}]")
+            video_labels.append(f"[kb{position}]")
+            continue
         filters = clip_filters(entry.get("clip") or {})
         if filters:
             graph.append(f"[{entry['index']}:v]{','.join(filters)}[fx{position}]")
@@ -1115,3 +1163,4 @@ register_stage({"name": "logo", "apply": _stage_logo})
 register_stage({"name": "captions", "apply": _stage_captions})
 register_stage({"name": "loudnorm", "apply": _stage_loudnorm})
 register_stage({"name": "reframe", "apply": _stage_reframe})
+register_stage({"name": "kenburns", "apply": _stage_kenburns})
