@@ -33,9 +33,12 @@ from cutdesk_mcp.tools_core import (
 )
 import cutdesk_mcp.tools_core
 import cutdesk_mcp.tools_agent
+import cutdesk_mcp.tools_audio
 import cutdesk_mcp.tools_intel
 import cutdesk_mcp.tools_media
+import cutdesk_mcp.tools_io
 import cutdesk_mcp.tools_render
+import cutdesk_mcp.tools_speech
 import cutdesk_mcp.tools_timeline
 import cutdesk_mcp.tools_visual
 
@@ -82,6 +85,9 @@ def _build_registry() -> Dict[str, Tuple[Dict[str, Any], Handler]]:
     cutdesk_mcp.tools_visual.register(registry)
     cutdesk_mcp.tools_render.register(registry)
     cutdesk_mcp.tools_agent.register(registry)
+    cutdesk_mcp.tools_audio.register(registry)
+    cutdesk_mcp.tools_speech.register(registry)
+    cutdesk_mcp.tools_io.register(registry)
     import engine.plugins
     engine.plugins.load_plugins(registry)
     return registry.tools
