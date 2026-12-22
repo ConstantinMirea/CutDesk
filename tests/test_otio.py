@@ -378,3 +378,6 @@ def test_export_otio_real_and_register(otio_stub, project, tmp_path, monkeypatch
     assert "export_otio" in registry.tools
     assert registry.tools["export_otio"]["write"] is True
     assert set(registry.tools["export_otio"]["schema"]["required"]) == {"project_id", "path"}
+    import registry_expectations
+    assert "export_otio" in registry_expectations.live_tool_names()
+    assert "export_otio" in registry_expectations.write_tool_names()

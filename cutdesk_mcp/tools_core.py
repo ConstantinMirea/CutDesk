@@ -147,6 +147,53 @@ def _delete_project(args: Job) -> Job:
             "note": "Deleted project '{}'.".format(project_id)}
 
 
+def _project_lease(handler):
+    """Wrap a write handler with the project lease lock.
+
+    Skips the lease on dry runs, resolves the project directory and
+    acquires the lease for the caller (default agent ``"mcp"``) before
+    delegating to *handler*.
+    """
+    def wrapped(args):
+        if _dry(args):
+            return handler(args)
+        from project import locks, store
+
+        project_id = str(_require(args, "project_id", handler.__name__))
+        project_dir = store._project_dir(project_id, None)
+        agent = str(args.get("agent", "mcp"))
+        locks.acquire_lock(str(project_dir), agent)
+        return handler(args)
+    wrapped.__name__ = getattr(handler, "__name__", "handler")
+    return wrapped
+
+
+def _lock_project(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "lock_project"))
+    agent = str(_require(args, "agent", "lock_project"))
+    if _dry(args):
+        return _dry_run_result("lock_project", {"project_id": project_id, "owner": agent},
+                               "project '{}' would be locked by '{}'".format(project_id, agent))
+    from project import locks, store
+
+    lease = locks.acquire_lock(str(store._project_dir(project_id, None)), agent)
+    return {"result": {**lease, "project_id": project_id},
+            "note": "Locked project '{}' for '{}' until {}.".format(project_id, agent, lease["expires_at"])}
+
+
+def _release_lock(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "release_lock"))
+    agent = str(_require(args, "agent", "release_lock"))
+    if _dry(args):
+        return _dry_run_result("release_lock", {"project_id": project_id, "agent": agent},
+                               "project '{}' would release the lock for '{}'".format(project_id, agent))
+    from project import locks, store
+
+    locks.release_lock(str(store._project_dir(project_id, None)), agent)
+    return {"result": {"project_id": project_id, "agent": agent, "released": True},
+            "note": "Released the lock on project '{}' for '{}'.".format(project_id, agent)}
+
+
 def _retry_job(args: Job) -> Job:
     """A1782: re-queue a failed job and report the job id."""
     job_id = str(_require(args, "job_id", "retry_job"))
@@ -301,11 +348,11 @@ def register(registry) -> None:
                  "Copy a project record and timeline to a new project id.",
                  _schema({"project_id": {"type": "string"},
                          "new_id": {"type": "string"}},
-                        ["project_id", "new_id"]), _duplicate_project, write=True)
+                        ["project_id", "new_id"]), _project_lease(_duplicate_project), write=True)
     registry.add("delete_project",
                  "Delete a project; refused with a clear error while a render job for it is running.",
                  _schema({"project_id": {"type": "string"}},
-                        ["project_id"]), _delete_project, write=True)
+                        ["project_id"]), _project_lease(_delete_project), write=True)
     registry.add("import_asset",
                  "Import a media file (by local path or by http/https URL) and register it as a timeline asset.",
                  _schema({"path": {"type": "string"},
@@ -321,6 +368,14 @@ def register(registry) -> None:
     registry.add("retry_job",
                  "Re-queue a failed job and return its job id.",
                  _schema({"job_id": {"type": "string"}}, ["job_id"]), _retry_job, write=True)
+    registry.add("lock_project",
+                 "Lock a project by acquiring the lease lock.",
+                 _schema({"project_id": {"type": "string"}, "agent": {"type": "string"}},
+                        ["project_id", "agent"]), _lock_project, write=True)
+    registry.add("release_lock",
+                 "Release the lease lock on a project.",
+                 _schema({"project_id": {"type": "string"}, "agent": {"type": "string"}},
+                        ["project_id", "agent"]), _release_lock, write=True)
 
 # Re-exports of moved handlers: bottom imports avoid the circular-import cycle,
 # because tools_render and tools_timeline import shared helpers from this module.
