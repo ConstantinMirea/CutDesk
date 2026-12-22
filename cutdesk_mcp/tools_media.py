@@ -277,6 +277,7 @@ def _transcribe_caption(args: Job) -> Job:
         from project import store
 
         words = whisper_module.transcribe(path, config)
+        words = burn_module.stabilize_word_durations(words)
         # Transcripts live under the project dir; use the caller-supplied
         # project_dir (test fixtures) or resolve from the store otherwise.
         _pd = args.get("project_dir")
