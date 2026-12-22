@@ -1,0 +1,1064 @@
+{
+  "schemaVersion": "v1",
+  "tools": {
+    "add_clip": {
+      "description": "Add a clip from an imported asset to a project timeline track.",
+      "inputSchema": {
+        "description": "Add a clip from an imported asset to a project timeline track.",
+        "properties": {
+          "asset_id": {
+            "type": "string"
+          },
+          "at": {
+            "default": 0.0,
+            "type": "number"
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "in": {
+            "type": "number"
+          },
+          "out": {
+            "type": "number"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "track": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "track",
+          "asset_id",
+          "in",
+          "out"
+        ],
+        "type": "object"
+      }
+    },
+    "adjust_color": {
+      "description": "Adjust a project's video exposure, contrast, saturation and colour temperature.",
+      "inputSchema": {
+        "description": "Adjust a project's video exposure, contrast, saturation and colour temperature.",
+        "properties": {
+          "contrast": {
+            "default": 1.0,
+            "type": "number"
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "exposure": {
+            "default": 0.0,
+            "type": "number"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "saturation": {
+            "default": 1.0,
+            "type": "number"
+          },
+          "temperature": {
+            "default": 6500.0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      }
+    },
+    "apply_lut": {
+      "description": "Apply a .cube LUT to a project's video before the logo overlay.",
+      "inputSchema": {
+        "description": "Apply a .cube LUT to a project's video before the logo overlay.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "lut_name": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "target": {
+            "default": "clip",
+            "enum": [
+              "clip",
+              "track"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "lut_name"
+        ],
+        "type": "object"
+      }
+    },
+    "cancel_job": {
+      "description": "Cancel a queued render job.",
+      "inputSchema": {
+        "description": "Cancel a queued render job.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "job_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id"
+        ],
+        "type": "object"
+      }
+    },
+    "chroma_key": {
+      "description": "Key out a colour (green or blue screen) with chromakey and despill, returning a local ffmpeg argv.",
+      "inputSchema": {
+        "description": "Key out a colour (green or blue screen) with chromakey and despill, returning a local ffmpeg argv.",
+        "properties": {
+          "blend": {
+            "default": 0.0,
+            "description": "Chromakey blend, 0 or greater.",
+            "type": "number"
+          },
+          "clip_path": {
+            "description": "Path of the clip to key.",
+            "type": "string"
+          },
+          "color": {
+            "default": "#00FF00",
+            "description": "Key colour as #RRGGBB or 0xRRGGBB.",
+            "type": "string"
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "similarity": {
+            "default": 0.01,
+            "description": "Chromakey similarity between 0 and 1.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "clip_path"
+        ],
+        "type": "object"
+      }
+    },
+    "contact_sheet": {
+      "description": "Build a timestamped contact-sheet image from a source asset or path.",
+      "inputSchema": {
+        "description": "Build a timestamped contact-sheet image from a source asset or path.",
+        "properties": {
+          "cols": {
+            "default": 4,
+            "type": "integer"
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "every_n_s": {
+            "default": 1.0,
+            "type": "number"
+          },
+          "rows": {
+            "default": 1,
+            "type": "integer"
+          },
+          "source": {}
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      }
+    },
+    "create_project": {
+      "description": "Create a new CutDesk project with a name and a platform preset.",
+      "inputSchema": {
+        "description": "Create a new CutDesk project with a name and a platform preset.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "preset": {
+            "default": "shorts",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    "delete_project": {
+      "description": "Delete a project; refused with a clear error while a render job for it is running.",
+      "inputSchema": {
+        "description": "Delete a project; refused with a clear error while a render job for it is running.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      }
+    },
+    "detect_scenes": {
+      "description": "Detect shots in a registered asset with scene detection and return the shot boundaries.",
+      "inputSchema": {
+        "description": "Detect shots in a registered asset with scene detection and return the shot boundaries.",
+        "properties": {
+          "adaptive": {
+            "default": false,
+            "type": "boolean"
+          },
+          "asset_id": {
+            "type": "string"
+          },
+          "detector": {
+            "default": "ffmpeg",
+            "type": "string"
+          },
+          "threshold": {
+            "default": 0.3,
+            "type": "number"
+          }
+        },
+        "required": [
+          "asset_id"
+        ],
+        "type": "object"
+      }
+    },
+    "diff_versions": {
+      "description": "Compare two versions of a project, listing added, removed, moved and trimmed clips.",
+      "inputSchema": {
+        "description": "Compare two versions of a project, listing added, removed, moved and trimmed clips.",
+        "properties": {
+          "a": {
+            "type": "integer"
+          },
+          "b": {
+            "type": "integer"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "a",
+          "b"
+        ],
+        "type": "object"
+      }
+    },
+    "duck_music": {
+      "description": "Duck background music under voice in a project's audio; requires a registered music_asset_id.",
+      "inputSchema": {
+        "description": "Duck background music under voice in a project's audio; requires a registered music_asset_id.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "music_asset_id": {
+            "default": "",
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "voice_track": {
+            "default": "voice",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      }
+    },
+    "duplicate_project": {
+      "description": "Copy a project record and timeline to a new project id.",
+      "inputSchema": {
+        "description": "Copy a project record and timeline to a new project id.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "new_id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "new_id"
+        ],
+        "type": "object"
+      }
+    },
+    "generate_proxy": {
+      "description": "Generate a 540p CPU proxy for an asset; audio-only assets are skipped.",
+      "inputSchema": {
+        "description": "Generate a 540p CPU proxy for an asset; audio-only assets are skipped.",
+        "properties": {
+          "asset_id": {
+            "type": "string"
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "source_path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "asset_id"
+        ],
+        "type": "object"
+      }
+    },
+    "get_asset_info": {
+      "description": "Return the full registry entry for one asset id.",
+      "inputSchema": {
+        "description": "Return the full registry entry for one asset id.",
+        "properties": {
+          "asset_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "asset_id"
+        ],
+        "type": "object"
+      }
+    },
+    "get_changelog": {
+      "description": "Return the recorded changelog entries for a project.",
+      "inputSchema": {
+        "description": "Return the recorded changelog entries for a project.",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      }
+    },
+    "get_job": {
+      "description": "Return the status and progress of a queued job.",
+      "inputSchema": {
+        "description": "Return the status and progress of a queued job.",
+        "properties": {
+          "job_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id"
+        ],
+        "type": "object"
+      }
+    },
+    "get_timeline": {
+      "description": "Return the current timeline snapshot for a project.",
+      "inputSchema": {
+        "description": "Return the current timeline snapshot for a project.",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      }
+    },
+    "import_asset": {
+      "description": "Import a media file (by local path or by http/https URL) and register it as a timeline asset.",
+      "inputSchema": {
+        "description": "Import a media file (by local path or by http/https URL) and register it as a timeline asset.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "measure_loudness": {
+            "default": false,
+            "type": "boolean"
+          },
+          "path": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "list_assets": {
+      "description": "List the assets registered in the asset index.",
+      "inputSchema": {
+        "description": "List the assets registered in the asset index.",
+        "properties": {
+          "filter": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "list_jobs": {
+      "description": "List the queued render jobs.",
+      "inputSchema": {
+        "description": "List the queued render jobs.",
+        "properties": {},
+        "type": "object"
+      }
+    },
+    "list_projects": {
+      "description": "List the CutDesk projects available on disk.",
+      "inputSchema": {
+        "description": "List the CutDesk projects available on disk.",
+        "properties": {},
+        "type": "object"
+      }
+    },
+    "loudness": {
+      "description": "Measure a project's or an asset's loudness and save its loudnorm targets and filter.",
+      "inputSchema": {
+        "description": "Measure a project's or an asset's loudness and save its loudnorm targets and filter.",
+        "properties": {
+          "asset_id": {
+            "default": "",
+            "type": "string"
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "measure_asset_id": {
+            "default": "",
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "target_lufs": {
+            "type": "number"
+          },
+          "true_peak": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      }
+    },
+    "move": {
+      "description": "Move a clip to another track at a given time in a project timeline.",
+      "inputSchema": {
+        "description": "Move a clip to another track at a given time in a project timeline.",
+        "properties": {
+          "at": {
+            "type": "number"
+          },
+          "clip_id": {
+            "type": "string"
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "track": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "clip_id",
+          "at"
+        ],
+        "type": "object"
+      }
+    },
+    "open_project": {
+      "description": "Open an existing CutDesk project by its id.",
+      "inputSchema": {
+        "description": "Open an existing CutDesk project by its id.",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      }
+    },
+    "overlay_logo": {
+      "description": "Overlay the brand logo on a project's video; saves render_settings and returns the overlay filter preview.",
+      "inputSchema": {
+        "description": "Overlay the brand logo on a project's video; saves render_settings and returns the overlay filter preview.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "opacity": {
+            "default": 1.0,
+            "type": "number"
+          },
+          "position": {
+            "default": "top-right",
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "safe_zone": {
+            "default": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      }
+    },
+    "qc_basic": {
+      "description": "Run basic QC (black, silence, resolution and loudness) on a rendered output.",
+      "inputSchema": {
+        "description": "Run basic QC (black, silence, resolution and loudness) on a rendered output.",
+        "properties": {
+          "loudness_target": {
+            "default": -14.0,
+            "type": "number"
+          },
+          "output": {
+            "type": "string"
+          },
+          "preset": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "output"
+        ],
+        "type": "object"
+      }
+    },
+    "redo": {
+      "description": "Redo the most recently undone edit, restoring the next version.",
+      "inputSchema": {
+        "description": "Redo the most recently undone edit, restoring the next version.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      }
+    },
+    "remove_background": {
+      "description": "Queue background removal through the configured [matting] provider, producing an alpha intermediate.",
+      "inputSchema": {
+        "description": "Queue background removal through the configured [matting] provider, producing an alpha intermediate.",
+        "properties": {
+          "clip_path": {
+            "description": "Path of the clip to remove the background from.",
+            "type": "string"
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "clip_path"
+        ],
+        "type": "object"
+      }
+    },
+    "render": {
+      "description": "Queue a render job for a project using a platform preset.",
+      "inputSchema": {
+        "description": "Queue a render job for a project using a platform preset.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "preset": {
+            "default": "shorts",
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      }
+    },
+    "render_frame": {
+      "description": "Render a single preview frame from a project at time t.",
+      "inputSchema": {
+        "description": "Render a single preview frame from a project at time t.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "t": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "project_id",
+          "t"
+        ],
+        "type": "object"
+      }
+    },
+    "render_range": {
+      "description": "Queue a CPU-only preview render of a time range of a project.",
+      "inputSchema": {
+        "description": "Queue a CPU-only preview render of a time range of a project.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "end": {
+            "type": "number"
+          },
+          "preset": {
+            "default": "preview",
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "start": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "project_id",
+          "start",
+          "end"
+        ],
+        "type": "object"
+      }
+    },
+    "replace_clip": {
+      "description": "Replace a clip's asset in a project timeline, keeping or resetting its duration.",
+      "inputSchema": {
+        "description": "Replace a clip's asset in a project timeline, keeping or resetting its duration.",
+        "properties": {
+          "asset_id": {
+            "type": "string"
+          },
+          "clip_id": {
+            "type": "string"
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "duration": {
+            "type": "number"
+          },
+          "fit": {
+            "type": "string"
+          },
+          "keep_duration": {
+            "default": true,
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "clip_id",
+          "asset_id",
+          "duration"
+        ],
+        "type": "object"
+      }
+    },
+    "restore_snapshot": {
+      "description": "Restore a named snapshot as a new project version.",
+      "inputSchema": {
+        "description": "Restore a named snapshot as a new project version.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "label": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "label"
+        ],
+        "type": "object"
+      }
+    },
+    "retry_job": {
+      "description": "Re-queue a failed job and return its job id.",
+      "inputSchema": {
+        "description": "Re-queue a failed job and return its job id.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "job_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id"
+        ],
+        "type": "object"
+      }
+    },
+    "ripple_delete": {
+      "description": "Ripple-delete a clip or range in a project timeline, closing the gap.",
+      "inputSchema": {
+        "description": "Ripple-delete a clip or range in a project timeline, closing the gap.",
+        "properties": {
+          "clip_id": {
+            "type": "string"
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "end": {
+            "type": "number"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "ripple_all": {
+            "default": false,
+            "type": "boolean"
+          },
+          "start": {
+            "type": "number"
+          },
+          "track": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      }
+    },
+    "set_fit": {
+      "description": "Set the project's picture fit mode (crop, pad or blur-pad) and save it under render_settings.",
+      "inputSchema": {
+        "description": "Set the project's picture fit mode (crop, pad or blur-pad) and save it under render_settings.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "mode": {
+            "default": "",
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      }
+    },
+    "set_layer_order": {
+      "description": "Set the layer (z) order of a project timeline's tracks.",
+      "inputSchema": {
+        "description": "Set the layer (z) order of a project timeline's tracks.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "track_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "project_id",
+          "track_ids"
+        ],
+        "type": "object"
+      }
+    },
+    "snapshot": {
+      "description": "Record a named snapshot of the current project version.",
+      "inputSchema": {
+        "description": "Record a named snapshot of the current project version.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "label": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "label"
+        ],
+        "type": "object"
+      }
+    },
+    "split": {
+      "description": "Split a clip in a project timeline at a given time.",
+      "inputSchema": {
+        "description": "Split a clip in a project timeline at a given time.",
+        "properties": {
+          "at": {
+            "type": "number"
+          },
+          "clip_id": {
+            "type": "string"
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "clip_id",
+          "at"
+        ],
+        "type": "object"
+      }
+    },
+    "split_at_scenes": {
+      "description": "Split a project clip at the detected scene boundaries of its asset and save the project.",
+      "inputSchema": {
+        "description": "Split a project clip at the detected scene boundaries of its asset and save the project.",
+        "properties": {
+          "adaptive": {
+            "default": false,
+            "type": "boolean"
+          },
+          "clip_id": {
+            "type": "string"
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "threshold": {
+            "default": 0.3,
+            "type": "number"
+          }
+        },
+        "required": [
+          "project_id",
+          "clip_id"
+        ],
+        "type": "object"
+      }
+    },
+    "transcribe_caption": {
+      "description": "Transcribe a project's speech and build the caption burn-in filter.",
+      "inputSchema": {
+        "description": "Transcribe a project's speech and build the caption burn-in filter.",
+        "properties": {
+          "asset_id": {
+            "default": "",
+            "type": "string"
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      }
+    },
+    "trim": {
+      "description": "Trim a clip's in and out points in a project timeline.",
+      "inputSchema": {
+        "description": "Trim a clip's in and out points in a project timeline.",
+        "properties": {
+          "clip_id": {
+            "type": "string"
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "in": {
+            "type": "number"
+          },
+          "out": {
+            "type": "number"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "clip_id"
+        ],
+        "type": "object"
+      }
+    },
+    "undo": {
+      "description": "Undo the most recent recorded edit, restoring the previous version.",
+      "inputSchema": {
+        "description": "Undo the most recent recorded edit, restoring the previous version.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      }
+    }
+  }
+}
