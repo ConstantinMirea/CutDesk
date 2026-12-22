@@ -67,6 +67,7 @@ def env(tmp_path):
 
     burn = mocks["captions.burn"]
     burn.load_caption_style.return_value = {"text": "CAPTION", "font": ""}
+    burn.stabilize_word_durations.side_effect = lambda words: list(words)
 
     assets = mocks["project.assets"]
     media_path = str(tmp_path / "asset-one.wav")
@@ -115,6 +116,7 @@ def _run_handler_with_real_store(tmp_path, monkeypatch, whisper_config):
 
     burn_mock = mock.MagicMock(name="captions.burn")
     burn_mock.load_caption_style.return_value = {"text": "CAPTION", "font": ""}
+    burn_mock.stabilize_word_durations.side_effect = lambda words: list(words)
     assets_mock = mock.MagicMock(name="project.assets")
     assets_mock.resolve_project_media.return_value = str(tmp_path / "asset-one.wav")
     jobs_mock = mock.MagicMock(name="jobqueue.jobs")

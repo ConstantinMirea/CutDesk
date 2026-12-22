@@ -75,8 +75,27 @@ def load_caption_style(manifest_path: str | Path | None = None) -> dict[str, Any
     # A1778: the brand fonts folder holds the caption font referenced by
     # ``fonts.display_captions.file`` when the manifest carries that key.
     fonts_table = manifest.get("fonts", {}) if isinstance(manifest, dict) else {}
-    display_font = fonts_table.get("display_captions", {}).get("file") if isinstance(fonts_table, dict) else None
-    font = result.get("font", display_font if display_font else PUBLIC_PLACEHOLDER_STYLE["font"])
+    if not isinstance(fonts_table, dict):
+        fonts_table = {}
+    display_entry = fonts_table.get("display_captions")
+    display_font = display_entry.get("file") if isinstance(display_entry, dict) else None
+    candidate = result.get("font")
+    if isinstance(candidate, str) and candidate.strip():
+        for entry in fonts_table.values():
+            if not isinstance(entry, dict):
+                continue
+            family = entry.get("family")
+            entry_file = entry.get("file")
+            if (isinstance(family, str) and isinstance(entry_file, str) and entry_file
+                    and family.strip().lower() == candidate.strip().lower()):
+                result["font"] = entry_file
+                break
+    if result.get("font"):
+        font = result["font"]
+    elif isinstance(display_font, str) and display_font:
+        font = display_font
+    else:
+        font = PUBLIC_PLACEHOLDER_STYLE["font"]
     font_path = Path(str(font))
     result["font"] = str(font_path if font_path.is_absolute() else path.parent / font_path)
     return result
@@ -254,6 +273,45 @@ def wrap_word_text(text: str, max_chars: int = 24) -> list[str]:
     return lines
 
 
+def stabilize_word_durations(words: list[dict[str, Any]], min_seconds: float = 0.30, floor_seconds: float = 0.06) -> list[dict[str, Any]]:
+    """Return copies of *words* with short durations raised to a readable floor.
+
+    Zero-duration words keep the 60 ms floor; positive durations shorter than
+    ``min_seconds`` extend to ``start + min_seconds`` unless the next word
+    starts sooner, in which case they clamp to that next start. Longer words
+    and non-dict entries are left unchanged. The input list is not mutated.
+    """
+    stabilized: list[dict[str, Any]] = []
+    for index, word in enumerate(words or []):
+        if not isinstance(word, dict):
+            stabilized.append(word)  # type: ignore[arg-type]
+            continue
+        copied = dict(word)
+        try:
+            start = float(copied["start"])
+            end = float(copied["end"])
+        except (KeyError, TypeError, ValueError):
+            stabilized.append(copied)
+            continue
+        if end <= start:
+            end = start + floor_seconds
+        elif end - start < min_seconds:
+            target = start + min_seconds
+            following = words[index + 1] if index + 1 < len(words) else None
+            if isinstance(following, dict):
+                try:
+                    next_start = float(following["start"])
+                except (KeyError, TypeError, ValueError):
+                    next_start = None
+                if next_start is not None and next_start > start:
+                    target = min(target, next_start)
+            end = target
+        copied["start"] = start
+        copied["end"] = end
+        stabilized.append(copied)
+    return stabilized
+
+
 def build_karaoke_ass(style: dict[str, Any], words: list[dict[str, Any]], width: int = 1080,
                       height: int = 1920) -> str:
     """Build a complete ASS v4.00+ karaoke script from word timings."""
@@ -297,6 +355,7 @@ def build_karaoke_ass(style: dict[str, Any], words: list[dict[str, Any]], width:
     ]
 
     # Group consecutive words into cues; a gap over 0.6s opens a new cue.
+    words = stabilize_word_durations(words or [])
     cues: list[list[dict[str, Any]]] = []
     previous_end: float | None = None
     for word in words or []:
@@ -326,7 +385,7 @@ def build_karaoke_ass(style: dict[str, Any], words: list[dict[str, Any]], width:
             for word in cue:
                 word_text = word["text"].upper() if uppercase else word["text"]
                 start = float(word["start"])
-                effective_end = max(float(word["end"]), start + 0.06)
+                effective_end = float(word["end"])
                 cs = max(6, int(round((effective_end - start) * 100)))
                 chunks = wrap_word_text(word_text, 24)
                 chunk_specs: list[tuple[str, int, bool]] = []
