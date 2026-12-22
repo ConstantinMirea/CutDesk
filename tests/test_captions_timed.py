@@ -131,7 +131,10 @@ def test_transcribe_caption_submits_async_gpu_job(tmp_path, monkeypatch):
     assert FakeWhisperModel.last_init_kwargs["device"] == "cpu"
     assert FakeWhisperModel.last_model_name == "base"
     assert FakeWhisperModel.last_audio_path == str(tmp_path / "clip.wav")
-    assert (tmp_path / "transcripts" / "clipproj.json").is_file()
+    project_dir = store_module._project_dir("clipproj", None)
+    assert (project_dir / "transcript.json").is_file()
+    assert (project_dir / "transcripts" / "clipproj.srt").is_file()
+    assert (project_dir / "transcripts" / "clipproj.vtt").is_file()
 
 
 def test_cuda_missing_falls_back_to_cpu(monkeypatch):
