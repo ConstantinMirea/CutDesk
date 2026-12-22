@@ -526,6 +526,50 @@ def _stage_reframe(ctx: dict[str, Any]) -> None:
     ctx["reframe"] = reframe_mod.reframe(project, **settings)
 
 
+def _stage_layout(ctx: dict[str, Any]) -> None:
+    """A1941: pip / split-screen layout plan when render_settings.layout is set."""
+    project = ctx.get("project") or {}
+    settings = (project.get("render_settings") or {}).get("layout")
+    if not settings:
+        return
+    preset: Preset = ctx["preset"]
+    ordered = []
+    for track in _timeline_tracks(project):
+        for clip in track.get("clips", []) or []:
+            ordered.append(
+                {
+                    "id": str(clip.get("id") or clip.get("asset_id") or ""),
+                    "width": int(clip.get("width") or preset.width),
+                    "height": int(clip.get("height") or preset.height),
+                    "duration": float(
+                        clip.get("duration")
+                        or max(0.0, float(clip.get("out_point", 0) or 0) - float(clip.get("in_point", 0) or 0))
+                    ),
+                }
+            )
+    import visual.layout as layout_mod
+
+    mode = str(settings.get("mode", "split"))
+    if mode == "pip":
+        ctx["layout_plan"] = layout_mod.pip(
+            ordered[0],
+            settings.get("position", "top-right"),
+            float(settings.get("scale", 0.3)),
+            int(settings.get("border", 0)),
+            int(settings.get("radius", 0)),
+            frame_width=preset.width,
+            frame_height=preset.height,
+        )
+    elif mode == "split":
+        ctx["layout_plan"] = layout_mod.split_screen(
+            ordered,
+            layout=str(settings.get("layout", "h2")),
+            frame_width=preset.width,
+            frame_height=preset.height,
+            loop=bool(settings.get("loop", False)),
+        )
+
+
 def _stage_cleanup(ctx: dict[str, Any]) -> None:
     """A1939: stabilise, denoise and sharpen filters when render_settings.cleanup is set."""
     settings = ((ctx.get("project") or {}).get("render_settings") or {}).get("cleanup")
@@ -1180,6 +1224,7 @@ def substitute_loudnorm(argv: list[str], measured: dict) -> list[str]:
 # The default stage registry, in order: inputs -> transitions -> logo ->
 # captions -> loudnorm. Later features register more stages into STAGES.
 register_stage({"name": "inputs", "apply": _stage_inputs})
+register_stage({"name": "layout", "apply": _stage_layout})
 register_stage({"name": "transitions", "apply": _stage_transitions})
 register_stage({"name": "logo", "apply": _stage_logo})
 register_stage({"name": "captions", "apply": _stage_captions})
