@@ -34,6 +34,7 @@ class Job:
     kind: str | None = None
     callback_url: str | None = None
     retryable: bool = False
+    output_path: str | None = None
     _fn: Callable[..., Any] | None = field(default=None, repr=False, compare=False)
     _args: tuple[Any, ...] = field(default_factory=tuple, repr=False, compare=False)
     _kwargs: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
@@ -140,6 +141,63 @@ def set_gpu_backend(backend) -> None:
     _gpu_backend = backend
 
 
+def _output_path_for(status: str, output: Any) -> str | None:
+    if status == "done" and isinstance(output, dict) and "output_path" in output:
+        return output["output_path"]
+    return None
+
+
+def _is_valid_job_id(job_id: Any) -> bool:
+    if not isinstance(job_id, str) or not job_id:
+        return False
+    if "/" in job_id or "\\" in job_id or ".." in job_id:
+        return False
+    try:
+        if Path(job_id).is_absolute() or os.path.isabs(job_id):
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def _job_from_record(record: dict[str, Any], job_id: str) -> Job:
+    status = record.get("status")
+    if status in {"queued", "running", "waiting_gpu"}:
+        status = "interrupted"
+    output = deepcopy(record.get("output")) if isinstance(record.get("output"), dict) else {}
+    return Job(
+        job_id=job_id,
+        status=status,
+        progress=record.get("progress", 0.0) or 0.0,
+        eta_seconds=record.get("eta_seconds"),
+        logs=list(record.get("logs") or []),
+        output=output,
+        error=record.get("error"),
+        kind=record.get("kind"),
+        callback_url=record.get("callback_url"),
+        retryable=bool(record.get("retryable", False)),
+        output_path=_output_path_for(record.get("status"), record.get("output")),
+        needs_gpu=bool(record.get("needs_gpu", False)),
+    )
+
+
+def _load_job_from_file(job_id: str) -> Job | None:
+    if not _is_valid_job_id(job_id):
+        return None
+    try:
+        directory = _jobs_dir()
+        path = directory / (job_id + ".json")
+        # Defence in depth: never open outside _jobs_dir().
+        if path.parent != directory and path.resolve().parent != directory.resolve():
+            return None
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(record, dict) or record.get("job_id") != job_id:
+        return None
+    return _job_from_record(record, job_id)
+
+
 def _backend():
     """Return the configured GPU backend, else the default one."""
     if _gpu_backend is not None:
@@ -160,6 +218,7 @@ def _snapshot(job: Job) -> Job:
             kind=job.kind,
             callback_url=job.callback_url,
             retryable=job.retryable,
+            output_path=_output_path_for(job.status, job.output),
             needs_gpu=job.needs_gpu,
         )
 
@@ -280,7 +339,9 @@ def submit(fn: Callable[..., Any], *args: Any, needs_gpu: bool = False, kind: st
 def get_job(job_id: str) -> Job | None:
     with _condition:
         job = _jobs.get(job_id)
-    return None if job is None else _snapshot(job)
+    if job is not None:
+        return _snapshot(job)
+    return _load_job_from_file(job_id)
 
 
 def cancel_job(job_id: str) -> bool:
@@ -341,7 +402,21 @@ def retry_job(job_id: str) -> bool:
 def list_jobs() -> list[Job]:
     with _condition:
         jobs = list(_jobs.values())
-    return [_snapshot(job) for job in jobs]
+        seen = {job.job_id for job in jobs}
+    result = [_snapshot(job) for job in jobs]
+    try:
+        directory = _jobs_dir()
+        if directory.is_dir():
+            for path in sorted(directory.glob("*.json")):
+                if path.stem in seen:
+                    continue
+                loaded = _load_job_from_file(path.stem)
+                if loaded is not None:
+                    seen.add(loaded.job_id)
+                    result.append(loaded)
+    except Exception:
+        pass
+    return result
 
 
 def recover() -> None:
@@ -359,72 +434,28 @@ def recover() -> None:
             continue
         if not isinstance(record, dict):
             continue
-        job_id = record.get("job_id") or path.stem
+        job_id = record.get("job_id")
+        if not _is_valid_job_id(job_id) or job_id != path.stem:
+            continue
         status = record.get("status")
         try:
-            if status in {"running", "waiting_gpu"}:
-                existing = Job(
-                    job_id=job_id,
-                    status="failed",
-                    progress=record.get("progress", 0.0) or 0.0,
-                    eta_seconds=record.get("eta_seconds"),
-                    logs=list(record.get("logs") or []),
-                    output=dict(record.get("output") or {}),
-                    error="interrupted by restart",
-                    kind=record.get("kind"),
-                    callback_url=record.get("callback_url"),
-                    retryable=True,
-                    _args=tuple(record.get("args") or []) if isinstance(record.get("args"), list) else tuple(),
-                    _kwargs=dict(record["kwargs"]) if isinstance(record.get("kwargs"), dict) else {},
-                    needs_gpu=bool(record.get("needs_gpu", False)),
-                )
-                existing.log("interrupted by restart")
+            if status in {"queued", "running", "waiting_gpu"}:
+                loaded = _job_from_record(record, job_id)
+                loaded._args = tuple(record.get("args") or []) if isinstance(record.get("args"), list) else tuple()
+                loaded._kwargs = dict(record["kwargs"]) if isinstance(record.get("kwargs"), dict) else {}
+                loaded.error = "interrupted by restart"
+                loaded.retryable = True
+                loaded.log("interrupted by restart")
                 with _condition:
-                    _jobs[job_id] = existing
-                _persist(existing)
-            elif status == "queued":
-                kind = record.get("kind")
-                args = record.get("args")
-                kwargs = record.get("kwargs")
-                fn = _kinds.get(kind) if kind else None
-                if fn is not None and args is not None and kwargs is not None:
-                    rebuilt = Job(
-                        job_id=job_id,
-                        status="queued",
-                        progress=record.get("progress", 0.0) or 0.0,
-                        eta_seconds=record.get("eta_seconds"),
-                        logs=list(record.get("logs") or []),
-                        output=dict(record.get("output") or {}),
-                        error=record.get("error"),
-                        kind=kind,
-                        callback_url=record.get("callback_url"),
-                        retryable=bool(record.get("retryable", False)),
-                        _fn=fn,
-                        _args=tuple(args),
-                        _kwargs=dict(kwargs),
-                        needs_gpu=bool(record.get("needs_gpu", False)),
-                    )
-                    with _condition:
-                        _jobs[job_id] = rebuilt
-                        _pending.append(job_id)
-                        _condition.notify()
-                    _ensure_worker()
-                else:
-                    with _condition:
-                        if job_id not in _jobs:
-                            _jobs[job_id] = Job(
-                                job_id=job_id,
-                                status="queued",
-                                progress=record.get("progress", 0.0) or 0.0,
-                                eta_seconds=record.get("eta_seconds"),
-                                logs=list(record.get("logs") or []),
-                                output=dict(record.get("output") or {}),
-                                error=record.get("error"),
-                                kind=kind,
-                                callback_url=record.get("callback_url"),
-                                retryable=bool(record.get("retryable", False)),
-                                needs_gpu=bool(record.get("needs_gpu", False)),
-                            )
+                    _jobs[job_id] = loaded
+                _persist(loaded)
+            elif status in {"done", "failed", "cancelled"}:
+                loaded = _job_from_record(record, job_id)
+                loaded._args = tuple(record.get("args") or []) if isinstance(record.get("args"), list) else tuple()
+                loaded._kwargs = dict(record["kwargs"]) if isinstance(record.get("kwargs"), dict) else {}
+                with _condition:
+                    if job_id not in _jobs:
+                        _jobs[job_id] = loaded
         except Exception:
             continue
 
