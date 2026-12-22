@@ -26,7 +26,7 @@ AUTH_HEADER = {"Authorization": "Bearer " + TEST_BEARER}
 CORE_MODULES = [
     "project", "project.store", "project.model", "project.assets",
     "timeline", "timeline.edits",
-    "engine", "engine.config", "engine.probe", "engine.ffmpeg", "engine.render", "engine.compose",
+    "engine", "engine.config", "engine.probe", "engine.ffmpeg", "engine.render", "engine.compose", "engine.plugins",
     "jobqueue", "jobqueue.jobs",
     "presets", "presets.platforms",
     "visual", "visual.overlay",
@@ -41,6 +41,14 @@ WRITE_TOOL_NAMES = {
     "set_fit", "ripple_delete", "replace_clip", "set_layer_order",
     "render_range", "render_frame", "contact_sheet", "generate_proxy",
     "undo", "redo", "snapshot", "restore_snapshot", "apply_lut", "adjust_color",
+    "split_at_scenes",
+}
+
+#: Read-only resource mirror tools merged into the live TOOLS dict by
+#: cutdesk_mcp.transport.register_mcp_routes when the server is imported;
+#: they are not part of the core registry pinned below (41 tools).
+MIRROR_TOOL_NAMES = {
+    "list_presets", "list_fonts", "list_luts", "list_templates", "list_brand_kit",
 }
 
 
@@ -58,6 +66,7 @@ def _install_mocks() -> dict:
     mocks["engine"].ffmpeg = mocks["engine.ffmpeg"]
     mocks["engine"].render = mocks["engine.render"]
     mocks["engine"].compose = mocks["engine.compose"]
+    mocks["engine"].plugins = mocks["engine.plugins"]
     mocks["jobqueue"].jobs = mocks["jobqueue.jobs"]
     mocks["presets"].platforms = mocks["presets.platforms"]
     mocks["visual"].overlay = mocks["visual.overlay"]
@@ -87,6 +96,7 @@ def _install_real_compose() -> None:
 
 
 _mock_patches: dict = {}
+_TOOLS_KEYS_BEFORE: set | None = None
 _sys_modules_before: dict | None = None
 _TOKEN_MISSING = object()
 _token_before = _TOKEN_MISSING
@@ -99,7 +109,7 @@ _parent_child_before: dict = {}
 _PARENT_CHILDREN = {
     "project": ("store", "model", "assets"),
     "timeline": ("edits",),
-    "engine": ("config", "probe", "ffmpeg", "render", "compose"),
+    "engine": ("config", "probe", "ffmpeg", "render", "compose", "plugins"),
     "jobqueue": ("jobs",),
     "presets": ("platforms",),
     "visual": ("overlay",),
@@ -155,7 +165,7 @@ def _restore_core_modules() -> None:
 
 
 def setup_module() -> None:
-    global _sys_modules_before, _token_before, _parent_child_before
+    global _sys_modules_before, _token_before, _parent_child_before, _TOOLS_KEYS_BEFORE
     _sys_modules_before = dict(sys.modules)
     _token_before = os.environ.get("CUTDESK_MCP_TOKEN", _TOKEN_MISSING)
     _parent_child_before = {}
@@ -262,9 +272,18 @@ def setup_module() -> None:
     import cutdesk_mcp.server as server_module  # noqa: F401  (imported for its app)
     import cutdesk_mcp.tools as tools_module
     tools_module._TIMELINES.clear()
+    # Snapshot the core registry keys (excluding mirror tools merged in by
+    # the server import) so teardown_module can undo that leak.
+    _TOOLS_KEYS_BEFORE = set(tools_module.TOOLS) - MIRROR_TOOL_NAMES
 
 
 def teardown_module() -> None:
+    global _TOOLS_KEYS_BEFORE
+    if _TOOLS_KEYS_BEFORE is not None:
+        import cutdesk_mcp.tools as tools_module
+        for name in set(tools_module.TOOLS) - _TOOLS_KEYS_BEFORE:
+            del tools_module.TOOLS[name]
+        _TOOLS_KEYS_BEFORE = None
     _mock_patches.clear()
     _restore_core_modules()
 
@@ -311,10 +330,11 @@ def test_tool_descriptions_and_names():
         "ripple_delete", "replace_clip", "set_layer_order", "render_range",
         "render_frame", "contact_sheet", "generate_proxy", "qc_basic",
         "undo", "redo", "snapshot", "restore_snapshot", "diff_versions", "get_changelog",
-        "apply_lut", "adjust_color",
+        "apply_lut", "adjust_color", "detect_scenes", "split_at_scenes",
     }
-    assert set(tools_module.TOOLS) == expected
-    assert len(tools_module.TOOLS) == 39
+    live = set(tools_module.TOOLS) - MIRROR_TOOL_NAMES
+    assert live == expected
+    assert len(live) == 41
     for name, entry in tools_module.TOOLS.items():
         schema, handler = entry
         description = schema.get("description")
@@ -323,9 +343,9 @@ def test_tool_descriptions_and_names():
         assert callable(handler), "tool '{}' has no handler".format(name)
         assert schema.get("type") == "object"
         assert isinstance(schema.get("properties"), dict)
-    # WRITE_TOOLS holds the 29 write names; each exposes dry_run.
+    # WRITE_TOOLS holds the 30 write names; each exposes dry_run.
     assert tools_module.WRITE_TOOLS == WRITE_TOOL_NAMES
-    assert len(tools_module.WRITE_TOOLS) == 29
+    assert len(tools_module.WRITE_TOOLS) == 30
     for name in WRITE_TOOL_NAMES:
         schema = tools_module.TOOLS[name][0]
         assert schema["properties"].get("dry_run", {}).get("type") == "boolean"
@@ -1172,7 +1192,7 @@ def test_write_tools_matches_completed_registry():
         name for name, (schema, _handler) in tools_module.TOOLS.items()
         if "dry_run" in schema.get("properties", {}))
     assert tools_module.WRITE_TOOLS == derived
-    assert len(tools_module.WRITE_TOOLS) == 29
+    assert len(tools_module.WRITE_TOOLS) == 30
 
 
 def test_tools_agent_refresh_includes_late_write_tools_and_excludes_reads():
