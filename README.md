@@ -2,17 +2,17 @@
 
 Built by Mirea Software Labs Ltd.
 
-A local, agentic video editor driven over MCP. AI agents edit videos through a timeline-as-JSON core (every edit is a versioned, diffable, re-renderable project file); renders run as async jobs with IDs, progress and cancel; human approval via a small web UI is planned for a later phase.
+A local, agentic video editor driven over MCP. AI agents edit videos through a timeline-as-JSON core (every edit is a versioned, diffable, re-renderable project file); renders run as async jobs with IDs, progress and cancel; human approval uses the web page at `/ui`.
 
-- Engine: ffmpeg, behind a swappable abstraction. Encoding currently falls back to CPU libx264 because NVENC fails to open on Matisse.
+- Engine: ffmpeg, behind a swappable abstraction. `resolve_encoder` in `engine/compose.py` auto-detects the GPU vendor: AMD uses `h264_amf`, Nvidia uses `h264_nvenc`, and otherwise encoding falls back to the CPU `libx264` encoder.
 - Captions: local faster-whisper (word-level timestamps), burned-in and SRT/VTT.
 - Translation: `translate_captions` sends captions to the provider as one numbered list per request (at most 40 captions), reads `[translate] timeout_seconds` from config with default 120, retries a failed batch at most 3 times, and when the provider is unavailable the answer says the captions are not translated yet and a retry was queued.
-- Output presets: live presets are shorts, reels and tiktok, all 1080x1920 (9:16); 16:9 and 4:5 are planned.
+- Output presets: 9:16 presets are shorts, reels, tiktok, shorts-silent and preview. 16:9 presets are youtube-1080, youtube-4k and x. The 4:5 preset is instagram-4x5.
 - Licence: MIT (see LICENSE). Borrowed tools are attributed in THIRD-PARTY.md.
 
 ## Status
 
-Under active development. Phase 1 (a thin end-to-end slice plus a smoke test that builds a 30 s 9:16 reel with captions, logo, music ducking and -14 LUFS loudness) is complete; the smoke (v2) verifies the real product over the JSON-RPC `/mcp` transport.
+Under active development. The current state is beyond Phase 1. Presets cover 9:16, 16:9 and 4:5. Encoding auto-detects AMD `h264_amf` or Nvidia `h264_nvenc`, with a `libx264` CPU fallback. Approvals are handled on the web page at `/ui`. Audio export, caption translation, transitions and stem separation are available. The smoke (v2) verifies the real product over the JSON-RPC `/mcp` transport.
 
 ## Installs
 
@@ -54,6 +54,31 @@ The work dir `<work_dir>` is resolved in this order: the `CUTDESK_WORK_DIR` envi
 
 > Status note: the current smoke (v2, A1748) drives the real product over the JSON-RPC `/mcp` transport and asserts on real product output: the branding (logo) and caption burn-ins are proven by frame-region diffs against a no-logo/no-caption baseline render, music ducking by the duck stage's filter graph, and loudness by measuring the rendered file directly with ffmpeg ebur128 - the smoke never re-normalises the output.
 
+## Approvals
+
+The approvals web page is at `/ui`. It uses token login. It lists approvals. It shows one approval. It approves an approval. It rejects an approval.
+
+## Audio export
+
+`export_audio` exports audio from a project. Use it for audio-only output.
+
+## Caption translation
+
+`translate_captions` translates captions. It sends captions as one numbered list per request. It reads `[translate] timeout_seconds` from config, with default 120. It retries a failed batch at most 3 times.
+
+## Transitions
+
+`add_transition` adds a transition between clips. Types are cut, crossfade, dip, whip and custom. `set_fade` sets fade in and fade out for a clip.
+
+## Captions
+
+`transcribe_caption` transcribes audio with local faster-whisper. Captions are burned in. Captions can also be exported as SRT or VTT.
+
+## [stems]
+
+`separate_stems` in `audio/stems.py` separates vocals and music. It needs demucs installed. It needs a model and backend configured. It fails closed with `DemucsNotConfigured` when demucs is not configured. It uses the GPU lease.
+
+
 ## Configuration
 
 All runtime settings live in the TOML files at the repo root. `config.toml` is tracked and carries no secrets and no machine-specific paths; machine-specific or secret values go into the gitignored `config.local.toml`, which overrides the tracked file.
@@ -79,6 +104,14 @@ All runtime settings live in the TOML files at the repo root. `config.toml` is t
 | `[resources]` | `lut_dirs` | `[]` | Folders holding `.cube` LUT files for the colour tools; set real folders in the gitignored `config.local.toml` under the same `[resources] lut_dirs` key. |
 | `[translate]` | `model` | not present | Ollama model name to use, e.g. `qwen4:latest`. Required when the `ollama` provider is used; a missing or empty value raises `ValueError("not configured: translate.model")`. |
 | `[translate]` | `url` | not present | Ollama base URL, e.g. `http://localhost:11434`. The request URL is this base plus `/api/generate` (or the value itself when it already ends in `/api/generate`). |
+
+Still needs setup:
+
+- Token: set `CUTDESK_MCP_TOKEN` or `[auth] token` in `config.local.toml`.
+- Work dir: set `work_dir` via `config.local.toml` or `CUTDESK_WORK_DIR`.
+- Translation: set `[translate] model` and `[translate] url` for translation.
+- Stems: install demucs for stem separation.
+- LUTs: set `[resources] lut_dirs` for LUT folders.
 
 ## Install, upgrade and uninstall
 
