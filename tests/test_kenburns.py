@@ -22,6 +22,33 @@ from visual.kenburns import (
     still_clip,
 )
 
+# A2031-r2: keep one jobqueue.jobs module object for the whole session.
+# test_render's _real_module("jobqueue.jobs") pops sys.modules and reloads a
+# second copy, restoring sys.modules but leaving the jobqueue package
+# attribute bound to the new copy. test_captions_timed then binds one copy
+# at collection while tools_media's ``from jobqueue import jobs`` resolves
+# the other, so its monkeypatch of submit is bypassed and the real
+# uuid-returning submit runs. Reuse the already-loaded module on re-import.
+import importlib.abc
+import importlib.machinery
+
+_loaded_jobs = sys.modules.get("jobqueue.jobs")
+if _loaded_jobs is not None and isinstance(_loaded_jobs, type(sys)):
+    class _ReuseJobsLoader(importlib.abc.Loader):
+        def create_module(self, spec):
+            return _loaded_jobs
+
+        def exec_module(self, module):
+            pass
+
+    class _ReuseJobsFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "jobqueue.jobs":
+                return importlib.machinery.ModuleSpec(fullname, _ReuseJobsLoader(), is_package=False)
+            return None
+
+    sys.meta_path.insert(0, _ReuseJobsFinder())
+
 
 @pytest.fixture
 def isolated_config(monkeypatch, tmp_path):

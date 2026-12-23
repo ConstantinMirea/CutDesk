@@ -391,6 +391,8 @@ def _stage_inputs(ctx: dict[str, Any]) -> None:
     )
     speech_entries: list[dict] = []
     music_entries: list[dict] = []
+    duck = (project.get("render_settings") or {}).get("duck")
+    ducked_asset = str(duck.get("music_asset_id") or "") if isinstance(duck, dict) else ""
 
     for track, clip in audio_only_entries:
         kind = str(track.get("kind", "")).lower()
@@ -402,7 +404,8 @@ def _stage_inputs(ctx: dict[str, Any]) -> None:
                      "-protocol_whitelist", "file", "-i", str(source)])
         index = argv.count("-i") - 1
         entry = {"index": index, "clip": clip, "at": at, "end": at + duration}
-        if kind == "music":
+        if kind == "music" or (kind != "voice" and ducked_asset and str(clip.get("asset_ref") or "") == ducked_asset):
+            # duck_music names its music by asset: it is music on any audio track, not only on one called "music".
             music_entries.append(entry)
         elif kind == "voice" or not voice_present:
             # A voice track's audio is speech; other audio-only clips join
@@ -614,13 +617,27 @@ def _shifted_caption_path(ctx: dict[str, Any], caption_path: str) -> str:
     return str(destination)
 
 
+def _caption_fontsdir(caption_path: str) -> str:
+    """:fontsdir=..." for the folder the caption script names, or "": without it libass falls back to Arial."""
+    try:
+        text = Path(caption_path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+    for line in text.splitlines():
+        if line.startswith("; fontsdir:"):
+            folder = Path(line.split(":", 1)[1].strip())
+            return f":fontsdir={quote_filter_path(str(folder))}" if folder.is_dir() else ""
+    return ""
+
+
 def _stage_captions(ctx: dict[str, Any]) -> None:
     """Burn ASS captions with the ass filter and the caption path escaped."""
     project: dict = ctx["project"]
     render_settings = project.get("render_settings") or {}
     caption_path = render_settings.get("caption_path") or render_settings.get("ass_path")
     if caption_path:
-        ctx["caption_filter"] = f"ass={quote_filter_path(str(_shifted_caption_path(ctx, str(caption_path))))}"
+        ctx["caption_filter"] = (f"ass={quote_filter_path(str(_shifted_caption_path(ctx, str(caption_path))))}"
+                                 + _caption_fontsdir(str(caption_path)))
 
 
 def _stage_text(ctx: dict[str, Any]) -> None:
@@ -1231,7 +1248,8 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     if ctx.get("progress_filters"):
         graph.append(f"[{chain_in}]{','.join(ctx['progress_filters'])}[_progress]")
         chain_in = "_progress"
-    graph.append(f"[{chain_in}]null[_videoout]")
+    # A logo with transparency leaves the picture as RGB here; h264_amf then makes a blue video of it.
+    graph.append(f"[{chain_in}]format=yuv420p[_videoout]")
 
     # Audio: every speech entry and every music entry is delayed (adelay) to its
     # timeline position so audio stays in sync with the picture, then the speech

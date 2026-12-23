@@ -29,7 +29,6 @@ Handler = Callable[[Job], Job]
 
 def _render(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "render"))
-    preset_name = str(args.get("preset", "shorts"))
     from project import store
 
     project = store.open_project(project_id)
@@ -39,6 +38,10 @@ def _render(args: Job) -> Job:
         )
     from presets import platforms
 
+    # Without a wish the project's own format counts. A project may be called just "youtube".
+    own = str(project.get("preset") or "")
+    own = {"youtube": "youtube-1080"}.get(own, own)
+    preset_name = str(args.get("preset") or (own if own in platforms.PLATFORMS else "shorts"))
     try:
         preset = platforms.get_preset(preset_name)
     except KeyError:
