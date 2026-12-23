@@ -8,6 +8,7 @@ through :mod:`engine.ffmpeg` only. Previews live under
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import re
 import sys
@@ -67,6 +68,76 @@ def _project_source(project, preset_name=None):
     return source
 
 
+def _slice_project_to_range(project, start_value, end_value):
+    """Deep-copy *project* sliced to ``[start_value, end_value)``.
+
+    Clips and overlays fully outside the window are dropped; kept clips and
+    overlays are shifted by ``-start_value`` on the timeline, a clip crossing
+    ``start`` gets its ``src_in`` advanced by the overlap, and a clip crossing
+    ``end`` has its ``src_out`` reduced to match the kept timeline length.
+    """
+    sliced = copy.deepcopy(project)
+    sliced["duration_seconds"] = end_value - start_value
+    tracks = []
+    for track in sliced.get("tracks", []) or []:
+        if not isinstance(track, dict):
+            continue
+        kept_clips = []
+        for clip in track.get("clips", []) or []:
+            if not isinstance(clip, dict):
+                continue
+            tl_in = float(clip.get("tl_in", 0) or 0)
+            tl_out = float(clip.get("tl_out", 0) or 0)
+            if tl_out <= start_value or tl_in >= end_value:
+                continue
+            new_tl_in = max(tl_in, start_value) - start_value
+            new_tl_out = min(tl_out, end_value) - start_value
+            if tl_in < start_value and clip.get("src_in") is not None:
+                clip["src_in"] = float(clip.get("src_in", 0) or 0) + (start_value - tl_in)
+            if tl_out > end_value and clip.get("src_out") is not None:
+                clip["src_out"] = float(clip.get("src_in", 0) or 0) + (new_tl_out - new_tl_in)
+            clip["tl_in"] = new_tl_in
+            clip["tl_out"] = new_tl_out
+            kept_clips.append(clip)
+        new_track = dict(track)
+        new_track["clips"] = kept_clips
+        tracks.append(new_track)
+    sliced["tracks"] = tracks
+    kept_overlays = []
+    for overlay in sliced.get("overlays", []) or []:
+        if not isinstance(overlay, dict):
+            continue
+        overlay_in = float(overlay.get("in", 0) or 0)
+        overlay_out = float(overlay.get("out", 0) or 0)
+        if overlay_out <= start_value or overlay_in >= end_value:
+            continue
+        overlay["in"] = max(overlay_in, start_value) - start_value
+        overlay["out"] = min(overlay_out, end_value) - start_value
+        kept_overlays.append(overlay)
+    if "overlays" in sliced:
+        sliced["overlays"] = kept_overlays
+    return sliced
+
+
+def _drop_hwaccel(command):
+    """Drop GPU-decode options from *command*; previews are CPU-only.
+
+    ``engine.base`` inserts ``-hwaccel cuda`` into compose plans when the
+    ffmpeg build advertises NVDEC, but a preview must never depend on a
+    GPU: keep the plan's filtergraph/encoders, just decode on the CPU.
+    """
+    result = []
+    index = 0
+    while index < len(command):
+        token = str(command[index])
+        if token == "-hwaccel" and index + 1 < len(command):
+            index += 2
+            continue
+        result.append(token)
+        index += 1
+    return result
+
+
 def render_range(project, start, end, preset="preview"):
     """Queue a CPU-only preview render of ``[start, end)``; return the job id."""
     from presets import platforms
@@ -87,25 +158,25 @@ def render_range(project, start, end, preset="preview"):
             "render_range: range {}..{} is outside the timeline of {}s; "
             "pass 0 <= start < end <= duration".format(start_value, end_value, duration)
         )
-    source = _project_source(project, resolved.name)
     out_dir = _work_dir(project) / "previews"
     out = out_dir / "{}-{}{}.{}".format(
         _sanitize(project.get("name", "preview")), str(start_value), str(end_value), resolved.container
     )
-    argv = [
-        "ffmpeg", "-y", "-ss", str(start_value), "-i", str(source),
-        "-t", str(end_value - start_value),
-        "-vf", "scale={}:{}".format(resolved.width, resolved.height),
-        "-r", str(resolved.fps),
-        "-c:v", resolved.video_codec,
-        "-c:a", resolved.audio_codec,
-        "-f", resolved.container,
-        str(out),
-    ]
+    sliced_project = _slice_project_to_range(project, start_value, end_value)
+    from engine import render as engine_render
+    from engine.base import get_engine
+
+    render_assets = engine_render._resolve_render_assets(sliced_project)
+    engine = get_engine(config.get_config())
+    plan = engine_render.prepare_render_plan(
+        engine, sliced_project, resolved, render_assets, out,
+        resolved.video_codec, None, end_value - start_value,
+    )
+    command = _drop_hwaccel(plan["command"])
 
     def work():
         out.parent.mkdir(parents=True, exist_ok=True)
-        ffmpeg.run_command(argv)
+        ffmpeg.run_command(command)
         return {"output": str(out)}
 
     return _load_jobs_module().submit(work)
