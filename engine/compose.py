@@ -851,7 +851,7 @@ def _xfade_pair_fragments(fragments: list, left_label: str, right_label: str,
     (crossfade), fadeblack (dip), slideleft followed by gblur (whip), or the
     supplied custom expr string. Returns the output label.
     """
-    del ctx
+    preset = ctx["preset"]
     transition = _transition_of(right_entry) or {}
     kind = transition.get("type")
     duration = float(transition.get("duration", 0.0) or 0.0)
@@ -864,8 +864,16 @@ def _xfade_pair_fragments(fragments: list, left_label: str, right_label: str,
     else:
         transition_name = _XFADE_TRANSITION_NAMES.get(str(kind), "fade")
     out_label = "[xfade_out{}]".format(index)
+    left_norm = "[xfl{}]".format(index)
+    right_norm = "[xfr{}]".format(index)
+    fragments.append(
+        "{}settb=AVTB,fps={:g}{}".format(left_label, preset.fps, left_norm)
+    )
+    fragments.append(
+        "{}settb=AVTB,fps={:g}{}".format(right_label, preset.fps, right_norm)
+    )
     fragments.append("{}{}xfade=transition={}:duration={:g}:offset={:g}{}".format(
-        left_label, right_label, transition_name, duration, offset, out_label,
+        left_norm, right_norm, transition_name, duration, offset, out_label,
     ))
     if kind == "whip":
         blurred = "[xfade_whip{}]".format(index)
@@ -931,7 +939,13 @@ def _acrossfade_fragments(pairs: list) -> tuple[list, list, set]:
             if usage.get(index, 0) > 1:
                 next_use[index] = next_use.get(index, 0) + 1
         out_label = "[across{}]".format(len(labels))
-        fragments.append("{}{}acrossfade=d={:g}{}".format(left_label, right_label, duration, out_label))
+        left_delay = max(0, int(round(float((left.get("clip") or {}).get("tl_in") or 0) * 1000)))
+        if left_delay > 0:
+            fragments.append("{}{}acrossfade=d={:g},adelay={}|{}[across{}]".format(
+                left_label, right_label, duration, left_delay, left_delay, len(labels),
+            ))
+        else:
+            fragments.append("{}{}acrossfade=d={:g}{}".format(left_label, right_label, duration, out_label))
         labels.append(out_label)
     return fragments, labels, set(usage)
 
