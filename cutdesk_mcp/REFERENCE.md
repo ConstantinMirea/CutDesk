@@ -1697,13 +1697,13 @@ Example:
 
 ## ken_burns
 
-Set a Ken Burns pan/zoom on a still clip in a project.
+Set a Ken Burns pan/zoom on one picture clip (a still or a video) in a project.
 
 Input schema:
 
 ```json
 {
-  "description": "Set a Ken Burns pan/zoom on a still clip in a project.",
+  "description": "Set a Ken Burns pan/zoom on one picture clip (a still or a video) in a project.",
   "properties": {
     "clip_id": {
       "type": "string"
