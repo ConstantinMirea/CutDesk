@@ -152,3 +152,34 @@ def test_clips_joined_by_crossfades_stay_equally_loud(tmp_path, monkeypatch):
     assert max(alone) - min(alone) <= 1.0, alone
     assert loud(3.05, tones[1]) < alone[1] - 8  # the second clip starts softly
     assert loud(6.9, tones[1]) < alone[1] - 8  # and has nearly gone at the end of its own crossfade
+
+
+def test_the_logo_stays_small_in_a_wide_video():
+    from visual.overlay import overlay_geometry
+
+    assert overlay_geometry(1080, 1920) == {"width": 300, "x": 752, "y": 240}  # portrait as before
+    assert overlay_geometry(1920, 1080) == {"width": 300, "x": 1592, "y": 28}
+    assert overlay_geometry(1920, 1080, "bottom-left") == {"width": 300, "x": 28, "y": 752}
+
+
+def test_a_hole_in_a_sound_track_does_not_pull_the_voice_forward(tmp_path, monkeypatch):
+    monkeypatch.setattr(compose, "load_brand_manifest", lambda *a, **k: None)
+    monkeypatch.setattr(compose, "loudnorm_filter", lambda *a, **k: "anull")
+    assets, clips = {}, []
+    for i, sound in enumerate(("sine=f=300:d=4:r=48000", "sine=f=600:d=3.4:r=48000,asetpts=PTS+if(gte(T\\,1)\\,0.6/TB\\,0)",
+                               "sine=f=1200:d=4:r=48000")):
+        path = tmp_path / f"h{i}.mkv"
+        _ffmpeg("-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30:d=4", "-f", "lavfi", "-i", sound,
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", str(path))
+        assets[str(i)] = {"path": str(path), "probe": {"width": 320, "height": 180, "duration": 4.0, "fps": 30.0,
+                                                       "audio_codec": "pcm_s16le", "audio_channels": 1}}
+        clips.append({"clip_id": f"c{i}", "asset_ref": str(i), "src_in": 0.0, "src_out": 4.0, "tl_in": 4.0 * i, "tl_out": 4.0 * i + 4,
+                      **({"transition": {"type": "crossfade", "duration": 1.0}} if i else {})})
+    project = _project()
+    project["tracks"][0]["clips"] = clips
+    argv = _plan(project, assets)
+    argv[-1] = str(tmp_path / "out.mp4")
+    subprocess.run(argv, check=True, capture_output=True, timeout=120)
+    ends = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=duration", "-of", "csv=p=0", argv[-1]],
+                          capture_output=True, text=True, timeout=60, check=True).stdout.split()
+    assert [round(float(end), 1) for end in ends] == [10.0, 10.0], ends
