@@ -202,3 +202,27 @@ def test_still_clip_zoom_stays_2s(tmp_path, isolated_config):
     nb_frames = int(_video_stream(output).get("nb_frames") or 0)
     if nb_frames:
         assert abs(nb_frames - 60) <= 1, nb_frames
+
+@pytest.mark.parametrize("rate", [24, 30, 60])
+def test_zoomed_video_keeps_its_length_at_any_source_rate(tmp_path, isolated_config, rate):
+    video = _lavfi(tmp_path, "rate.mp4", [
+        "ffmpeg", "-y", "-f", "lavfi", "-i", f"testsrc=duration=2:size=640x360:rate={rate}",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=2:sample_rate=48000",
+        "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+    ])
+    project = _project([_clip("c1", "vid", 2.0)], {"_no_logo": True, "ken_burns": {"vid": dict(_KEN_BURNS_SPEC)}})
+    output = _render(tmp_path, isolated_config, project, {"vid": _video_asset(video, 2.0)})
+    assert abs(_video_duration(output) - 2.0) <= 0.1
+
+
+def test_zoomed_clip_joins_a_plain_clip(tmp_path, isolated_config):
+    zoomed, plain = _make_video(tmp_path, duration=2.0), _lavfi(tmp_path, "plain.mp4", [
+        "ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=duration=2:size=640x360:rate=24",
+        "-f", "lavfi", "-i", "sine=frequency=660:duration=2:sample_rate=48000",
+        "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+    ])
+    second = dict(_clip("c2", "plain", 2.0), tl_in=2.0, tl_out=4.0)
+    project = _project([_clip("c1", "vid", 2.0), second], {"_no_logo": True, "ken_burns": {"vid": dict(_KEN_BURNS_SPEC)}})
+    output = _render(tmp_path, isolated_config, project,
+                     {"vid": _video_asset(zoomed, 2.0), "plain": _video_asset(plain, 2.0)})
+    assert abs(_video_duration(output) - 4.0) <= 0.1

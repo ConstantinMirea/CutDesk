@@ -1177,23 +1177,19 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     for position, entry in enumerate(video_inputs):
         fragment = ctx.get("kenburns_filters", {}).get(entry["index"])
         if fragment:
-            # A2021: a kenburns leg must emit exactly its own frame count,
-            # renumbered from 0 at the preset fps. Stills keep only their
-            # first picture before zoompan (the -loop input repeats it);
-            # video legs with d=1 need only the cap + renumbering.
-            clip = entry.get("clip") or {}
-            if _is_still_clip(clip, ctx.get("assets") or {}):
-                graph.append(
-                    f"[{entry['index']}:v]select='eq(n,0)',setpts=PTS-STARTPTS,"
-                    f"{fragment},trim=end_frame={_leg_frame_count(entry, preset.fps)},"
-                    f"setpts=N/({preset.fps:g}*TB),fps={preset.fps:g},format=yuv420p[v{position}]"
-                )
+            # A2021: a kenburns leg must emit exactly its own frame count, numbered from 0 at the preset fps.
+            # A still gives zoompan only its first picture (the -loop input repeats it). With d=1 a video gives one
+            # picture per input picture, so it is brought to the preset rate first (a 24 fps source came out short).
+            # normalise is the same ending as every other leg: the join needs equal shape, rate and format.
+            if _is_still_clip(entry.get("clip") or {}, ctx.get("assets") or {}):
+                first = "select='eq(n,0)',setpts=PTS-STARTPTS,"
             else:
-                graph.append(
-                    f"[{entry['index']}:v]{fragment},"
-                    f"trim=end_frame={_leg_frame_count(entry, preset.fps)},"
-                    f"setpts=N/({preset.fps:g}*TB),fps={preset.fps:g},format=yuv420p[v{position}]"
-                )
+                first = f"fps={preset.fps:g},"
+            graph.append(
+                f"[{entry['index']}:v]{first}{fragment},"
+                f"trim=end_frame={_leg_frame_count(entry, preset.fps)},"
+                f"setpts=N/({preset.fps:g}*TB),{normalise}[v{position}]"
+            )
             video_labels.append(f"[v{position}]")
             continue
         fit = _fit_filter(fit_mode, preset.width, preset.height)
