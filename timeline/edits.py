@@ -59,6 +59,20 @@ def _clip_id_number(clip_id):
     return int(match.group(1)) if match else None
 
 
+def split_clip_fades(first, second):
+    """Keep fades only on the outer edges of a split (A2002).
+
+    ``first`` keeps ``fade_in_s`` only; ``second`` gets ``fade_out_s`` (moved
+    from ``first``) and no ``fade_in_s``. If ``first`` has no ``fade_out_s``,
+    ``second`` gets none either.
+    """
+    second.pop("fade_in_s", None)
+    if "fade_out_s" in first:
+        second["fade_out_s"] = first.pop("fade_out_s")
+    else:
+        second.pop("fade_out_s", None)
+
+
 class TimelineProject:
     """A minimal editable timeline with video, audio, and overlay tracks."""
 
@@ -263,11 +277,10 @@ class TimelineProject:
         for key, value in list(clip.items()):
             if key in ("id", "asset_id", "in_point", "out_point", "at", "source_duration"):
                 continue
-            if key == "fade_in_s":
+            if key in ("fade_in_s", "fade_out_s"):
                 continue
             second_clip[key] = copy.deepcopy(value) if isinstance(value, (dict, list)) else value
-        if "fade_out_s" in clip:
-            second_clip["fade_out_s"] = clip.pop("fade_out_s")
+        split_clip_fades(clip, second_clip)
         clips = track["clips"]
         clips.insert(clips.index(clip) + 1, second_clip)
         self.edl_version += 1
