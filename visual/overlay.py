@@ -74,10 +74,15 @@ def resolve_logo_path(manifest: dict | None, key: str) -> str:
 
 
 def overlay_geometry(frame_width: int, frame_height: int, position: str = "top-right") -> dict:
-    """Return proportional logo dimensions and safe-zone placement."""
-    width = round(WIDTH_FRACTION * frame_width)
-    side_margin = round(SIDE_MARGIN_FRACTION * frame_width)
-    top_margin = round(TOP_MARGIN_FRACTION * frame_height)
+    """Return proportional logo dimensions and safe-zone placement.
+
+    Sizes follow the shorter side, so a wide video does not get a logo almost twice as big. The large top margin keeps
+    clear of the buttons that phone apps draw over portrait video; a wide video has none, so there it is the side margin.
+    """
+    short_side = min(frame_width, frame_height)
+    width = round(WIDTH_FRACTION * short_side)
+    side_margin = round(SIDE_MARGIN_FRACTION * short_side)
+    top_margin = round(TOP_MARGIN_FRACTION * frame_height) if frame_height >= frame_width else side_margin
     positions = {
         "top-right": (frame_width - width - side_margin, top_margin),
         "top-left": (side_margin, top_margin),

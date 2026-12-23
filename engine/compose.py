@@ -1055,7 +1055,9 @@ def _acrossfade_fragments(pairs: list, boundaries: list[tuple[float, float]] | N
             length = _clip_audio_length(clip)
         chain = ",".join(_entry_audio_chain(clip)).replace("[env]", "")
         label = f"[acleg{index}]"
-        fragments.append(f"[{index}:a]{chain + ',' if chain else ''}apad=whole_dur={length:g},atrim=end={length:g}{label}")
+        # async=1 fills holes in the sound track (a jump cut leaves them): acrossfade counts samples, so a hole pulled
+        # the voice forward for the rest of the video.
+        fragments.append(f"[{index}:a]aresample=async=1:first_pts=0,{chain + ',' if chain else ''}" +                         f"apad=whole_dur={length:g},atrim=end={length:g}{label}")
         consumed.add(index)
         return label
 
