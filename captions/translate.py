@@ -354,24 +354,41 @@ def _to_vtt(cues, target_lang="en"):
     return "\n".join(parts) + "\n"
 
 
-def _to_ass(cues, target_lang="en"):
+def _project_dimensions(project):
+    """Return (width, height) for *project*'s preset (youtube -> youtube-1080)."""
+    preset_name = ""
+    if isinstance(project, dict):
+        preset_name = str(project.get("preset") or "")
+    preset_name = {"youtube": "youtube-1080"}.get(preset_name, preset_name)
+    try:
+        from presets import platforms
+        preset = platforms.get_preset(preset_name)
+    except Exception:
+        return 1080, 1920
+    return int(preset.width), int(preset.height)
+
+
+def _to_ass(cues, target_lang="en", width=1080, height=1920):
     alignment = _ass_alignment(target_lang)
+    margin_v = round(height * 0.10) if width > height else round(height * 0.28)
+    font_size = max(32, min(width, height) // 18)
     lines = [
         "[Script Info]",
         "Title: CutDesk captions ({})".format(target_lang),
         "ScriptType: v4.00+",
-        "PlayResX: 1080",
-        "PlayResY: 1920",
+        "PlayResX: {}".format(width),
+        "PlayResY: {}".format(height),
         "WrapStyle: 0",
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
         "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
         "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        "Style: Captions,Anton,60,&H00FFFFFF,&H00000000,&H00000000,&H64000000,0,0,0,0,100,100,0,0,3,2,0,{},60,60,384,1".format(alignment),
+        "Style: Captions,Anton,{},{},&H00FFFFFF,&H00000000,&H00000000,&H64000000,0,0,0,0,100,100,0,0,3,2,0,{},60,60,{},1".format(font_size, alignment, margin_v),
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+        "; fontsdir: fonts",
     ]
     for cue in cues or []:
         text = "\\N".join(str(cue.get("text", "")).splitlines()) or str(cue.get("text", ""))
@@ -416,7 +433,8 @@ def _burn(cues, target_lang, project):
     from captions import burn as burn_module
 
     style = burn_module.load_caption_style()
-    ass = burn_module.build_ass([dict(cue) for cue in cues], style)
+    width, height = _project_dimensions(project)
+    ass = burn_module.build_ass([dict(cue) for cue in cues], style, width=width, height=height)
     directory = _output_dir(project)
     if directory is not None:
         captions_dir = directory / "captions"
@@ -439,6 +457,7 @@ def translate_captions(project, target_lang, *, dry_run=False, burn=False):
     """
     target_lang = str(target_lang)
     cues = _load_cues(project)
+    width, height = _project_dimensions(project)
     original = copy.deepcopy(cues)
     provider = _provider_from_config()
     translated = []
@@ -459,7 +478,7 @@ def translate_captions(project, target_lang, *, dry_run=False, burn=False):
                 "cues": original,
                 "srt": _to_srt(original, target_lang),
                 "vtt": _to_vtt(original, target_lang),
-                "ass": _to_ass(original, target_lang),
+                "ass": _to_ass(original, target_lang, width=width, height=height),
                 "target_lang": target_lang,
                 "burned": False,
                 "queued": True,
@@ -488,7 +507,7 @@ def translate_captions(project, target_lang, *, dry_run=False, burn=False):
         "cues": translated,
         "srt": _to_srt(translated, target_lang),
         "vtt": _to_vtt(translated, target_lang),
-        "ass": _to_ass(translated, target_lang),
+        "ass": _to_ass(translated, target_lang, width=width, height=height),
         "target_lang": target_lang,
         "burned": burned,
         "queued": False,
