@@ -259,6 +259,7 @@ def render(project: dict, preset: Preset) -> str:
             output_path.unlink(missing_ok=True)
             raise
         result = {
+            "output_path": str(Path(output_path).resolve()),
             "sha256": digest.hexdigest(),
             "duration_seconds": duration,
             "size_bytes": size_bytes,
