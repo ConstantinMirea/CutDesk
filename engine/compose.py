@@ -539,12 +539,23 @@ def _caption_shift_boundaries(ctx: dict[str, Any]) -> list[tuple[float, float]]:
     return boundaries
 
 
-def _shift_for_time(boundaries: list[tuple[float, float]], when: float) -> float:
+def _output_time(boundaries: list[tuple[float, float]], when: float) -> float:
+    """Timeline time ``when`` in output time: minus every xfade shift whose
+    boundary (the right clip's timeline start) is at or before ``when``.
+
+    With no matching boundary (including an empty *boundaries* list) ``when``
+    is returned unchanged, so no-transition projects behave exactly as at
+    BASE. Single pure helper shared by captions and audio delays.
+    """
     shift = 0.0
     for boundary, cumulative in boundaries:
         if boundary <= when:
             shift = cumulative
-    return shift
+    return when - shift
+
+
+def _shift_for_time(boundaries: list[tuple[float, float]], when: float) -> float:
+    return when - _output_time(boundaries, when)
 
 
 _DIALOGUE_RE = re.compile(r"^(Dialogue:\s*[^,]*,)\s*([^,]+),([^,]+)(,.*)$")
@@ -563,8 +574,8 @@ def _shift_ass_script(text: str, boundaries: list[tuple[float, float]]) -> str:
         if start is None or end is None:
             shifted_lines.append(line)
             continue
-        new_start = start - _shift_for_time(boundaries, start)
-        new_end = max(new_start, end - _shift_for_time(boundaries, end))
+        new_start = _output_time(boundaries, start)
+        new_end = max(new_start, _output_time(boundaries, end))
         shifted_lines.append("{}{},{}{}".format(
             match.group(1), _format_ass_time(new_start),
             _format_ass_time(new_end), match.group(4),
@@ -996,7 +1007,7 @@ def _xfade_pair_fragments(fragments: list, left_label: str, right_label: str,
     return out_label
 
 
-def _acrossfade_fragments(pairs: list) -> tuple[list, list, set]:
+def _acrossfade_fragments(pairs: list, boundaries: list[tuple[float, float]] | None = None) -> tuple[list, list, set]:
     """A1928: one acrossfade per video xfade boundary (audio pairing).
 
     *pairs* is a list of (left_clip, right_clip, duration); each clip is the
@@ -1053,7 +1064,8 @@ def _acrossfade_fragments(pairs: list) -> tuple[list, list, set]:
             if usage.get(index, 0) > 1:
                 next_use[index] = next_use.get(index, 0) + 1
         out_label = "[across{}]".format(len(labels))
-        delay_ms = max(0, int(round(float(left.get("clip", {}).get("tl_in") or 0) * 1000)))
+        left_tl_in = float(left.get("clip", {}).get("tl_in") or 0)
+        delay_ms = max(0, int(round(_output_time(boundaries or [], left_tl_in) * 1000)))
         if delay_ms:
             fragments.append(
                 "{}{}acrossfade=d={:g},adelay={}|{}[across{}]".format(
@@ -1222,19 +1234,20 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
                 {"input_index": right_entry["index"], "clip": right_clip},
                 float(transition.get("duration", 0.0) or 0.0),
             ))
+    boundaries = _caption_shift_boundaries(ctx)
     across_fragments: list = []
     across_labels: list = []
     consumed_audio_inputs: set = set()
     if boundary_audio_pairs:
-        across_fragments, across_labels, consumed_audio_inputs = _acrossfade_fragments(boundary_audio_pairs)
+        across_fragments, across_labels, consumed_audio_inputs = _acrossfade_fragments(boundary_audio_pairs, boundaries)
         graph.extend(across_fragments)
     speech_entries = [
         entry for entry in (ctx.get("speech_audio") or [])
         if entry.get("index") not in consumed_audio_inputs
     ]
-    speech_fragments, speech_labels = _delayed_labels(speech_entries, preset, "sp")
+    speech_fragments, speech_labels = _delayed_labels(speech_entries, preset, "sp", boundaries)
     speech_labels = speech_labels + across_labels
-    music_fragments, music_labels = _delayed_labels(ctx.get("music_audio") or [], preset, "mu")
+    music_fragments, music_labels = _delayed_labels(ctx.get("music_audio") or [], preset, "mu", boundaries)
     graph.extend(speech_fragments)
     graph.extend(music_fragments)
     duck = (ctx["project"].get("render_settings") or {}).get("duck")
@@ -1267,7 +1280,7 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     return ";".join(graph)
 
 
-def _delayed_labels(entries: list[dict], preset: Preset, prefix: str = "a") -> tuple[list[str], list[str]]:
+def _delayed_labels(entries: list[dict], preset: Preset, prefix: str = "a", boundaries: list[tuple[float, float]] | None = None) -> tuple[list[str], list[str]]:
     """Return (fragments, labels) for one audio bus.
 
     Each entry becomes a ``[N:a]adelay=<ms>|<ms>[prefixN]`` fragment so the
@@ -1279,16 +1292,11 @@ def _delayed_labels(entries: list[dict], preset: Preset, prefix: str = "a") -> t
     labels: list[str] = []
     for position, entry in enumerate(entries):
         at = float(entry.get("at", 0) or 0)
-        # A1999: a speech entry whose clip is the left leg of a crossfade was
-        # consumed by the acrossfade, so only right legs and clips outside
-        # any xfade reach this bus. Shift right legs by the transition
-        # duration so the crossfade's right leg starts where the video
-        # xfade's second leg starts (the acrossfade starts at the left
-        # leg's tl_in, the video xfade offset is chain_length - duration).
-        transition = _transition_of({"clip": entry.get("clip") or {}})
-        if transition is not None:
-            at -= float(transition.get("duration", 0.0) or 0.0)
-        at_ms = max(0, int(round(at * 1000)))
+        # A2020: cumulative xfade shift via the single _output_time helper
+        # (covers clip, speech and music entries on every bus); with no
+        # boundaries _output_time returns ``at`` unchanged.
+        at_out = _output_time(boundaries or [], at)
+        at_ms = max(0, int(round(at_out * 1000)))
         delay = "|".join([str(at_ms)] * 2)
         label = f"[{prefix}{position}]"
         clip = entry.get("clip") or {}
