@@ -850,8 +850,15 @@ def _xfade_pair_fragments(fragments: list, left_label: str, right_label: str,
     no right-leg rescale is applied here. The xfade transition is fade
     (crossfade), fadeblack (dip), slideleft followed by gblur (whip), or the
     supplied custom expr string. Returns the output label.
+
+    A1999: BOTH xfade input legs are normalised to the AVTB timebase and the
+    preset frame rate right before the xfade (``settb=AVTB,fps=<fps>`` on each
+    side, unique per xfade index), so a left side that is a concat group or an
+    overlay no longer fails ffmpeg with "First input link main timebase
+    (1/1000000) do not match the corresponding second input link xfade
+    timebase (1/30)".
     """
-    del ctx
+    preset: Preset = ctx["preset"]
     transition = _transition_of(right_entry) or {}
     kind = transition.get("type")
     duration = float(transition.get("duration", 0.0) or 0.0)
@@ -864,8 +871,10 @@ def _xfade_pair_fragments(fragments: list, left_label: str, right_label: str,
     else:
         transition_name = _XFADE_TRANSITION_NAMES.get(str(kind), "fade")
     out_label = "[xfade_out{}]".format(index)
-    fragments.append("{}{}xfade=transition={}:duration={:g}:offset={:g}{}".format(
-        left_label, right_label, transition_name, duration, offset, out_label,
+    fragments.append("{}settb=AVTB,fps={:g}[xfl{}]".format(left_label, preset.fps, index))
+    fragments.append("{}settb=AVTB,fps={:g}[xfr{}]".format(right_label, preset.fps, index))
+    fragments.append("[xfl{}][xfr{}]xfade=transition={}:duration={:g}:offset={:g}{}".format(
+        index, index, transition_name, duration, offset, out_label,
     ))
     if kind == "whip":
         blurred = "[xfade_whip{}]".format(index)
