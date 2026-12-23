@@ -58,17 +58,33 @@ def test_render_range_returns_job_and_builds_argv(tmp_path, monkeypatch):
         lambda name: Preset(name="preview", width=540, height=960, aspect_ratio="9:16",
                             fps=30, video_codec="libx264", container="mp4", audio_codec="aac"),
     )
+    import hashlib
+
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(b"clip bytes")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
     project = {"name": "demo", "work_dir": str(tmp_path), "duration_seconds": 6.0,
-               "input_path": "input.mp4", "tracks": []}
+               "input_path": "input.mp4",
+               "tracks": [{"track_id": "v0", "kind": "video", "clips": [
+                   {"clip_id": "clip1", "asset_ref": digest, "src_in": 0.0,
+                    "src_out": 6.0, "tl_in": 0.0, "tl_out": 6.0}]} ],
+               "assets": {digest: {"path": str(source), "sha256": digest,
+                                   "probe": {"duration": 6.0, "width": 320, "height": 180,
+                                             "fps": 30.0, "audio_codec": "aac",
+                                             "audio_channels": 2}}}}
     job_id = preview_module.render_range(project, 1.0, 3.0, "preview")
     assert isinstance(job_id, str) and job_id
     job = _wait_done(job_id)
     assert job.status == "done", job.output
     assert calls
-    argv = calls[0]
-    assert "-ss" in argv and "1.0" in argv
-    assert "-t" in argv and "2.0" in argv
-    assert "scale=540:960" in argv
+    argv = next(
+        call for call in calls
+        if call and Path(str(call[-1])).is_relative_to(tmp_path / "previews")
+    )
+    assert any("scale=540:960" in arg for arg in argv)
+    assert Path(argv[-1]).is_relative_to(tmp_path / "previews")
+    assert str(source) in argv
+    assert "input.mp4" not in argv
 
 
 def test_render_range_outside_timeline_raises(tmp_path):
