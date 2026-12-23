@@ -61,6 +61,23 @@ def _duration_seconds(project: dict) -> float:
     return float(max(ends, default=0.0))
 
 
+def _finished_seconds(project: dict) -> float:
+    """Length of the finished file: every transition overlaps two picture clips, so the picture gets shorter."""
+    if "duration_seconds" in project:
+        return float(project["duration_seconds"])
+    longest = 0.0
+    for track in project.get("tracks", []):
+        clips = track.get("clips", [])
+        end = max((float(clip.get("tl_out", 0) or 0) for clip in clips), default=0.0)
+        if str(track.get("kind", "")).lower() == "video":
+            for clip in clips:
+                transition = clip.get("transition")
+                if isinstance(transition, dict) and transition.get("type") not in (None, "cut"):
+                    end -= float(transition.get("duration", 0) or 0)
+        longest = max(longest, end)
+    return longest
+
+
 def _output_path(project: dict, preset: Preset) -> Path:
     work_dir = Path(project.get("work_dir", config.work_dir()))
     configured = config.get_config().get("paths", {}).get("output_dir")
@@ -261,7 +278,7 @@ def render(project: dict, preset: Preset) -> str:
         result = {
             "output_path": str(Path(output_path).resolve()),
             "sha256": digest.hexdigest(),
-            "duration_seconds": duration,
+            "duration_seconds": _finished_seconds(project),
             "size_bytes": size_bytes,
             "encoder_version": str(details.get("encoder_version", "ffmpeg")),
             "nvdec": bool(plan.get("nvdec", False)),
