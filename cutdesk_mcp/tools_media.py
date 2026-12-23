@@ -246,6 +246,46 @@ def _fit_filter_preview(mode: str) -> str:
             "set_fit: {}; expected crop, pad or blur-pad".format(error)) from None
 
 
+def _project_dimensions(project):
+    """Return (width, height) for *project*'s preset (youtube -> youtube-1080)."""
+    name = str((project or {}).get("preset") or "")
+    name = {"youtube": "youtube-1080"}.get(name, name)
+    try:
+        from presets import platforms
+        preset = platforms.get_preset(name)
+    except Exception:
+        return 1080, 1920
+    return int(preset.width), int(preset.height)
+
+
+def _map_words_to_timeline(video_clips, words_by_ref):
+    """Map per-source-file words onto the timeline; return timeline words."""
+    mapped = []
+    for clip in video_clips:
+        ref = clip.get("asset_ref")
+        if ref is None:
+            continue
+        speed = float(clip.get("speed") or 1.0) or 1.0
+        src_in = float(clip.get("src_in") or 0.0)
+        src_out = float(clip.get("src_out") or 0.0)
+        tl_in = float(clip.get("tl_in") or 0.0)
+        clip_end = tl_in + (src_out - src_in) / speed
+        for word in words_by_ref.get(ref) or []:
+            if not src_in <= float(word["start"]) < src_out:
+                continue
+            start = tl_in + (float(word["start"]) - src_in) / speed
+            end = min(tl_in + (float(word["end"]) - src_in) / speed, clip_end)
+            item = dict(word)
+            item["start"] = round(start, 3)
+            item["end"] = round(end, 3)
+            item["src_start"] = float(word["start"])
+            item["src_end"] = float(word["end"])
+            item["src_asset_ref"] = ref
+            mapped.append(item)
+    mapped.sort(key=lambda w: (w["start"], w["end"], str(w.get("text", ""))))
+    return mapped
+
+
 def _transcribe_caption(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "transcribe_caption"))
     from captions import whisper as whisper_module
@@ -254,14 +294,45 @@ def _transcribe_caption(args: Job) -> Job:
     if _dry(args):
         return _dry_run_result("transcribe_caption", {"project_id": project_id},
                                "captions would be transcribed with word-level timestamps, then burned in")
-    # A1778: resolve a real media file path (first voice or video clip with an
-    # audio stream), never pass the project id. Errors name what to fix.
-    try:
-        path = assets.resolve_project_media(project_id, asset_id=args.get("asset_id"),
-                                            track_kinds=("voice", "video"), require_audio=True)
-    except ValueError as error:
-        return {"result": {"error": str(error)},
-                "note": "No audio stream in asset '{}'; add a voice or video clip with audio".format(project_id)}
+    # With asset_id: today's single-file behaviour exactly.
+    # Without: distinct heard source files, mapped onto the timeline.
+    asset_id_given = bool(args.get("asset_id"))
+    sources = []  # list of (asset_ref, path)
+    if asset_id_given:
+        try:
+            path = assets.resolve_project_media(project_id, asset_id=args.get("asset_id"),
+                                                track_kinds=("voice", "video"), require_audio=True)
+        except ValueError as error:
+            return {"result": {"error": str(error)},
+                    "note": "No audio stream in asset '{}'; add a voice or video clip with audio".format(project_id)}
+        sources = [(str(args.get("asset_id")), path)]
+    else:
+        try:
+            from project import store as _store_probe
+            _probe_project = _store_probe.open_project(project_id)
+        except Exception:
+            _probe_project = None
+        _has_video_clips = bool(_probe_project) and any(
+            str(t.get("kind", "")).lower() == "video" and t.get("clips")
+            for t in _probe_project.get("tracks", []) if isinstance(t, dict))
+        if _has_video_clips and hasattr(assets, "resolve_project_media_all"):
+            try:
+                _all = assets.resolve_project_media_all(project_id)
+            except ValueError as error:
+                return {"result": {"error": str(error)},
+                        "note": "No audio stream in asset '{}'; add a voice or video clip with audio".format(project_id)}
+            sources = [(entry.get("asset_ref"), entry.get("path")) for entry in _all]
+            if not sources:
+                return {"result": {"error": "no audio clip"},
+                        "note": "No audio stream in asset '{}'; add a voice or video clip with audio".format(project_id)}
+        else:
+            try:
+                path = assets.resolve_project_media(project_id, asset_id=None,
+                                                    track_kinds=("voice", "video"), require_audio=True)
+            except ValueError as error:
+                return {"result": {"error": str(error)},
+                        "note": "No audio stream in asset '{}'; add a voice or video clip with audio".format(project_id)}
+            sources = [(project_id, path)]
 
     # A1778: the transcription runs as an asynchronous GPU job; the MCP call
     # never blocks on whisper. Model/device/compute_type come from engine.config.
@@ -276,8 +347,35 @@ def _transcribe_caption(args: Job) -> Job:
         from captions import burn as burn_module
         from project import store
 
-        words = whisper_module.transcribe(path, config)
-        words = burn_module.stabilize_word_durations(words)
+        if asset_id_given:
+            words = whisper_module.transcribe(sources[0][1], config)
+            words = burn_module.stabilize_word_durations(words)
+        else:
+            try:
+                _proj_for_clips = store.open_project(project_id)
+            except Exception:
+                _proj_for_clips = {}
+            _video_clips = [
+                clip for track in (_proj_for_clips.get("tracks", []) if isinstance(_proj_for_clips, dict) else [])
+                if str(track.get("kind", "")).lower() == "video"
+                for clip in track.get("clips", [])
+            ]
+            if not _video_clips:
+                # Fallback: single resolved source, today's behaviour.
+                words = whisper_module.transcribe(sources[0][1], config)
+                words = burn_module.stabilize_word_durations(words)
+                words_by_ref = {}
+            else:
+                words_by_ref = {}
+                seen_keys = set()
+                for ref, src_path in sources:
+                    key = str(ref)
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    raw = whisper_module.transcribe(src_path, config)
+                    words_by_ref[ref] = burn_module.stabilize_word_durations(raw)
+                words = _map_words_to_timeline(_video_clips, words_by_ref)
         # Transcripts live under the project dir; use the caller-supplied
         # project_dir (test fixtures) or resolve from the store otherwise.
         _pd = args.get("project_dir")
@@ -296,7 +394,8 @@ def _transcribe_caption(args: Job) -> Job:
                 asset_version = _versions[asset_id]
             clips = [
                 {"clip_id": clip.get("clip_id"), "src_in": clip.get("src_in"),
-                 "src_out": clip.get("src_out"), "asset_version": asset_version}
+                 "src_out": clip.get("src_out"), "asset_ref": clip.get("asset_ref"),
+                 "asset_version": _versions.get(clip.get("asset_ref"), _versions.get(asset_id, asset_version)) if isinstance(_versions, dict) else asset_version}
                 for track in _project.get("tracks", [])
                 if str(track.get("kind", "")).lower() == "video"
                 for clip in track.get("clips", [])
@@ -304,6 +403,10 @@ def _transcribe_caption(args: Job) -> Job:
             ]
         transcript = transcript_module.write_project_transcript(
             project_dir, asset_id, asset_version, words, clips)
+        try:
+            _pdims = _project_dimensions(_project if isinstance(_project, dict) else {})
+        except Exception:
+            _pdims = (1080, 1920)
         _transcripts_dir = project_dir / "transcripts"
         _transcripts_dir.mkdir(parents=True, exist_ok=True)
         whisper_module.export_srt(words, _transcripts_dir / "{}.srt".format(asset_id))
@@ -316,7 +419,7 @@ def _transcribe_caption(args: Job) -> Job:
         ass_dir = project_dir / "captions"
         ass_dir.mkdir(parents=True, exist_ok=True)
         ass_path = ass_dir / f"{asset_id}.ass"
-        burn_module.build_ass(words, style, output_path=ass_path)
+        burn_module.build_ass(words, style, output_path=ass_path, width=_pdims[0], height=_pdims[1])
 
         # Persist render settings on the project (best-effort: the job may run
         # before the project row exists in the store).

@@ -202,7 +202,7 @@ def build_ass(words: list[dict[str, Any]], style: dict[str, Any], width: int = 1
     opacity = float(backdrop.get("opacity", 0.60))
     # ASS alpha: fully opaque box is &H00; every step of 255 opacity.
     alpha = max(0, min(255, round((1.0 - opacity) * 255)))
-    margin_v = round(height * 0.28)
+    margin_v = round(height * 0.10) if width > height else round(height * 0.28)
 
     cues = group_cues(words, uppercase=bool(style.get("uppercase", True)))
     uppercase = bool(style.get("uppercase", True))
@@ -223,7 +223,7 @@ def build_ass(words: list[dict[str, Any]], style: dict[str, Any], width: int = 1
         "Style: Captions,{},{},{},&H00000000,{},{},0,0,0,0,100,100,0,0,3,{},0,2,"
         "60,60,{},1".format(
             font_name,
-            max(32, width // 18),
+            max(32, min(width, height) // 18),
             _ass_color(fill, "&H00FFFFFF"),
             _ass_color(outline_color),
             "&H{}{}".format(
@@ -344,7 +344,7 @@ def build_karaoke_ass(style: dict[str, Any], words: list[dict[str, Any]], width:
     highlight = style.get("highlight", PUBLIC_PLACEHOLDER_STYLE["highlight"])
     outline_color = style.get("outline_color", "#000000")
     outline_width = int(style.get("outline_width", 7))
-    margin_v = round(height * 0.20)
+    margin_v = round(height * 0.10) if width > height else round(height * 0.20)
 
     lines = [
         "[Script Info]",
@@ -362,7 +362,7 @@ def build_karaoke_ass(style: dict[str, Any], words: list[dict[str, Any]], width:
         "Style: Caption,{},{},{},{},{},&H64000000,0,0,0,0,100,100,0,0,3,{},0,2,"
         "60,60,{},1".format(
             font_name,
-            max(32, width // 18),
+            max(32, min(width, height) // 18),
             ass_colour(str(fill)),
             ass_colour(str(highlight)),
             ass_colour(str(outline_color)),
@@ -372,6 +372,7 @@ def build_karaoke_ass(style: dict[str, Any], words: list[dict[str, Any]], width:
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+        "; fontsdir: {}".format(font_path.parent),
     ]
 
     # Group consecutive words into cues; a gap over 0.6s opens a new cue.

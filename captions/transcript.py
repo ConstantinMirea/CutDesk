@@ -70,6 +70,12 @@ def build_transcript(asset_ref, asset_version, words, clips, lang="en"):
             "probability": float(word.get("probability", 1.0)),
             "sentence_id": current_sentence["id"],
         }
+        if word.get("src_start") is not None:
+            built["src_start"] = float(word["src_start"])
+        if word.get("src_end") is not None:
+            built["src_end"] = float(word["src_end"])
+        if word.get("src_asset_ref") is not None:
+            built["src_asset_ref"] = word["src_asset_ref"]
         if "speaker" in word:
             built["speaker"] = word["speaker"]
         built_words.append(built)
@@ -83,6 +89,7 @@ def build_transcript(asset_ref, asset_version, words, clips, lang="en"):
             "clip_id": clip["clip_id"],
             "src_in": float(clip["src_in"]),
             "src_out": float(clip["src_out"]),
+            "asset_ref": clip.get("asset_ref"),
             "asset_version": clip.get("asset_version"),
         }
         for clip in clips or []
@@ -148,26 +155,50 @@ def _find_word(transcript, word_id):
     return None
 
 
+def _clip_matches(word, clip):
+    """True when *clip* holds *word*: source-file match plus src range."""
+    ref = word.get("src_asset_ref")
+    if ref is not None and clip.get("asset_ref") is not None and str(clip.get("asset_ref")) != str(ref):
+        return False
+    src = word.get("src_start", word["start"])
+    return clip["src_in"] <= float(src) < clip["src_out"]
+
+
 def map_word_to_timeline(transcript, word_id, project):
     """Return ``{"start", "end"}`` timeline seconds for *word_id*.
 
-    The word's source seconds are mapped through the video-track clip whose
-    ``[src_in, src_out)`` holds the word start.
+    When the word carries source times (``src_start``/``src_end``) those are
+    mapped through the video-track clip whose ``[src_in, src_out)`` holds
+    the source start (divided by the clip ``speed`` when present); a word
+    already carrying timeline times with no source times is returned as-is
+    (single-file transcripts). Legacy words fall back to their ``start``/``end``
+    as source seconds.
     """
     word = _find_word(transcript, word_id)
     if word is None:
         raise ValueError("Unknown word id '{}'; pass a word id from the transcript (w-0001, w-0002, ...)".format(word_id))
+    if "src_start" not in word and "src_asset_ref" not in word:
+        # Already-timeline word with no source provenance: keep it as-is.
+        # (Words built from source seconds without src_* keys are the legacy
+        # single-file case handled below via the clip search.)
+        if not transcript.get("clips"):
+            return {"start": round(float(word["start"]), 3), "end": round(float(word["end"]), 3)}
     for clip in _video_clips(project):
-        if clip["src_in"] <= word["start"] < clip["src_out"]:
-            word_start = word["start"]
-            timeline_time = clip["tl_in"] + (word_start - clip["src_in"])
-            return {"start": round(timeline_time, 3), "end": round(timeline_time + (word["end"] - word_start), 3)}
+        if not _clip_matches(word, clip):
+            continue
+        speed = float(clip.get("speed") or 1.0) or 1.0
+        src_start = float(word.get("src_start", word["start"]))
+        src_end = float(word.get("src_end", word["end"]))
+        timeline_time = clip["tl_in"] + (src_start - clip["src_in"]) / speed
+        clip_end = clip["tl_in"] + (clip["src_out"] - clip["src_in"]) / speed
+        end_time = min(clip["tl_in"] + (src_end - clip["src_in"]) / speed, clip_end)
+        return {"start": round(timeline_time, 3), "end": round(end_time, 3)}
     raise ValueError("Word '{}' is outside every video clip; re-transcribe or fix the clip ranges".format(word_id))
 
 
 def _clip_for_word(project, word):
     for clip in _video_clips(project):
-        if clip["src_in"] <= word["start"] < clip["src_out"]:
+        if _clip_matches(word, clip):
             return clip
     return None
 
@@ -184,6 +215,11 @@ def check_transcript_fresh(project, transcript) -> None:
         if float(clip["src_in"]) != float(entry["src_in"]) or float(clip["src_out"]) != float(entry["src_out"]):
             raise TranscriptStaleError(
                 "transcript is stale: clip '{}' src_in/src_out changed since transcription; "
+                "re-transcribe (run transcribe_caption again)".format(entry["clip_id"]))
+        if entry.get("asset_ref") is not None and clip.get("asset_ref") is not None \
+                and str(entry["asset_ref"]) != str(clip["asset_ref"]):
+            raise TranscriptStaleError(
+                "transcript is stale: clip '{}' asset_ref changed since transcription; "
                 "re-transcribe (run transcribe_caption again)".format(entry["clip_id"]))
     asset_versions = project.get("asset_versions")
     if isinstance(asset_versions, dict):
@@ -256,6 +292,7 @@ def _apply_ripple_delete(project, op):
             if clip["clip_id"] != op["clip_id"]:
                 new_clips.append(clip)
                 continue
+            speed = float(clip.get("speed") or 1.0) or 1.0
             cut_in = max(op["start"], clip["tl_in"])
             cut_out = min(op["end"], clip["tl_out"])
             if cut_out <= cut_in:
@@ -268,23 +305,23 @@ def _apply_ripple_delete(project, op):
                 if clip["tl_in"] < cut_in:
                     head = dict(clip)
                     head["tl_out"] = cut_in
-                    head["src_out"] = head["src_in"] + (cut_in - clip["tl_in"])
+                    head["src_out"] = head["src_in"] + (cut_in - clip["tl_in"]) * speed
                     new_clips.append(head)
             elif cut_in <= clip["tl_in"]:
                 # Head-of-clip delete: only the tail survives, as <clip_id>-r1.
                 tail = dict(clip)
                 tail["clip_id"] = "{}-r1".format(clip["clip_id"])
-                tail["src_in"] = clip["src_in"] + (cut_out - clip["tl_in"])
+                tail["src_in"] = clip["src_in"] + (cut_out - clip["tl_in"]) * speed
                 tail["tl_in"] = cut_out
                 new_clips.append(tail)
             else:
                 head = dict(clip)
                 head["tl_out"] = cut_in
-                head["src_out"] = head["src_in"] + (cut_in - clip["tl_in"])
+                head["src_out"] = head["src_in"] + (cut_in - clip["tl_in"]) * speed
                 new_clips.append(head)
                 tail = dict(clip)
                 tail["clip_id"] = "{}-r1".format(clip["clip_id"])
-                tail["src_in"] = clip["src_in"] + (cut_out - clip["tl_in"])
+                tail["src_in"] = clip["src_in"] + (cut_out - clip["tl_in"]) * speed
                 tail["tl_in"] = cut_out
                 split_clip_fades(head, tail)
                 new_clips.append(tail)
@@ -297,11 +334,18 @@ def _apply_ripple_delete(project, op):
 
 
 def regenerate_captions(project, transcript, deleted_ids=None):
-    """Kept words with ``{"text", "start", "end"}`` on the edited timeline."""
+    """Kept words with ``{"text", "start", "end"}`` on the edited timeline.
+
+    Words already carrying timeline times (``src_start`` present) are kept
+    as-is; legacy source-seconds words are mapped through the clip.
+    """
     captions = []
     deleted = set(deleted_ids or ())
     for word in transcript.get("words", []):
         if word["id"] in deleted:
+            continue
+        if "src_start" in word:
+            captions.append({"text": word["text"], "start": float(word["start"]), "end": float(word["end"])})
             continue
         try:
             mapped = map_word_to_timeline(transcript, word["id"], project)
