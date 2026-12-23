@@ -691,11 +691,20 @@ def _stage_kenburns(ctx: dict[str, Any]) -> None:
                 kb_clip["width"] = probe["width"]
             if probe.get("height"):
                 kb_clip["height"] = probe["height"]
+        kb_clip["still"] = _is_still_clip(clip, ctx.get("assets") or {})
         fragment = kenburns_mod.ken_burns(
             kb_clip, spec["start_rect"], spec["end_rect"],
             spec.get("ease", "linear"),
             output_size=(preset.width, preset.height), fps=preset.fps,
         )
+        if kb_clip["still"]:
+            # A still input is looped for the whole clip duration by
+            # _stage_inputs, so feed zoompan only the first frame and let
+            # d=<frame count> generate the whole zoom; otherwise every
+            # looped frame would generate its own full d-frame zoom and
+            # the leg would last duration**2 (e.g. 60 looped frames x
+            # d=60 = 3600 frames for a 2 s still).
+            fragment = "select='eq(n\\,0)',setpts=PTS-STARTPTS," + fragment
         ctx.setdefault("kenburns_filters", {})[entry["index"]] = fragment
         if spec.get("parallax"):
             layers = kenburns_mod.parallax_2_5d(
@@ -1145,6 +1154,21 @@ def _stage_transitions(ctx: dict[str, Any]) -> None:
             _validate_transition(clip)
 
 
+def _leg_frame_count(entry: dict, preset) -> int:
+    """Frame count a picture leg should produce at the preset fps.
+
+    A kenburns leg's zoompan is keyed on ``on`` (its output-frame index),
+    so with d=1 a video input keeps one output frame per input frame.
+    Capping a leg to its timeline span here keeps zoompan's frame
+    counter from running past the clip (e.g. an input whose -ss/-t
+    overshoots) and makes the leg length deterministic for the join.
+    """
+    if entry.get("kind") == "gap":
+        span = float(entry.get("end", 0) or 0) - float(entry.get("start", 0) or 0)
+        return max(1, int(round(span * float(preset.fps))))
+    return max(1, int(round(float(_leg_duration(entry)) * float(preset.fps))))
+
+
 def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     """Assemble the final -filter_complex: fit, logo overlay, captions, duck, loudnorm.
 
@@ -1170,7 +1194,15 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     for position, entry in enumerate(video_inputs):
         fragment = ctx.get("kenburns_filters", {}).get(entry["index"])
         if fragment:
-            graph.append(f"[{entry['index']}:v]{fragment},{normalise}[v{position}]")
+            # With d=1 zoompan gives one picture per input picture, so bring a video to the preset rate first.
+            # Then number the pictures in the stream's own time base (TB) and stop at the leg's timeline span.
+            still = _is_still_clip(entry.get("clip") or {}, ctx.get("assets") or {})
+            pre = "" if still else f"fps={preset.fps:g},"
+            leg = (
+                f"[{entry['index']}:v]{pre}{fragment},setpts=N/({preset.fps:g}*TB),"
+                f"trim=end_frame={_leg_frame_count(entry, preset)},{normalise}[v{position}]"
+            )
+            graph.append(leg)
             video_labels.append(f"[v{position}]")
             continue
         fit = _fit_filter(fit_mode, preset.width, preset.height)
