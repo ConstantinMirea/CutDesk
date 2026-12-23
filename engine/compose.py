@@ -682,6 +682,7 @@ def _stage_kenburns(ctx: dict[str, Any]) -> None:
         if not spec or "start_rect" not in spec or "end_rect" not in spec:
             continue
         kb_clip = dict(clip)
+        kb_clip["still"] = _is_still_clip(clip, ctx.get("assets") or {})
         asset_entry = _asset_entry(clip, ctx.get("assets") or {})
         if asset_entry and isinstance(asset_entry.get("probe"), dict):
             kb_clip.setdefault("probe", asset_entry["probe"])
@@ -966,6 +967,12 @@ def _leg_duration(entry: dict) -> float:
     return duration
 
 
+def _leg_frame_count(entry: dict, fps) -> int:
+    """A2021: frame count of a kenburns leg after trim/setpts at preset fps."""
+    duration = _leg_duration(entry)
+    return max(1, int(round(duration * float(fps))))
+
+
 def _xfade_pair_fragments(fragments: list, left_label: str, right_label: str,
                           left_entry: dict, right_entry: dict, index: int,
                           ctx: dict[str, Any],
@@ -1170,7 +1177,23 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     for position, entry in enumerate(video_inputs):
         fragment = ctx.get("kenburns_filters", {}).get(entry["index"])
         if fragment:
-            graph.append(f"[{entry['index']}:v]{fragment},{normalise}[v{position}]")
+            # A2021: a kenburns leg must emit exactly its own frame count,
+            # renumbered from 0 at the preset fps. Stills keep only their
+            # first picture before zoompan (the -loop input repeats it);
+            # video legs with d=1 need only the cap + renumbering.
+            clip = entry.get("clip") or {}
+            if _is_still_clip(clip, ctx.get("assets") or {}):
+                graph.append(
+                    f"[{entry['index']}:v]select='eq(n,0)',setpts=PTS-STARTPTS,"
+                    f"{fragment},trim=end_frame={_leg_frame_count(entry, preset.fps)},"
+                    f"setpts=N/({preset.fps:g}*TB),fps={preset.fps:g},format=yuv420p[v{position}]"
+                )
+            else:
+                graph.append(
+                    f"[{entry['index']}:v]{fragment},"
+                    f"trim=end_frame={_leg_frame_count(entry, preset.fps)},"
+                    f"setpts=N/({preset.fps:g}*TB),fps={preset.fps:g},format=yuv420p[v{position}]"
+                )
             video_labels.append(f"[v{position}]")
             continue
         fit = _fit_filter(fit_mode, preset.width, preset.height)
