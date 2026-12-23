@@ -343,6 +343,63 @@ def resolve_project_media(
     )
 
 
+def resolve_project_media_all(project_id, work_dir=None):
+    """Return distinct heard source files for *project_id*.
+
+    Prefers voice-track clips; otherwise video clips whose registry probe
+    has audio. Deduplicated by asset ref / resolved path, first-seen order.
+    Each entry: ``{"asset_ref", "path"}``.
+    """
+    from project import store
+    index = _load_index(_index_path(work_dir))
+    project = store.open_project(project_id, work_dir)
+    tracks = project.get("tracks", [])
+    def _clips(kind):
+        return [clip for track in tracks if str(track.get("kind", "")).lower() == kind
+                for clip in track.get("clips", [])]
+    candidates = _clips("voice")
+    voice_heard = False
+    for clip in candidates:
+        ref = str(clip.get("asset_ref", ""))
+        if ref and (_is_hex64(ref) and _has_audio(index.get(ref, {})) or not _is_hex64(ref)):
+            voice_heard = True
+            break
+    if not voice_heard:
+        candidates = [clip for clip in _clips("video")
+                      if _is_hex64(str(clip.get("asset_ref", ""))) and _has_audio(index.get(str(clip.get("asset_ref", "")), {}))
+                      or (not _is_hex64(str(clip.get("asset_ref", ""))) and clip.get("asset_ref"))]
+    seen = set()
+    result = []
+    for clip in candidates:
+        ref = clip.get("asset_ref")
+        if not ref:
+            continue
+        if _is_hex64(str(ref)):
+            entry = index.get(str(ref))
+            if entry is None:
+                continue
+            try:
+                path = resolve_asset_path(str(ref), work_dir)
+            except ValueError:
+                continue
+        else:
+            candidate = os.path.realpath(os.path.expanduser(str(ref)))
+            if not os.path.isfile(candidate):
+                continue
+            path = candidate
+        key = str(ref).lower() if _is_hex64(str(ref)) else os.path.normcase(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append({"asset_ref": ref, "path": path})
+    if not result:
+        raise ValueError(
+            f"transcribe_caption: project '{project_id}' has no voice or video clip with audio; "
+            "add_clip on a voice or video track or pass asset_id"
+        )
+    return result
+
+
 # ---------------------------------------------------------------------------
 # A1754: URL ingest (import_asset from http/https URLs)
 # ---------------------------------------------------------------------------
