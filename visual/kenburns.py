@@ -78,6 +78,8 @@ def ken_burns(clip, start_rect, end_rect, ease="linear", output_size=(1080, 1920
     prescale = f"scale={pw}:{ph}:flags=lanczos"
     duration = float(clip.get("src_out", 0.0) or 0.0) - float(clip.get("src_in", 0.0) or 0.0)
     frames = max(1, int(round(duration * int(fps))))
+    is_still = bool(clip.get("still") or clip.get("is_image") or clip.get("image"))
+    d = frames if is_still else 1
     denominator = frames - 1 if frames > 1 else 1
     t = f"on/{denominator}"
     if ease == "linear":
@@ -101,7 +103,7 @@ def ken_burns(clip, start_rect, end_rect, ease="linear", output_size=(1080, 1920
     x = f"{sx:g}+({ex:g}-{sx:g})*{eased}"
     y = f"{sy:g}+({ey:g}-{sy:g})*{eased}"
     zoompan = (
-        f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={out_w}x{out_h}:fps={fps}"
+        f"zoompan=z='{z}':x='{x}':y='{y}':d={d}:s={out_w}x{out_h}:fps={fps}"
     )
     return f"{prescale},{zoompan}"
 

@@ -691,6 +691,7 @@ def _stage_kenburns(ctx: dict[str, Any]) -> None:
                 kb_clip["width"] = probe["width"]
             if probe.get("height"):
                 kb_clip["height"] = probe["height"]
+        kb_clip["still"] = _is_still_clip(clip, ctx.get("assets") or {})
         fragment = kenburns_mod.ken_burns(
             kb_clip, spec["start_rect"], spec["end_rect"],
             spec.get("ease", "linear"),
