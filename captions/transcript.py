@@ -17,6 +17,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from timeline.edits import split_clip_fades
+
 
 class TranscriptStaleError(ValueError):
     """The transcript snapshot no longer matches the project clips."""
@@ -284,6 +286,7 @@ def _apply_ripple_delete(project, op):
                 tail["clip_id"] = "{}-r1".format(clip["clip_id"])
                 tail["src_in"] = clip["src_in"] + (cut_out - clip["tl_in"])
                 tail["tl_in"] = cut_out
+                split_clip_fades(head, tail)
                 new_clips.append(tail)
         track["clips"] = new_clips
     for track in project.get("tracks", []):
