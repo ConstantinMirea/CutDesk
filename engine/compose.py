@@ -1038,73 +1038,47 @@ def _xfade_pair_fragments(fragments: list, left_label: str, right_label: str,
 def _acrossfade_fragments(pairs: list, boundaries: list[tuple[float, float]] | None = None) -> tuple[list, list, set]:
     """A1928: one acrossfade per video xfade boundary (audio pairing).
 
-    *pairs* is a list of (left_clip, right_clip, duration); each clip is the
-    clip dict itself. A1968: each leg carries the clip's envelope chain
-    (_entry_audio_chain: own audio filters, volume keyframes, fades anchored
-    on the clip's own clock) so a crossed boundary never drops the clips'
-    fades; the raw [N:a] labels never reach acrossfade directly.
-    Returns (fragments, labels, consumed_input_indices); an audio input feeding
-    more than one acrossfade is split with asplit first.
+    *pairs* is a list of (left, right, duration); each side carries ``input_index`` and ``clip``. Boundaries that share a
+    clip are chained: ((A x B) x C). A clip crossed on both sides used to be split and mixed in twice, louder than its
+    neighbours and at full volume while it should still fade in.
+    A1968: every leg is the clip's own audio chain (_entry_audio_chain: filters, volume keyframes, fades). It is padded or
+    cut to the clip's length on the timeline, so a short sound track cannot pull the rest of the chain forward.
+    Returns (fragments, labels, consumed_input_indices), one label per chain.
     """
-    usage: dict = {}
-    clips_by_index: dict = {}
-    for left, _right, _duration in pairs:
-        for clip in (left, _right):
-            index = int(clip["input_index"])
-            usage[index] = usage.get(index, 0) + 1
-            clips_by_index[index] = clip.get("clip") or {}
     fragments: list = []
-    next_use: dict = {}
-    for index, count in usage.items():
-        if count > 1:
-            split_labels = "".join("[acsp{}_{}]".format(index, use) for use in range(count))
-            # A1968: the envelope chain applies BEFORE the split, so every
-            # leg of a twice-crossed clip carries the fade/keyframes.
-            chain = _entry_audio_chain(clips_by_index[index])
-            prefix = (",".join(chain).replace("[env]", "") + ",") if chain else ""
-            fragments.append("[{}:a]{}asplit={}{}".format(index, prefix, count, split_labels))
-            next_use[index] = 0
+    consumed: set = set()
 
-    def _leg_label(clip, tag: str) -> str:
-        """A1968: one acrossfade leg - the clip's filtered audio chain."""
-        index = int(clip["input_index"])
-        chain = _entry_audio_chain(clip.get("clip") or {})
-        if usage.get(index, 0) > 1:
-            # One input feeds two boundaries: the asplit already split it.
-            # Checked before the empty-chain exit so every leg consumes
-            # its [acspN_k] label, even with no envelope chain.
-            return "[acsp{}_{}]".format(index, next_use.get(index, 0))
-        if not chain:
-            # No envelope at all: the raw input label, as before.
-            return "[{}:a]".format(index)
-        # The envelope chain is its OWN fragment feeding the acrossfade
-        # through a dedicated leg label (splicing it inline into the
-        # acrossfade fragment is not a valid filtergraph); the [env]
-        # output of the envelope fragments is dropped so the leg label
-        # feeds the acrossfade filter.
-        fragments.append('[{}:a]{}[{}]'.format(index, ','.join(chain).replace('[env]', ''), tag))
-        return '[{}]'.format(tag)
+    def _leg(side: dict) -> str:
+        clip, index = side.get("clip") or {}, int(side["input_index"])
+        length = float(clip.get("tl_out") or 0) - float(clip.get("tl_in") or 0)
+        if length <= 0:
+            length = _clip_audio_length(clip)
+        chain = ",".join(_entry_audio_chain(clip)).replace("[env]", "")
+        label = f"[acleg{index}]"
+        fragments.append(f"[{index}:a]{chain + ',' if chain else ''}apad=whole_dur={length:g},atrim=end={length:g}{label}")
+        consumed.add(index)
+        return label
 
     labels: list = []
-    for position, (left, right, duration) in enumerate(pairs):
-        left_label = _leg_label(left, "acrossL{}".format(position))
-        right_label = _leg_label(right, "acrossR{}".format(position))
-        for clip in (left, right):
-            index = int(clip["input_index"])
-            if usage.get(index, 0) > 1:
-                next_use[index] = next_use.get(index, 0) + 1
-        out_label = "[across{}]".format(len(labels))
-        delay_ms = max(0, int(round(_output_time(boundaries or [], float(left.get("clip", {}).get("tl_in") or 0)) * 1000)))
-        if delay_ms:
-            fragments.append(
-                "{}{}acrossfade=d={:g},adelay={}|{}[across{}]".format(
-                    left_label, right_label, duration, delay_ms, delay_ms, len(labels),
-                )
-            )
-        else:
-            fragments.append("{}{}acrossfade=d={:g}{}".format(left_label, right_label, duration, out_label))
+    position = 0
+    while position < len(pairs):
+        first = pairs[position][0]
+        joined = _leg(first)
+        delay_ms = max(0, int(round(_output_time(boundaries or [], float((first.get("clip") or {}).get("tl_in") or 0)) * 1000)))
+        out_label = f"[across{len(labels)}]"
+        while True:
+            _left, right, duration = pairs[position]
+            position += 1
+            more = position < len(pairs) and int(pairs[position][0]["input_index"]) == int(right["input_index"])
+            target = f"[acjoin{position}]" if more else out_label
+            delay = f",adelay={delay_ms}|{delay_ms}" if delay_ms and not more else ""
+            right_leg = _leg(right)
+            fragments.append(f"{joined}{right_leg}acrossfade=d={duration:g}{delay}{target}")
+            joined = target
+            if not more:
+                break
         labels.append(out_label)
-    return fragments, labels, set(usage)
+    return fragments, labels, consumed
 
 
 def _video_join_fragments(video_labels: list, video_inputs: list, ctx: dict[str, Any]) -> list:
@@ -1366,7 +1340,8 @@ def _delayed_labels(entries: list[dict], preset: Preset, prefix: str = "a",
 def _mix_labels(labels: list[str], out_label: str) -> str:
     """An amix fragment mixing *labels* (already-bracketed filter outputs)."""
     if len(labels) > 1:
-        return "".join(labels) + f"amix=inputs={len(labels)}:dropout_transition=0{out_label}"
+        # normalize=0: otherwise amix divides by the number of inputs still playing and the volume jumps when one ends.
+        return "".join(labels) + f"amix=inputs={len(labels)}:dropout_transition=0:normalize=0{out_label}"
     return f"{labels[0]}anull{out_label}"
 
 

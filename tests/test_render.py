@@ -28,6 +28,11 @@ def _real_module(name):
     finally:
         if previous is not None:
             sys.modules[name] = previous
+            # The import also bound the fresh copy to its package ("from jobqueue import jobs"): put that back too,
+            # or later test files patch one copy while the code uses the other.
+            parent, _, leaf = name.rpartition(".")
+            if parent in sys.modules:
+                setattr(sys.modules[parent], leaf, previous)
     return module
 
 
