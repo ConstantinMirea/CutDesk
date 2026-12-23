@@ -58,6 +58,16 @@ def _source_size(clip: dict, start_rect: dict, end_rect: dict) -> tuple[int, int
     return src_w, src_h
 
 
+def _shape_rect(rect, shape):
+    """The largest part of *rect* with width/height == *shape*, around the same centre."""
+    x, y, w, h = (float(rect[key]) for key in ("x", "y", "w", "h"))
+    if w / h > shape:
+        new_w, new_h = h * shape, h
+    else:
+        new_w, new_h = w, w / shape
+    return {"x": x + (w - new_w) / 2, "y": y + (h - new_h) / 2, "w": new_w, "h": new_h}
+
+
 def ken_burns(clip, start_rect, end_rect, ease="linear", output_size=(1080, 1920), fps=30) -> str:
     """Build a prescale + zoompan filter interpolating between two rects."""
     if ease not in ("linear", "in", "out", "in-out"):
@@ -73,9 +83,19 @@ def ken_burns(clip, start_rect, end_rect, ease="linear", output_size=(1080, 1920
             UserWarning,
             stacklevel=2,
         )
+    pad = ""
+    if abs(src_w * out_h - src_h * out_w) > max(out_w, out_h):
+        # zoompan always shows a part in the shape of its input, so another output shape came out stretched. Give the
+        # input the output's shape (the added border is never seen) and cut both rects to that shape, around their centre.
+        start, end = (_shape_rect(rect, out_w / out_h) for rect in (start, end))
+        full_w = max(src_w, round(src_h * out_w / out_h))
+        full_h = max(src_h, round(src_w * out_h / out_w))
+        full_w, full_h = full_w + full_w % 2, full_h + full_h % 2  # pad works on whole colour samples
+        pad = f"scale={src_w}:{src_h},pad={full_w}:{full_h}:0:0,"
+        src_w, src_h = full_w, full_h
     pw = max(2 * src_w, out_w)
     ph = max(2 * src_h, out_h)
-    prescale = f"scale={pw}:{ph}:flags=lanczos"
+    prescale = f"{pad}scale={pw}:{ph}:flags=lanczos"
     duration = float(clip.get("src_out", 0.0) or 0.0) - float(clip.get("src_in", 0.0) or 0.0)
     frames = max(1, int(round(duration * int(fps))))
     is_still = bool(clip.get("still") or clip.get("is_image") or clip.get("image"))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -159,6 +160,24 @@ def build_burn_filter_graph(style: dict[str, Any], width: int = 1080, height: in
     return ",".join(filters)
 
 
+def _font_family(path: Path) -> str:
+    """The family name inside a TrueType/OpenType file, or "" when it cannot be read."""
+    try:
+        data = path.read_bytes()
+        tables = struct.unpack_from(">H", data, 4)[0]
+        offset = next(struct.unpack_from(">L", data, 12 + 16 * i + 8)[0]
+                      for i in range(tables) if data[12 + 16 * i:16 + 16 * i] == b"name")
+        count, strings = struct.unpack_from(">HH", data, offset + 2)
+        for i in range(count):
+            platform, _enc, _lang, name_id, length, start = struct.unpack_from(">6H", data, offset + 6 + 12 * i)
+            if name_id == 1:
+                raw = data[offset + strings + start:offset + strings + start + length]
+                return raw.decode("utf-16-be" if platform in (0, 3) else "latin-1").strip()
+    except (OSError, struct.error, StopIteration, UnicodeDecodeError):
+        pass
+    return ""
+
+
 def build_ass(words: list[dict[str, Any]], style: dict[str, Any], width: int = 1080,
               height: int = 1920, output_path: str | Path | None = None) -> str:
     """Write a timed ASS subtitle script; every Dialogue line is transcript text.
@@ -166,13 +185,14 @@ def build_ass(words: list[dict[str, Any]], style: dict[str, Any], width: int = 1
     The caption block sits in the h*0.72 lower-middle safe zone (MarginV =
     round(height * 0.28)), clear of the bottom 20% UI zone. The brand font is
     resolved from ``style['font']`` and its folder is named in a ``fontsdir``
-    comment line; the font name is the font file stem.
+    comment line; the font name is the family inside the font file ("Anton", not "Anton-Regular": libass does not
+    find a font by its file name), or the file stem when the file cannot be read.
     """
     from captions.whisper import group_cues
 
     style = style or {}
     font_path = Path(str(style.get("font", PUBLIC_PLACEHOLDER_STYLE["font"])))
-    font_name = font_path.stem or PUBLIC_PLACEHOLDER_STYLE["font"].rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    font_name = _font_family(font_path) or font_path.stem or PUBLIC_PLACEHOLDER_STYLE["font"].rsplit("/", 1)[-1].rsplit(".", 1)[0]
     fill = style.get("fill", PUBLIC_PLACEHOLDER_STYLE["fill"])
     outline_color = style.get("outline_color", "#000000")
     outline_width = int(style.get("outline_width", 7))
@@ -319,7 +339,7 @@ def build_karaoke_ass(style: dict[str, Any], words: list[dict[str, Any]], width:
     mode = str(style.get("caption_mode", "karaoke"))
     uppercase = bool(style.get("uppercase", True))
     font_path = Path(str(style.get("font", PUBLIC_PLACEHOLDER_STYLE["font"])))
-    font_name = font_path.stem or PUBLIC_PLACEHOLDER_STYLE["font"].rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    font_name = _font_family(font_path) or font_path.stem or PUBLIC_PLACEHOLDER_STYLE["font"].rsplit("/", 1)[-1].rsplit(".", 1)[0]
     fill = style.get("fill", PUBLIC_PLACEHOLDER_STYLE["fill"])
     highlight = style.get("highlight", PUBLIC_PLACEHOLDER_STYLE["highlight"])
     outline_color = style.get("outline_color", "#000000")
