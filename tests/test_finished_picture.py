@@ -121,3 +121,34 @@ def test_captions_use_the_family_name_inside_the_font_file(tmp_path):
     font.write_bytes(struct.pack(">L4H", 0x10000, 1, 0, 0, 0) + b"name" + struct.pack(">3L", 0, 28, len(table)) + table)
     assert "Style: Captions,My Family," in build_ass(words, {"font": str(font)})
     assert "Style: Captions,Missing-Font," in build_ass(words, {"font": str(tmp_path / "Missing-Font.ttf")})
+
+
+def test_clips_joined_by_crossfades_stay_equally_loud(tmp_path, monkeypatch):
+    """Four tones, three crossfades. Every middle clip used to be mixed in twice: 9 dB between equally loud clips."""
+    monkeypatch.setattr(compose, "load_brand_manifest", lambda *a, **k: None)
+    monkeypatch.setattr(compose, "loudnorm_filter", lambda *a, **k: "anull")
+    tones, assets, clips = (300, 600, 1200, 2400), {}, []
+    for i, tone in enumerate(tones):
+        path = tmp_path / f"t{i}.mp4"
+        _ffmpeg("-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30:d=4", "-f", "lavfi", "-i", f"sine=f={tone}:d=4:r=48000",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-shortest", str(path))
+        assets[str(i)] = {"path": str(path), "probe": {"width": 320, "height": 180, "duration": 4.0, "fps": 30.0,
+                                                       "audio_codec": "aac", "audio_channels": 1}}
+        clips.append({"clip_id": f"c{i}", "asset_ref": str(i), "src_in": 0.0, "src_out": 4.0, "tl_in": 4.0 * i, "tl_out": 4.0 * i + 4,
+                      **({"transition": {"type": "crossfade", "duration": 1.0}} if i else {})})
+    project = _project()
+    project["tracks"][0]["clips"] = clips
+    argv = _plan(project, assets)
+    argv[-1] = str(tmp_path / "out.mp4")
+    subprocess.run(argv, check=True, capture_output=True, timeout=120)
+
+    def loud(at, tone):
+        text = subprocess.run(["ffmpeg", "-ss", str(at), "-t", "0.08", "-i", argv[-1], "-af",
+                               f"bandpass=f={tone}:width_type=h:w=60,volumedetect", "-f", "null", "-"],
+                              capture_output=True, text=True, timeout=60).stderr
+        return float(text.split("max_volume:")[1].split("dB")[0])
+
+    alone = [loud(at, tone) for at, tone in zip((1.5, 4.5, 7.5, 11.0), tones)]
+    assert max(alone) - min(alone) <= 1.0, alone
+    assert loud(3.05, tones[1]) < alone[1] - 8  # the second clip starts softly
+    assert loud(6.9, tones[1]) < alone[1] - 8  # and has nearly gone at the end of its own crossfade
