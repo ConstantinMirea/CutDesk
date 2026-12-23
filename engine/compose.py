@@ -487,13 +487,127 @@ def _stage_logo(ctx: dict[str, Any]) -> None:
     ctx["logo_geometry"] = (geometry, opacity)
 
 
+def _ass_time_to_seconds(text: str) -> float | None:
+    """Parse an ASS ``H:MM:SS.cc`` time to seconds (None when malformed)."""
+    parts = str(text).strip().split(":")
+    if len(parts) != 3:
+        return None
+    try:
+        hours = int(parts[0])
+        minutes = int(parts[1])
+        seconds = float(parts[2])
+    except ValueError:
+        return None
+    return hours * 3600.0 + minutes * 60.0 + seconds
+
+
+def _format_ass_time(seconds: float) -> str:
+    """Format seconds as an ASS ``H:MM:SS.cc`` time, clamped at zero."""
+    total_centiseconds = int(round(max(0.0, float(seconds)) * 100.0))
+    hours, remainder = divmod(total_centiseconds, 360000)
+    minutes, remainder = divmod(remainder, 6000)
+    secs, centiseconds = divmod(remainder, 100)
+    return "{}:{:02d}:{:02d}.{:02d}".format(hours, minutes, secs, centiseconds)
+
+
+def _caption_shift_boundaries(ctx: dict[str, Any]) -> list[tuple[float, float]]:
+    """(boundary time, cumulative xfade duration) per video xfade boundary.
+
+    A2014: every xfade shortens the joined picture by its duration, so a
+    caption at timeline time ``t`` must move earlier by the cumulative
+    duration of every transition whose joined boundary (the right clip's
+    timeline start) is at or before ``t``. Only transitions on a clip that
+    actually joins a preceding video leg count - the first leg's transition
+    joins nothing, and ``_transition_of`` already rejects cuts and
+    non-positive durations. Gaps carry no transition dict.
+    """
+    boundaries: list[tuple[float, float]] = []
+    cumulative = 0.0
+    for position, entry in enumerate(ctx.get("video_inputs") or []):
+        if position == 0:
+            continue
+        transition = _transition_of(entry)
+        if transition is None:
+            continue
+        duration = float(transition.get("duration", 0.0) or 0.0)
+        if duration <= 0:
+            continue
+        cumulative += duration
+        clip = entry.get("clip") or {}
+        boundary = float(entry.get("start", clip.get("tl_in", 0)) or 0)
+        boundaries.append((boundary, cumulative))
+    return boundaries
+
+
+def _shift_for_time(boundaries: list[tuple[float, float]], when: float) -> float:
+    shift = 0.0
+    for boundary, cumulative in boundaries:
+        if boundary <= when:
+            shift = cumulative
+    return shift
+
+
+_DIALOGUE_RE = re.compile(r"^(Dialogue:\s*[^,]*,)\s*([^,]+),([^,]+)(,.*)$")
+
+
+def _shift_ass_script(text: str, boundaries: list[tuple[float, float]]) -> str:
+    """Shift every Dialogue start/end earlier by the xfade shift for its time."""
+    shifted_lines: list[str] = []
+    for line in text.splitlines():
+        match = _DIALOGUE_RE.match(line)
+        if match is None:
+            shifted_lines.append(line)
+            continue
+        start = _ass_time_to_seconds(match.group(2))
+        end = _ass_time_to_seconds(match.group(3))
+        if start is None or end is None:
+            shifted_lines.append(line)
+            continue
+        new_start = start - _shift_for_time(boundaries, start)
+        new_end = max(new_start, end - _shift_for_time(boundaries, end))
+        shifted_lines.append("{}{},{}{}".format(
+            match.group(1), _format_ass_time(new_start),
+            _format_ass_time(new_end), match.group(4),
+        ))
+    return "\n".join(shifted_lines) + ("\n" if text.endswith("\n") else "")
+
+
+def _shifted_caption_path(ctx: dict[str, Any], caption_path: str) -> str:
+    """A shifted copy of the caption file, or the original path unchanged.
+
+    No xfade boundaries (or a script whose dialogues all precede the first
+    boundary, or an unreadable/unwritable file) leaves the original path in
+    place, so no-transition projects burn exactly as before.
+    """
+    boundaries = _caption_shift_boundaries(ctx)
+    if not boundaries:
+        return str(caption_path)
+    try:
+        source = Path(caption_path)
+        text = source.read_text(encoding="utf-8")
+    except OSError:
+        return str(caption_path)
+    shifted = _shift_ass_script(text, boundaries)
+    if shifted == text:
+        return str(caption_path)
+    try:
+        project = ctx.get("project") or {}
+        work_dir = Path(project.get("work_dir") or engine_config.work_dir()) / "captions"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        destination = work_dir / (source.stem + "-shifted.ass")
+        destination.write_text(shifted, encoding="utf-8")
+    except OSError:
+        return str(caption_path)
+    return str(destination)
+
+
 def _stage_captions(ctx: dict[str, Any]) -> None:
     """Burn ASS captions with the ass filter and the caption path escaped."""
     project: dict = ctx["project"]
     render_settings = project.get("render_settings") or {}
     caption_path = render_settings.get("caption_path") or render_settings.get("ass_path")
     if caption_path:
-        ctx["caption_filter"] = f"ass={quote_filter_path(str(caption_path))}"
+        ctx["caption_filter"] = f"ass={quote_filter_path(str(_shifted_caption_path(ctx, str(caption_path))))}"
 
 
 def _stage_text(ctx: dict[str, Any]) -> None:
