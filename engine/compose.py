@@ -851,7 +851,7 @@ def _xfade_pair_fragments(fragments: list, left_label: str, right_label: str,
     (crossfade), fadeblack (dip), slideleft followed by gblur (whip), or the
     supplied custom expr string. Returns the output label.
     """
-    del ctx
+    preset = ctx["preset"]
     transition = _transition_of(right_entry) or {}
     kind = transition.get("type")
     duration = float(transition.get("duration", 0.0) or 0.0)
@@ -864,8 +864,10 @@ def _xfade_pair_fragments(fragments: list, left_label: str, right_label: str,
     else:
         transition_name = _XFADE_TRANSITION_NAMES.get(str(kind), "fade")
     out_label = "[xfade_out{}]".format(index)
-    fragments.append("{}{}xfade=transition={}:duration={:g}:offset={:g}{}".format(
-        left_label, right_label, transition_name, duration, offset, out_label,
+    fragments.append("{}settb=AVTB,fps={:g}[xfl{}]".format(left_label, preset.fps, index))
+    fragments.append("{}settb=AVTB,fps={:g}[xfr{}]".format(right_label, preset.fps, index))
+    fragments.append("[xfl{}][xfr{}]xfade=transition={}:duration={:g}:offset={:g}{}".format(
+        index, index, transition_name, duration, offset, out_label,
     ))
     if kind == "whip":
         blurred = "[xfade_whip{}]".format(index)
@@ -931,7 +933,12 @@ def _acrossfade_fragments(pairs: list) -> tuple[list, list, set]:
             if usage.get(index, 0) > 1:
                 next_use[index] = next_use.get(index, 0) + 1
         out_label = "[across{}]".format(len(labels))
-        fragments.append("{}{}acrossfade=d={:g}{}".format(left_label, right_label, duration, out_label))
+        left_clip = left.get("clip") or {}
+        delay_ms = max(0, int(round(float(left_clip.get("tl_in") or 0) * 1000)))
+        delay = ",adelay={}|{}".format(delay_ms, delay_ms) if delay_ms > 0 else ""
+        fragments.append("{}{}acrossfade=d={:g}{}{}".format(
+            left_label, right_label, duration, delay, out_label,
+        ))
         labels.append(out_label)
     return fragments, labels, set(usage)
 
@@ -1148,10 +1155,14 @@ def _delayed_labels(entries: list[dict], preset: Preset, prefix: str = "a") -> t
     fragments: list[str] = []
     labels: list[str] = []
     for position, entry in enumerate(entries):
-        at_ms = max(0, int(round(float(entry.get("at", 0) or 0) * 1000)))
+        at = float(entry.get("at", 0) or 0)
+        clip = entry.get("clip") or {}
+        transition = _transition_of(entry)
+        if transition is not None:
+            at += float(transition.get("duration", 0.0) or 0.0)
+        at_ms = max(0, int(round(at * 1000)))
         delay = "|".join([str(at_ms)] * 2)
         label = f"[{prefix}{position}]"
-        clip = entry.get("clip") or {}
         own = audio_filters(clip)
         filters = _entry_audio_chain(clip)
         # A1932/A1968: envelope filters sit between the clip's own audio
