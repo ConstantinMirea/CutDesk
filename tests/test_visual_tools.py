@@ -68,7 +68,9 @@ def test_ken_burns_tool_saves_settings(tmp_path, monkeypatch):
     start = {"x": 0, "y": 0, "w": 1000, "h": 1000}
     end = {"x": 100, "y": 100, "w": 500, "h": 500}
     _call("ken_burns", {"project_id": "p", "clip_id": "c1", "start_rect": start, "end_rect": end, "ease": "in"})
-    saved = store.open_project("p")["render_settings"]["ken_burns"]
+    project = store.open_project("p")
+    assert "ken_burns" not in (project.get("render_settings") or {})
+    saved = project["tracks"][0]["clips"][0]["ken_burns"]
     assert saved == {"clip_id": "c1", "asset_ref": "a1", "start_rect": start, "end_rect": end, "ease": "in"}
 
 
@@ -112,13 +114,48 @@ def test_kenburns_compose_stage(tmp_path, monkeypatch):
         "project": store.open_project("p"),
         "preset": types.SimpleNamespace(width=1080, height=1920, fps=30),
         "video_inputs": [{"kind": "clip", "index": 0, "clip": {
-            "clip_id": "c1", "asset_ref": "a1", "still": True,
-            "width": 1000, "height": 1000, "src_in": 0.0, "src_out": 4.0,
+            **store.open_project("p")["tracks"][0]["clips"][0],
+            "still": True, "width": 1000, "height": 1000, "src_in": 0.0, "src_out": 4.0,
         }}],
         "assets": {},
     }
     _stage("kenburns")["apply"](ctx)
     assert "zoompan=" in ctx["kenburns_filters"][0]
+
+
+def test_a_zoom_touches_only_its_own_clip():
+    """One project setting used to zoom every clip with the rectangles of one."""
+    rects = {"start_rect": {"x": 0, "y": 0, "w": 1000, "h": 1000}, "end_rect": {"x": 0, "y": 0, "w": 500, "h": 500}}
+
+    def zoomed(settings, first=None):
+        clips = [{"clip_id": cid, "asset_ref": "a1", "still": True, "width": 1000, "height": 1000, "src_in": 0.0, "src_out": 4.0}
+                 for cid in ("c1", "c2")]
+        clips[0].update(first or {})
+        ctx = {"project": {"render_settings": settings}, "preset": types.SimpleNamespace(width=1080, height=1920, fps=30),
+               "video_inputs": [{"kind": "clip", "index": i, "clip": c} for i, c in enumerate(clips)], "assets": {}}
+        _stage("kenburns")["apply"](ctx)
+        return sorted(ctx.get("kenburns_filters") or {})
+
+    assert zoomed({}, {"ken_burns": rects}) == [0]
+    assert zoomed({"ken_burns": {"clip_id": "c2", **rects}}) == [1]  # a project saved before this change
+    assert zoomed({}) == []
+
+
+def test_two_zooms_survive_later_edits(tmp_path, monkeypatch):
+    monkeypatch.setenv("CUTDESK_WORK_DIR", str(tmp_path))
+    monkeypatch.setattr(store, "DEFAULT_WORK_DIR", str(tmp_path))
+    _call("create_project", {"name": "zooms", "preset": "youtube"})
+    ids = [_call("add_clip", {"project_id": "zooms", "track": "V1", "asset_id": "media/a.mp4", "in": 0.0, "out": 4.0, "at": at})
+           ["result"]["clip_id"] for at in (0.0, 4.0, 8.0)]
+    full, half = {"x": 0, "y": 0, "w": 1920, "h": 1080}, {"x": 480, "y": 270, "w": 960, "h": 540}
+    _call("ken_burns", {"project_id": "zooms", "clip_id": ids[0], "start_rect": full, "end_rect": half})
+    _call("ken_burns", {"project_id": "zooms", "clip_id": ids[1], "start_rect": half, "end_rect": full})
+    _call("add_transition", {"project_id": "zooms", "clip_a": ids[1], "clip_b": ids[2], "type": "crossfade", "duration": 0.5})
+    _call("set_fade", {"project_id": "zooms", "clip_id": ids[0], "fade_in_s": 0.5})
+    clips = {c["clip_id"]: c for track in store.open_project("zooms")["tracks"] for c in track["clips"]}
+    assert clips[ids[0]]["ken_burns"]["end_rect"] == half
+    assert clips[ids[1]]["ken_burns"]["end_rect"] == full
+    assert "ken_burns" not in clips[ids[2]]
 
 
 def test_cleanup_compose_stage(tmp_path, monkeypatch):
@@ -161,12 +198,13 @@ def test_ken_burns_unknown_clip_id(tmp_path, monkeypatch):
         _call("ken_burns", {"project_id": "p", "clip_id": "nope", "start_rect": {}, "end_rect": {}})
 
 
-def test_ken_burns_non_still_clip(tmp_path, monkeypatch):
+def test_ken_burns_accepts_a_video_clip(tmp_path, monkeypatch):
     clip = _still_clip()
     clip["still"] = False
     _make_project(tmp_path, monkeypatch, clips=[clip])
-    with pytest.raises(ValueError, match="^clip 'c1' is not a still clip$"):
-        _call("ken_burns", {"project_id": "p", "clip_id": "c1", "start_rect": {}, "end_rect": {}})
+    rect = {"x": 0, "y": 0, "w": 100, "h": 100}
+    _call("ken_burns", {"project_id": "p", "clip_id": "c1", "start_rect": rect, "end_rect": rect})
+    assert store.open_project("p")["tracks"][0]["clips"][0]["ken_burns"]["clip_id"] == "c1"
 
 
 def test_cleanup_empty_args(tmp_path, monkeypatch):
