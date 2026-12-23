@@ -189,10 +189,12 @@ def _ken_burns(args: Job) -> Job:
             break
     if clip is None:
         raise ValueError("unknown clip_id: " + clip_id)
-    if clip.get("still") is not True:
-        raise ValueError("clip '" + clip_id + "' is not a still clip")
     settings = {"clip_id": clip_id, "asset_ref": clip.get("asset_ref", ""), "start_rect": dict(start_rect), "end_rect": dict(end_rect), "ease": ease}
-    project.setdefault("render_settings", {})["ken_burns"] = settings
+    # The zoom belongs to its clip: one project setting zoomed every clip with this clip's rectangles.
+    clip["ken_burns"] = settings
+    old = (project.get("render_settings") or {}).get("ken_burns")
+    if isinstance(old, dict) and old.get("clip_id") == clip_id:
+        del project["render_settings"]["ken_burns"]
     store.save_project(project)
     return {"result": {"project_id": project_id, "ken_burns": settings}, "note": "Ken Burns set for clip '{}' in project '{}' with ease {}.".format(clip_id, project_id, ease)}
 
@@ -364,7 +366,7 @@ def register(registry) -> None:
     )
     registry.add(
         "ken_burns",
-        "Set a Ken Burns pan/zoom on a still clip in a project.",
+        "Set a Ken Burns pan/zoom on one picture clip (a still or a video) in a project.",
         _schema(
             {
                 "project_id": {"type": "string"},

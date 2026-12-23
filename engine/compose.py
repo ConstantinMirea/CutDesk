@@ -664,8 +664,8 @@ def _stage_loudnorm(ctx: dict[str, Any]) -> None:
 def _stage_kenburns(ctx: dict[str, Any]) -> None:
     """A1934: build Ken Burns / 2.5D filters for picture clips when set."""
     project = ctx.get("project") or {}
-    settings = (project.get("render_settings") or {}).get("ken_burns")
-    if not settings:
+    settings = (project.get("render_settings") or {}).get("ken_burns") or {}
+    if not settings and not any((entry.get("clip") or {}).get("ken_burns") for entry in ctx.get("video_inputs") or []):
         return
     preset = ctx["preset"]
     import visual.kenburns as kenburns_mod
@@ -677,7 +677,9 @@ def _stage_kenburns(ctx: dict[str, Any]) -> None:
         spec = clip.get("ken_burns")
         if not spec and isinstance(settings, dict):
             spec = settings.get(clip.get("asset_ref"))
-        if not spec and isinstance(settings, dict) and "start_rect" in settings:
+        # A project saved with one zoom names its clip: it is for that clip only.
+        if (not spec and isinstance(settings, dict) and "start_rect" in settings
+                and settings.get("clip_id") in (None, "", clip.get("clip_id"))):
             spec = settings
         if not spec or "start_rect" not in spec or "end_rect" not in spec:
             continue
