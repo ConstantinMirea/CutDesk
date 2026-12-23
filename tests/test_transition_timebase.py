@@ -236,3 +236,124 @@ def test_crossfade_from_still_to_clip_renders_and_has_expected_length(tmp_path, 
     ])
     output = _render(tmp_path, project, assets, name="still.mp4")
     assert _duration_of(output) == pytest.approx(2.0, abs=0.2)
+
+
+# --- A2020: cumulative crossfade drift --------------------------------------
+
+
+def _color_source(tmp_path, name, duration, color, freq=None):
+    """A 320x180@25 colour clip with stereo 48 kHz audio.
+
+    Silent legs use ``anullsrc=channel_layout=stereo:sample_rate=48000``;
+    the tone leg uses ``sine=frequency={freq}:sample_rate=48000`` with
+    output option ``-ac 2`` (``sine`` has no ``channel_layout`` option).
+    """
+    audio = (
+        f"sine=frequency={freq}:sample_rate=48000"
+        if freq is not None
+        else "anullsrc=channel_layout=stereo:sample_rate=48000"
+    )
+    command = [
+        "ffmpeg", "-hide_banner", "-y",
+        "-f", "lavfi", "-i", f"color=c={color}:size=320x180:rate=25",
+        "-f", "lavfi", "-i", audio,
+        "-t", f"{duration:g}",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-shortest",
+    ]
+    if freq is not None:
+        command += ["-ac", "2"]
+    return _lavfi(tmp_path, name, command)
+
+
+def _stream_durations(path):
+    result = subprocess.run(
+        ["ffprobe", "-hide_banner", "-v", "error", "-show_entries",
+         "stream=codec_type,duration", "-of", "default=noprint_wrappers=1",
+         str(path)],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    durations = {}
+    codec_type = None
+    for line in result.stdout.splitlines():
+        key, _, value = line.partition("=")
+        if key == "codec_type":
+            codec_type = value.strip()
+        elif key == "duration" and codec_type:
+            durations[codec_type] = float(value)
+    return durations
+
+
+def _scene_change_times(path):
+    result = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-i", str(path),
+         "-vf", "select='gt(scene,0.3)',showinfo", "-f", "null", "-"],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stderr[-800:]
+    return [float(value) for value in
+            re.findall(r"pts_time:(\d+\.\d+)", result.stderr)]
+
+
+def _first_sound_time(path):
+    result = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-i", str(path),
+         "-af", "silencedetect=noise=-35dB:d=0.2", "-f", "null", "-"],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stderr[-800:]
+    match = re.search(r"silence_end: (\d+\.\d+)", result.stderr)
+    assert match is not None, result.stderr[-800:]
+    return float(match.group(1))
+
+
+def test_two_crossfades_then_cut_audio_video_sync(tmp_path, isolated_config):
+    """Two 0.5 s crossfades then a plain-cut 880 Hz clip stay in sync.
+
+    Four 1.5 s clips render 5.0 s of picture; the fourth clip starts at
+    timeline 4.5, so after both xfade shifts its picture (scene change)
+    and its sound both land at output 3.5 s.
+    """
+    first = _color_source(tmp_path, "c1.mp4", 1.5, "red")
+    second = _color_source(tmp_path, "c2.mp4", 1.5, "green")
+    third = _color_source(tmp_path, "c3.mp4", 1.5, "blue")
+    fourth = _color_source(tmp_path, "c4.mp4", 1.5, "yellow", freq=880)
+    assets = {"a1": _video_asset(first, 1.5), "a2": _video_asset(second, 1.5),
+              "a3": _video_asset(third, 1.5), "a4": _video_asset(fourth, 1.5)}
+    project = _project([
+        _clip("c1", "a1", 0.0, 1.5, 0.0),
+        _clip("c2", "a2", 0.0, 1.5, 1.5,
+              transition={"type": "crossfade", "duration": 0.5}),
+        _clip("c3", "a3", 0.0, 1.5, 3.0,
+              transition={"type": "crossfade", "duration": 0.5}),
+        _clip("c4", "a4", 0.0, 1.5, 4.5),
+    ])
+    output = _render(tmp_path, project, assets)
+    durations = _stream_durations(output)
+    assert durations["video"] == pytest.approx(5.0, abs=0.15)
+    assert abs(durations["video"] - durations["audio"]) <= 0.1
+    picture_start = _scene_change_times(output)[-1]
+    sound_start = _first_sound_time(output)
+    assert picture_start == pytest.approx(3.5, abs=0.15)
+    assert sound_start == pytest.approx(3.5, abs=0.1)
+    assert abs(sound_start - picture_start) <= 0.1
+
+
+def test_no_transition_plan_filtergraph_unchanged(tmp_path):
+    assets = {
+        "a{}".format(i + 1): _fake_asset(tmp_path / "clip{}.mp4".format(i + 1))
+        for i in range(4)
+    }
+    clips = [
+        _plan_clip("c{}".format(i + 1), "a{}".format(i + 1),
+                   0.0, 1.5, 1.5 * i, 1.5 * (i + 1))
+        for i in range(4)
+    ]
+    graph = _graph_for(clips, assets)
+    assert "xfade=" not in graph
+    assert "acrossfade" not in graph
+    pairs = [(int(a), int(b)) for a, b in
+             re.findall(r"adelay=(\d+)\|(\d+)", graph)]
+    assert pairs == [(0, 0), (1500, 1500), (3000, 3000), (4500, 4500)]
+
