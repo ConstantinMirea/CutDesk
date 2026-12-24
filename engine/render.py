@@ -632,7 +632,7 @@ def _cpu_fallback_allowed() -> bool:
 def _is_gpu_codec(codec: str) -> bool:
     """True for GPU encoders that must run inside a GpuLease (suffix-based)."""
     lowered = str(codec).lower()
-    return lowered.endswith(("_nvenc", "_amf", "_qsv"))
+    return lowered.endswith(("_nvenc", "_amf", "_qsv", "_videotoolbox"))
 
 
 def _lease_cancel_check() -> bool:
