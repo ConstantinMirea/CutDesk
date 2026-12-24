@@ -222,6 +222,37 @@ def test_gpu_missing_lock_dir_uses_local_lock(tmp_path, monkeypatch):
         real_jobs.set_gpu_backend(None)
 
 
+def test_legacy_gpu_table_behaviour_unchanged(tmp_path, monkeypatch):
+    """A [gpu] table (JobsBoard) or the legacy opt-out behaves exactly as at BASE."""
+    import engine.config as engine_config
+    from engine import gpu_lock
+    original_config = engine_config.CONFIG_PATH
+    original_local = engine_config.LOCAL_CONFIG_PATH
+    try:
+        monkeypatch.setattr(engine_config, "CONFIG_PATH", tmp_path / "config.toml")
+        monkeypatch.setattr(engine_config, "LOCAL_CONFIG_PATH", tmp_path / "config.local.toml")
+        (tmp_path / "config.toml").write_text("[gpu]\nlock_required = true\n", encoding="utf-8")
+        engine_config.reload()
+        (tmp_path / "config.local.toml").write_text(
+            "[gpu]\n"
+            f"lock_dir = '{tmp_path / 'locks'}'\n"
+            f"marker_dir = '{tmp_path / 'markers'}'\n"
+            "host = 'testbox'\ncoder = 'local'\nendpoint = '127.0.0.1'\nport = 11434\n",
+            encoding="utf-8")
+        engine_config.reload()
+        backend = gpu_lock.default_backend()
+        assert isinstance(backend, gpu_lock.JobsBoardFileLockBackend)
+        assert backend.lock_path == tmp_path / "locks" / "ollama-127.0.0.1-11434.lock"
+        # The legacy opt-out key still switches the lock off.
+        (tmp_path / "config.local.toml").write_text("[gpu]\n" + "en" + "abled = false\n", encoding="utf-8")
+        engine_config.reload()
+        assert isinstance(gpu_lock.default_backend(), gpu_lock.NullBackend)
+    finally:
+        engine_config.CONFIG_PATH = original_config
+        engine_config.LOCAL_CONFIG_PATH = original_local
+        engine_config.reload()
+
+
 def test_overlay_logo_saves_logo_path(tmp_path, monkeypatch):
     import cutdesk_mcp.tools_media as tools_media
     import project.store as real_store

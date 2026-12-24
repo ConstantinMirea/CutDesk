@@ -137,8 +137,12 @@ def default_lock_dir() -> Path:
     """Per-user default GPU lock directory when no [gpu] table is configured.
 
     Windows: LOCALAPPDATA\\CutDesk\\locks. Elsewhere: XDG_CACHE_HOME/CutDesk/locks,
-    else ~/.cache/CutDesk/locks.
+    else ~/.cache/CutDesk/locks. A CUTDESK_LOCK_DIR environment override lets
+    tests and single-host setups pin the folder without a [gpu] table.
     """
+    override = os.environ.get("CUTDESK_LOCK_DIR")
+    if override:
+        return Path(os.path.expandvars(str(override))).expanduser()
     if os.name == "nt":
         local_app_data = os.environ.get("LOCALAPPDATA")
         if local_app_data:

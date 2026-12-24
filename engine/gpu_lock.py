@@ -402,14 +402,12 @@ def _pid_alive(pid: int) -> bool:
                 kernel32.CloseHandle(handle)
         except Exception:
             return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+    # POSIX: never signal the process. On Linux /proc/<pid> exists exactly
+    # while the process lives; where /proc is unavailable (e.g. macOS) there
+    # is no non-signalling stdlib probe, so assume a recorded PID may live
+    # rather than risk taking over a live holder's lock.
+    if Path("/proc").is_dir():
+        return Path(f"/proc/{pid}").exists()
     return True
 
 
