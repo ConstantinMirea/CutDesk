@@ -251,7 +251,9 @@ def test_default_backend_reads_only_config_local_toml(tmp_path, monkeypatch):
 
 
 def _local_backend(tmp_path, job_id="J1", **kw):
-    return gpu_lock.LocalFileLockBackend(lock_dir=tmp_path / "locks", job_id=job_id, poll_seconds=0.01, max_poll_seconds=0.02, hostname=socket.gethostname(), **kw)
+    params = dict(poll_seconds=0.01, max_poll_seconds=0.02, hostname=socket.gethostname())
+    params.update(kw)
+    return gpu_lock.LocalFileLockBackend(lock_dir=tmp_path / "locks", job_id=job_id, **params)
 
 
 _HOLDER = textwrap.dedent('''
@@ -411,5 +413,58 @@ def test_processor_encoder_takes_no_lock_and_gpu_suffixes(tmp_path):
     job_id = jobs.submit(lambda: {"ok": True}, needs_gpu=False)
     job = _wait(job_id, "done")
     assert job.output.get("ok") is True and not backend.lock_path.exists()
+
+
+def test_local_backend_timeout_real_child_holder(tmp_path):
+    script = tmp_path / "holder.py"; script.write_text(_HOLDER, encoding="utf-8")
+    ready = tmp_path / "ready.txt"
+    child = subprocess.Popen([sys.executable, str(script), str(ROOT), str(tmp_path / "locks"), str(ready), "30"])
+    try:
+        assert _wait_file(ready, "held")
+        backend = _local_backend(tmp_path)
+        before = backend.lock_path.read_bytes()
+        holder_pid = gpu_lock._parse_lock_fields(before.decode("utf-8"))["PID"]
+        started = time.monotonic()
+        with pytest.raises(TimeoutError) as exc_info:
+            backend.acquire(timeout=2)
+        elapsed = time.monotonic() - started
+        assert elapsed >= 2 and elapsed < 3
+        assert str(backend.lock_path) in str(exc_info.value)
+        assert f"PID={holder_pid}" in str(exc_info.value)
+        assert backend.lock_path.read_bytes() == before
+    finally:
+        child.terminate()
+        try:
+            child.wait(timeout=5)
+        except Exception:
+            child.kill(); child.wait(timeout=5)
+
+
+def test_local_backend_acquire_succeeds_when_holder_releases_before_limit(tmp_path):
+    script = tmp_path / "holder.py"; script.write_text(_HOLDER, encoding="utf-8")
+    ready = tmp_path / "ready.txt"
+    child = subprocess.Popen([sys.executable, str(script), str(ROOT), str(tmp_path / "locks"), str(ready), "0.3"])
+    try:
+        assert _wait_file(ready, "held")
+        backend = _local_backend(tmp_path)
+        backend.acquire(timeout=5)
+        assert backend.lock_path.exists()
+    finally:
+        backend.release()
+        child.wait(timeout=5)
+
+
+def test_local_backend_timeout_shorter_than_poll_raises_within_one_second(tmp_path):
+    backend = _local_backend(tmp_path, poll_seconds=5.0, max_poll_seconds=5.0)
+    backend.lock_dir.mkdir(parents=True, exist_ok=True)
+    backend.lock_path.write_text(
+        f"Job=JHOLDER\nPID=999999\nPidHost=other-host\n", encoding="utf-8")
+    started = time.monotonic()
+    with pytest.raises(TimeoutError) as exc_info:
+        backend.acquire(timeout=0.2)
+    elapsed = time.monotonic() - started
+    assert elapsed >= 0.2 and elapsed < 1.2
+    assert "PID=999999" in str(exc_info.value)
+    assert backend.lock_path.read_text(encoding="utf-8").startswith("Job=JHOLDER")
 
 

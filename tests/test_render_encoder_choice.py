@@ -320,3 +320,49 @@ def test_real_compose_amd_detection_returns_amf_encoder():
     assert resolved["codec"] == "h264_amf"
     assert resolved["is_gpu"] is True
     assert resolved["gpu_encoder"] == "h264_amf"
+
+
+def test_is_gpu_codec_videotoolbox_and_other_gpu_suffixes():
+    for codec in ("h264_videotoolbox", "H264_VIDEOTOOLBOX", "h264_nvenc", "h264_amf", "h264_qsv"):
+        assert render_module._is_gpu_codec(codec) is True
+    assert render_module._is_gpu_codec("libx264") is False
+
+
+def test_videotoolbox_render_lease_failure_logs_warning_and_proceeds(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        render_module.compose, "resolve_encoder",
+        lambda *args, **kwargs: {"codec": "h264_videotoolbox", "gpu_encoder": "h264_videotoolbox", "is_gpu": True},
+    )
+    commands = []
+
+    def fake_ffmpeg(command, progress_callback, cancel_callback):
+        commands.append(list(command))
+        progress_callback(2.0, None)
+        cancel_callback()
+        Path(command[-1]).write_bytes(b"rendered by videotoolbox")
+        return {"encoder_version": "ffmpeg version test"}
+
+    monkeypatch.setattr(render_module, "run_ffmpeg", fake_ffmpeg)
+
+    class FailingBackend:
+        def acquire(self, timeout=None, cancel_check=None, log=None):
+            raise RuntimeError("GPU lock busy: cannot acquire lease")
+
+        def release(self):
+            pass
+
+        def is_unavailable(self):
+            return False
+
+    monkeypatch.setattr(render_module.gpu_lock, "default_backend", lambda job_id="", launch_host="": FailingBackend())
+    job_id = render_module.render(
+        make_registered_project(tmp_path, "videotoolbox-lease"),
+        get_preset("shorts"),
+    )
+    job = _wait_for_terminal(job_id)
+    assert job.status == "done"
+    assert len(commands) == 1
+    assert _codec_of(commands[0]) == "h264_videotoolbox"
+    joined = " ".join(job.logs)
+    assert "WARNING" in joined and "lease" in joined.lower()
+    assert "GPU lock busy" in joined
