@@ -178,6 +178,55 @@ def _font_family(path: Path) -> str:
     return ""
 
 
+def _word_clip_keys(words: list[dict[str, Any]]) -> list[Any]:
+    """Return a parallel list of clip identities for *words*.
+
+    ``src_clip_id`` is authoritative when present. Without it, a word whose
+    ``src_asset_ref`` changed, or whose ``src_start`` goes backwards
+    (``src_start < previous word's src_end``) while timeline ``start``
+    advances, starts a new fallback run keyed by ``(src_asset_ref, run)``.
+    Words with no clip/source fields at all share one key.
+    """
+    keys: list[Any] = []
+    previous: dict[str, Any] | None = None
+    fallback_run = 0
+    for word in words or []:
+        if not isinstance(word, dict):
+            keys.append(("single", None))
+            previous = None
+            continue
+        if word.get("src_clip_id") is not None:
+            keys.append(("clip", word.get("src_clip_id")))
+        elif (word.get("src_asset_ref") is not None or word.get("src_start") is not None
+              or word.get("src_end") is not None):
+            changed = False
+            if previous is not None:
+                if previous.get("src_clip_id") is not None:
+                    changed = True
+                elif (word.get("src_asset_ref") is not None
+                      and previous.get("src_asset_ref") is not None
+                      and word.get("src_asset_ref") != previous.get("src_asset_ref")):
+                    changed = True
+                else:
+                    try:
+                        src_start = float(word["src_start"])
+                        prev_src_end = float(previous["src_end"])
+                        start = float(word["start"])
+                        prev_start = float(previous["start"])
+                    except (KeyError, TypeError, ValueError):
+                        pass
+                    else:
+                        if src_start < prev_src_end and start > prev_start:
+                            changed = True
+            if changed:
+                fallback_run += 1
+            keys.append(("fallback", word.get("src_asset_ref"), fallback_run))
+        else:
+            keys.append(("single", None))
+        previous = word
+    return keys
+
+
 def build_ass(words: list[dict[str, Any]], style: dict[str, Any], width: int = 1080,
               height: int = 1920, output_path: str | Path | None = None) -> str:
     """Write a timed ASS subtitle script; every Dialogue line is transcript text.
@@ -204,7 +253,17 @@ def build_ass(words: list[dict[str, Any]], style: dict[str, Any], width: int = 1
     alpha = max(0, min(255, round((1.0 - opacity) * 255)))
     margin_v = round(height * 0.10) if width > height else round(height * 0.28)
 
-    cues = group_cues(words, uppercase=bool(style.get("uppercase", True)))
+    cues: list[dict[str, Any]] = []
+    run: list[dict[str, Any]] = []
+    run_key = object()
+    for word, key in zip(words or [], _word_clip_keys(words or [])):
+        if run and key != run_key:
+            cues.extend(group_cues(run, uppercase=bool(style.get("uppercase", True))))
+            run = []
+        run_key = key
+        run.append(word)
+    if run:
+        cues.extend(group_cues(run, uppercase=bool(style.get("uppercase", True))))
     uppercase = bool(style.get("uppercase", True))
 
     lines = [
@@ -375,22 +434,33 @@ def build_karaoke_ass(style: dict[str, Any], words: list[dict[str, Any]], width:
         "; fontsdir: {}".format(font_path.parent),
     ]
 
-    # Group consecutive words into cues; a gap over 0.6s opens a new cue.
+    # Group consecutive words into cues; a gap over 0.6s or a clip change opens a new cue.
     words = stabilize_word_durations(words or [])
+    clip_keys = _word_clip_keys(words)
     cues: list[list[dict[str, Any]]] = []
     previous_end: float | None = None
-    for word in words or []:
+    previous_clip_key = None
+    for word, clip_key in zip(words, clip_keys):
         text = str(word.get("text", "")).strip()
         if not text:
             continue
         start = float(word["start"])
         end = float(word["end"])
-        if cues and previous_end is not None and start - previous_end > 0.6:
+        if cues and previous_end is not None and (start - previous_end > 0.6 or clip_key != previous_clip_key):
             cues.append([])
         if not cues:
             cues.append([])
-        cues[-1].append({"text": text, "start": start, "end": end})
+        cue_word = {"text": text, "start": start, "end": end,
+                    "src_clip_id": word.get("src_clip_id"), "_clip_key": clip_key}
+        if word.get("src_asset_ref") is not None:
+            cue_word["src_asset_ref"] = word["src_asset_ref"]
+        if word.get("src_start") is not None:
+            cue_word["src_start"] = word["src_start"]
+        if word.get("src_end") is not None:
+            cue_word["src_end"] = word["src_end"]
+        cues[-1].append(cue_word)
         previous_end = end
+        previous_clip_key = clip_key
 
     for cue in cues:
         cue_start = float(cue[0]["start"])

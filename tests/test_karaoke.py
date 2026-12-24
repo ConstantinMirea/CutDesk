@@ -99,3 +99,31 @@ def test_very_long_word_wraps():
     segments = re.sub(r"\{[^}]*\}", "", text).split("\\N")
     assert all(len(segment) <= 24 for segment in segments)
     assert "".join(segments).replace(" ", "") == "A" * 40
+
+
+def test_karaoke_two_adjacent_clips_produce_two_dialogues():
+    words = [
+        {"text": "hello", "start": 0.0, "end": 0.45, "src_clip_id": "c1"},
+        {"text": "world", "start": 0.45, "end": 0.75, "src_clip_id": "c1"},
+        {"text": "again", "start": 0.75, "end": 1.1, "src_clip_id": "c2"},
+        {"text": "now", "start": 1.1, "end": 1.4, "src_clip_id": "c2"},
+    ]
+    dialogues = [line for line in build_karaoke_ass(STYLE, words, width=1080, height=1920).splitlines()
+                 if line.startswith("Dialogue:")]
+    assert len(dialogues) == 2
+    assert "HELLO" in dialogues[0] and "WORLD" in dialogues[0] and "AGAIN" not in dialogues[0]
+    assert "AGAIN" in dialogues[1] and "NOW" in dialogues[1] and "HELLO" not in dialogues[1]
+    assert dialogues[0].startswith("Dialogue: 0,0:00:00.00,0:00:00.75,")
+    assert dialogues[1].startswith("Dialogue: 0,0:00:00.75,0:00:01.40,")
+
+
+def test_karaoke_crossfade_style_input_has_no_extra_shift():
+    words = [
+        {"text": "before", "start": 4.5, "end": 4.9, "src_clip_id": "c1"},
+        {"text": "after", "start": 4.9, "end": 5.3, "src_clip_id": "c2"},
+    ]
+    dialogues = [line for line in build_karaoke_ass(STYLE, words, width=1080, height=1920).splitlines()
+                 if line.startswith("Dialogue:")]
+    assert len(dialogues) == 2
+    assert dialogues[0].startswith("Dialogue: 0,0:00:04.50,0:00:04.90,")
+    assert dialogues[1].startswith("Dialogue: 0,0:00:04.90,0:00:05.30,")
