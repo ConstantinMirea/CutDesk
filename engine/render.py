@@ -630,8 +630,9 @@ def _cpu_fallback_allowed() -> bool:
 
 
 def _is_gpu_codec(codec: str) -> bool:
-    """True for the GPU H.264 encoders that must run inside a GpuLease."""
-    return str(codec).lower() in {"h264_nvenc", "h264_amf", "h264_qsv", "h264_videotoolbox"}
+    """True for GPU encoders that must run inside a GpuLease (suffix-based)."""
+    lowered = str(codec).lower()
+    return lowered.endswith(("_nvenc", "_amf", "_qsv"))
 
 
 def _lease_cancel_check() -> bool:
@@ -667,10 +668,17 @@ def _acquire_lease(job_id: str):
             "[gpu] in config.local.toml to serialise GPU encodes on this host"
         )
         backend = gpu_lock.NullBackend()
+    def _lease_log(message: str) -> None:
+        jobs.log(message)
+        if "waiting for GPU" in message:
+            try:
+                jobs.current_job().status = "waiting_gpu"
+            except Exception:
+                pass
     lease = gpu_lock.GpuLease(
         backend,
         cancel_check=_lease_cancel_check,
-        log=lambda message: jobs.log(message),
+        log=_lease_log,
     )
     try:
         lease.acquire()
@@ -684,6 +692,10 @@ def _acquire_lease(job_id: str):
             "is the loud record of that fact"
         )
         return None
+    try:
+        jobs.current_job().status = "running"
+    except Exception:
+        pass
     return lease
 
 
@@ -699,7 +711,10 @@ def _run_with_lease_engine(engine, plan, progress, fallback_command=None,
     """
     command = plan["command"]
     codec = command[command.index("-c:v") + 1] if "-c:v" in command else ""
-    lease = _acquire_lease("") if _is_gpu_codec(codec) else None
+    try:
+        lease = _acquire_lease("") if _is_gpu_codec(codec) else None
+    except gpu_lock.LeaseCancelled:
+        raise jobs.JobCancelled("cancelled while waiting for GPU")
     try:
         try:
             return engine.run(plan, progress, jobs.checkpoint)
@@ -733,7 +748,10 @@ def _run_with_lease(command: list[str], progress, fallback_command: list[str] | 
     #375): a cancelled job must never re-run a second encode.
     """
     codec = command[command.index("-c:v") + 1] if "-c:v" in command else ""
-    lease = _acquire_lease("") if _is_gpu_codec(codec) else None
+    try:
+        lease = _acquire_lease("") if _is_gpu_codec(codec) else None
+    except gpu_lock.LeaseCancelled:
+        raise jobs.JobCancelled("cancelled while waiting for GPU")
     try:
         try:
             return run_ffmpeg(command, progress, jobs.checkpoint)

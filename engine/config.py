@@ -133,6 +133,23 @@ def gpu() -> dict:
     }
 
 
+def default_lock_dir() -> Path:
+    """Per-user default GPU lock directory when no [gpu] table is configured.
+
+    Windows: LOCALAPPDATA\\CutDesk\\locks. Elsewhere: XDG_CACHE_HOME/CutDesk/locks,
+    else ~/.cache/CutDesk/locks.
+    """
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            return Path(local_app_data) / "CutDesk" / "locks"
+        return Path.home() / "AppData" / "Local" / "CutDesk" / "locks"
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        return Path(xdg) / "CutDesk" / "locks"
+    return Path.home() / ".cache" / "CutDesk" / "locks"
+
+
 def stems() -> dict:
     """Stem separation settings with defaults."""
     table = get_config().get("stems", {})
