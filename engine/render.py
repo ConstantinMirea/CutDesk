@@ -654,10 +654,11 @@ def _acquire_lease(job_id: str):
     lease is always visible in the job log.
     """
     # A1980 STEPS 5: the GPU lease never stops the render. default_backend
-    # raises when the gitignored config.local.toml carries no [gpu] table
-    # (Missing [gpu] lock_dir/host/...); a render that hits that proceeds with
-    # the encoder choice from resolve_encoder on a NullBackend lease (acquire
-    # returns at once) and the missing lock is logged loudly on the job.
+    # returns the self-contained per-user local lock when the gitignored
+    # config.local.toml carries no [gpu] table; a [gpu] table that cannot be
+    # configured (missing lock_dir/host/...) still proceeds on a NullBackend
+    # lease (acquire returns at once) and the missing lock is logged loudly
+    # on the job.
     try:
         backend = gpu_lock.default_backend(job_id=job_id)
     except Exception as error:
@@ -665,7 +666,8 @@ def _acquire_lease(job_id: str):
             "WARNING: GPU encoder requires a GPU lease but the lock backend could "
             f"not be configured ({error}); the render proceeds without a lease "
             "on a NullBackend lease (acquire returns at once) - configure "
-            "[gpu] in config.local.toml to serialise GPU encodes on this host"
+            "[gpu] in config.local.toml to use the JobsBoard lock, or leave it "
+            "absent to use the default per-user local lock"
         )
         backend = gpu_lock.NullBackend()
     def _lease_log(message: str) -> None:
@@ -723,6 +725,12 @@ def _run_with_lease_engine(engine, plan, progress, fallback_command=None,
         except Exception as primary_error:
             if fallback_command is None:
                 raise
+            if lease is not None:
+                # The CPU libx264 fallback needs no GPU lock: release the
+                # lease before the fallback runs so another GPU render can
+                # proceed while this CPU encode finishes.
+                lease.release()
+                lease = None
             if on_fallback is not None:
                 on_fallback()
             jobs.log(f"{codec} encode failed: {primary_error}")
@@ -760,6 +768,12 @@ def _run_with_lease(command: list[str], progress, fallback_command: list[str] | 
         except Exception as primary_error:
             if fallback_command is None:
                 raise
+            if lease is not None:
+                # The CPU libx264 fallback needs no GPU lock: release the
+                # lease before the fallback runs so another GPU render can
+                # proceed while this CPU encode finishes.
+                lease.release()
+                lease = None
             if on_fallback is not None:
                 on_fallback()
             jobs.log(f"{codec} encode failed: {primary_error}")

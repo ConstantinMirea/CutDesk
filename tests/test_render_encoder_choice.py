@@ -322,6 +322,46 @@ def test_real_compose_amd_detection_returns_amf_encoder():
     assert resolved["gpu_encoder"] == "h264_amf"
 
 
+def test_gpu_encoder_render_holds_local_lock_during_encode(monkeypatch, tmp_path, amd_gpu_config):
+    """A GPU-encoder (h264_amf) render holds the default local lock while encoding."""
+    lock_dir = tmp_path / "gpu-locks"
+    monkeypatch.setenv("CUTDESK_LOCK_DIR", str(lock_dir))
+    seen = {}
+    def fake_ffmpeg(command, progress_callback, cancel_callback):
+        lock = lock_dir / "cutdesk-gpu.lock"
+        seen["lock_exists_during_encode"] = lock.is_file()
+        progress_callback(2.0, None)
+        cancel_callback()
+        Path(command[-1]).write_bytes(b"rendered by amf")
+        return {"encoder_version": "ffmpeg version test"}
+    monkeypatch.setattr(render_module, "run_ffmpeg", fake_ffmpeg)
+    job_id = render_module.render(make_registered_project(tmp_path, "gpu-lock-held"), get_preset("shorts"))
+    job = _wait_for_terminal(job_id)
+    assert job.status == "done"
+    assert _codec_of(["-c:v", "h264_amf"]) == "h264_amf"
+    assert seen["lock_exists_during_encode"] is True
+    assert not (lock_dir / "cutdesk-gpu.lock").exists()
+
+
+def test_libx264_render_creates_no_lock_file(monkeypatch, tmp_path, amd_gpu_config):
+    """A libx264 render takes no lock: no lock file is created during or after it."""
+    lock_dir = tmp_path / "gpu-locks"
+    monkeypatch.setenv("CUTDESK_LOCK_DIR", str(lock_dir))
+    seen = {}
+    def fake_ffmpeg(command, progress_callback, cancel_callback):
+        seen["lock_exists_during_encode"] = (lock_dir / "cutdesk-gpu.lock").exists()
+        progress_callback(2.0, None)
+        cancel_callback()
+        Path(command[-1]).write_bytes(b"rendered by x264")
+        return {"encoder_version": "ffmpeg version test"}
+    monkeypatch.setattr(render_module, "run_ffmpeg", fake_ffmpeg)
+    job_id = render_module.render(make_registered_project(tmp_path, "cpu-no-lock"), get_preset("preview"))
+    job = _wait_for_terminal(job_id)
+    assert job.status == "done"
+    assert seen["lock_exists_during_encode"] is False
+    assert not (lock_dir / "cutdesk-gpu.lock").exists()
+
+
 def test_is_gpu_codec_videotoolbox_and_other_gpu_suffixes():
     for codec in ("h264_videotoolbox", "H264_VIDEOTOOLBOX", "h264_nvenc", "h264_amf", "h264_qsv"):
         assert render_module._is_gpu_codec(codec) is True

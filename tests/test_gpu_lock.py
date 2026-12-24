@@ -402,6 +402,51 @@ def test_pid_alive_dead_pid_is_false():
     assert gpu_lock._pid_alive(999999999) is False and gpu_lock._pid_alive(0) is False
 
 
+def test_pid_alive_never_uses_os_kill():
+    """The liveness check sends no signal: no os.kill call in _pid_alive."""
+    import inspect
+    source = inspect.getsource(gpu_lock._pid_alive)
+    assert "os.kill" not in source
+    assert "OpenProcess" in source and "GetExitCodeProcess" in source
+    assert gpu_lock._pid_alive(os.getpid()) is True
+
+
+def test_local_backend_cancel_check_while_waiting_leaves_holder(tmp_path):
+    holder = _local_backend(tmp_path, job_id="JHOLDER")
+    holder.acquire()
+    try:
+        waiter = _local_backend(tmp_path, job_id="JWAIT")
+        cancelled = []
+        def run():
+            try:
+                waiter.acquire(cancel_check=lambda: True)
+            except gpu_lock.LeaseCancelled:
+                cancelled.append(True)
+        t = threading.Thread(target=run, daemon=True); t.start(); t.join(timeout=5)
+        assert cancelled and not t.is_alive()
+        fields = gpu_lock._parse_lock_fields(holder.lock_path.read_text(encoding="utf-8"))
+        assert fields["Job"] == "JHOLDER" and fields["PID"] == str(os.getpid())
+    finally:
+        holder.release()
+
+
+def test_default_backend_no_local_file_returns_local(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_config, "CONFIG_PATH", tmp_path / "config.toml")
+    monkeypatch.setattr(engine_config, "LOCAL_CONFIG_PATH", tmp_path / "config.local.toml")
+    (tmp_path / "config.toml").write_text("[gpu]\nlock_required = true\n", encoding="utf-8")
+    engine_config.reload()
+    assert isinstance(gpu_lock.default_backend(), gpu_lock.LocalFileLockBackend)
+
+
+def test_default_lock_dir_override_and_windows_localappdata(tmp_path, monkeypatch):
+    monkeypatch.setenv("CUTDESK_LOCK_DIR", str(tmp_path / "env-locks"))
+    assert engine_config.default_lock_dir() == tmp_path / "env-locks"
+    monkeypatch.delenv("CUTDESK_LOCK_DIR")
+    monkeypatch.setattr(engine_config.os, "name", "nt")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData"))
+    assert engine_config.default_lock_dir() == tmp_path / "AppData" / "CutDesk" / "locks"
+
+
 def test_processor_encoder_takes_no_lock_and_gpu_suffixes(tmp_path):
     import engine.render as render_module
     assert render_module._is_gpu_codec("libx264") is False
