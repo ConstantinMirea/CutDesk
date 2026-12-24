@@ -167,10 +167,11 @@ def test_map_words_to_timeline_carries_src_clip_id():
     ]
     words_by_ref = {
         "a1": [{"text": "one", "start": 0.0, "end": 0.4}],
-        "a2": [{"text": "two", "start": 0.0, "end": 4.9}],
+        "a2": [{"text": "two", "start": 0.0, "end": 5.4}],
     }
     mapped = _map_words_to_timeline(clips, words_by_ref)
     by_text = {word["text"]: word for word in mapped}
     assert by_text["one"]["src_clip_id"] == "c1"
     assert by_text["two"]["src_clip_id"] == "c2"
-    assert by_text["two"]["end"] == 5.0  # clamped to clip_end
+    assert by_text["two"]["start"] == 5.0
+    assert by_text["two"]["end"] == 10.0  # clipped at the clip_end on the timeline
