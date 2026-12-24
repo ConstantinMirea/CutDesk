@@ -324,7 +324,17 @@ class LocalFileLockBackend:
                     if log is not None:
                         log(f"waiting for GPU lock {self.lock_path}: {detail} "
                             f"({int(now - started)}s)")
-                time.sleep(poll)
+                if time.monotonic() - started >= limit:
+                    holder = self.holder_info()
+                    detail = (
+                        f"held by PID={holder.get('PID', '?')} Job={holder.get('Job', '?')} "
+                        f"PidHost={holder.get('PidHost', '?')}"
+                        if holder else "held by another process"
+                    )
+                    raise TimeoutError(
+                        f"timed out waiting for GPU lock {self.lock_path} after {limit}s: {detail}"
+                    )
+                time.sleep(min(poll, max(0.0, limit - (time.monotonic() - started))))
                 poll = min(poll * 2, max_poll)
 
     def release(self) -> None:
