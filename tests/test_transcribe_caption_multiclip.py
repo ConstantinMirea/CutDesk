@@ -134,6 +134,59 @@ def test_multiclip_words_carry_source_fields(run_handler):
     assert by_text["bravoend"][0]["src_end"] == 6.5
 
 
+def test_multiclip_words_carry_clip_id(run_handler):
+    _outcome, tmp_path, _whisper, _burn = run_handler
+    stored = json.loads((tmp_path / "transcript.json").read_text(encoding="utf-8"))
+    by_text = {}
+    for word in stored["words"]:
+        by_text.setdefault(word["text"], []).append(word)
+    assert by_text["hello"][0]["src_clip_id"] == "c1"
+    world_c1 = [w for w in by_text["world"] if w["src_start"] == 5.2 and w["start"] == 5.2][0]
+    assert world_c1["src_clip_id"] == "c1"
+    later_c1 = [w for w in by_text["later"] if w["src_start"] == 7.0 and w["start"] == 7.0][0]
+    assert later_c1["src_clip_id"] == "c1"
+    assert by_text["crossing"][0]["src_clip_id"] == "c1"
+    assert by_text["bravo"][0]["src_clip_id"] == "c2"
+    assert by_text["bravoend"][0]["src_clip_id"] == "c2"
+    world_c3 = [w for w in by_text["world"] if w["start"] == 14.1][0]
+    assert world_c3["src_start"] == 5.2
+    assert world_c3["src_clip_id"] == "c3"
+    later_c3 = [w for w in by_text["later"] if w["start"] == 15.0][0]
+    assert later_c3["src_clip_id"] == "c3"
+    assert by_text["charlie"][0]["src_clip_id"] == "c4"
+    # The same asset_ref "a" is reused under two clip ids, so the clip id,
+    # not the source, is what distinguishes the c1 and c3 words.
+    assert world_c1["src_asset_ref"] == "a" and world_c3["src_asset_ref"] == "a"
+    assert later_c1["src_asset_ref"] == "a" and later_c3["src_asset_ref"] == "a"
+
+
+def test_multiclip_build_ass_never_mixes_clips(run_handler):
+    from captions.burn import build_ass
+
+    _outcome, tmp_path, _whisper, _burn = run_handler
+    stored = json.loads((tmp_path / "transcript.json").read_text(encoding="utf-8"))
+    dialogues = [line for line in build_ass(stored["words"], {"uppercase": True}).splitlines()
+                 if line.startswith("Dialogue: 0,")]
+    # Eight cues: the c3 "world"/"later" pair sits exactly 0.6s apart, so
+    # group_cues keeps them in one cue; every other word is gap- or
+    # clip-separated from its neighbour.
+    assert len(dialogues) == 8
+    crossing_cue = [line for line in dialogues if line.startswith("Dialogue: 0,0:00:09.50,0:00:10.00,")]
+    assert len(crossing_cue) == 1
+    assert "CROSSING" in crossing_cue[0] and "BRAVO" not in crossing_cue[0]
+    bravo_cue = [line for line in dialogues if line.startswith("Dialogue: 0,0:00:10.00,0:00:10.40,")]
+    assert len(bravo_cue) == 1
+    assert "BRAVO" in bravo_cue[0] and "CROSSING" not in bravo_cue[0]
+    # Unique per-clip markers never share a Dialogue line across clips.
+    for first, second in (("CROSSING", "BRAVO"), ("CROSSING", "BRAVOEND"),
+                          ("CROSSING", "CHARLIE"), ("BRAVO", "CHARLIE"),
+                          ("BRAVOEND", "CHARLIE")):
+        assert not any(first in line and second in line for line in dialogues)
+    bravoend_cues = [line for line in dialogues if "BRAVOEND" in line]
+    assert len(bravoend_cues) == 1
+    assert bravoend_cues[0].startswith("Dialogue: 0,0:00:13.80,0:00:14.00,")
+
+
 def test_edit_by_transcript_cuts_source_clip(run_handler):
     from captions.transcript import edit_by_transcript, load_transcript
 
