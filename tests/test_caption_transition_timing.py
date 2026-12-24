@@ -180,3 +180,21 @@ def test_no_transition_project_captions_unchanged(tmp_path):
     assert _dialogues(_ass_path_from_graph(graph)) == [
         ("0:00:06.00", "0:00:07.00", "plain"),
     ]
+
+
+def test_caption_after_crossfade_shifts_only_once_by_transition_duration(tmp_path):
+    # Guard for A2140: no extra shift is applied in captions/burn.py, so a
+    # caption after a 1.5s crossfade moves by exactly 1.5s, not twice.
+    assets = _make_assets(tmp_path, 2)
+    captions = _write_captions(tmp_path / "captions.ass", [
+        ("0:00:06.00", "0:00:07.00", "after"),
+    ])
+    clips = [
+        _plan_clip("c1", "a1", 0.0, 5.0, 0.0, 5.0),
+        _plan_clip("c2", "a2", 0.0, 5.0, 5.0, 10.0,
+                   transition={"type": "crossfade", "duration": 1.5}),
+    ]
+    graph = _graph_for(clips, assets, captions, tmp_path / "work")
+    assert _dialogues(_ass_path_from_graph(graph)) == [
+        ("0:00:04.50", "0:00:05.50", "after"),
+    ]

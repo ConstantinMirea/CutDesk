@@ -276,3 +276,16 @@ def test_tools_speech_tools_registered(monkeypatch, tmp_path):
     found = cutdesk_mcp.tools_speech._find_fillers({"project_id": "demo"})
     assert set(found) == {"result", "note"}
     assert found["result"]["filler_ids"] == ["w-0001"]
+
+
+def test_build_transcript_preserves_and_omits_src_clip_id():
+    project = _project([_clip("c1", "asset-1", 0.0, 10.0, 0.0, 10.0)])
+    transcript = build_transcript(
+        "asset-1", "sha-1",
+        [{"text": "hello", "start": 0.0, "end": 0.4, "src_start": 0.0, "src_end": 0.4,
+          "src_asset_ref": "asset-1", "src_clip_id": "c1"},
+         {"text": "world", "start": 0.5, "end": 0.9}],
+        _snapshot(project))
+    assert transcript["words"][0]["src_clip_id"] == "c1"
+    assert transcript["words"][0]["src_asset_ref"] == "asset-1"
+    assert "src_clip_id" not in transcript["words"][1]

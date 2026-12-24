@@ -8,10 +8,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import engine.config as engine_config
 from captions.burn import (
     PUBLIC_PLACEHOLDER_STYLE,
+    build_ass,
     build_burn_filter_graph,
     load_caption_style,
     resolve_manifest_path,
 )
+from captions.whisper import group_cues
 
 
 def test_load_caption_style_from_manifest(tmp_path):
@@ -87,3 +89,68 @@ def test_resolve_manifest_path_placeholder_without_any_config(tmp_path, _brand_m
     engine_config.reload()
     placeholder = resolve_manifest_path(tmp_path)
     assert placeholder.parts == ("brand-kits", "pc-flipper", "brand.json")
+
+
+def _dialogues(script):
+    return [line for line in script.splitlines() if line.startswith("Dialogue: 0,")]
+
+
+def test_build_ass_three_back_to_back_clips_never_mix_words():
+    words = [
+        {"text": "one", "start": 0.0, "end": 0.3, "src_clip_id": "c1"},
+        {"text": "two", "start": 0.3, "end": 0.6, "src_clip_id": "c1"},
+        {"text": "three", "start": 0.6, "end": 0.9, "src_clip_id": "c2"},
+        {"text": "four", "start": 0.9, "end": 1.2, "src_clip_id": "c2"},
+        {"text": "five", "start": 1.2, "end": 1.5, "src_clip_id": "c3"},
+        {"text": "six", "start": 1.5, "end": 1.8, "src_clip_id": "c3"},
+    ]
+    dialogues = _dialogues(build_ass(words, {}))
+    assert len(dialogues) == 3
+    assert "ONE" in dialogues[0] and "TWO" in dialogues[0] and "THREE" not in dialogues[0]
+    assert "THREE" in dialogues[1] and "FOUR" in dialogues[1] and "ONE" not in dialogues[1]
+    assert "FIVE" in dialogues[2] and "SIX" in dialogues[2] and "FOUR" not in dialogues[2]
+
+
+def test_build_ass_same_asset_ref_under_two_clip_ids_breaks():
+    words = [
+        {"text": "first", "start": 0.0, "end": 0.3, "src_asset_ref": "a1", "src_clip_id": "c1"},
+        {"text": "second", "start": 0.3, "end": 0.6, "src_asset_ref": "a1", "src_clip_id": "c2"},
+    ]
+    dialogues = _dialogues(build_ass(words, {}))
+    assert len(dialogues) == 2
+    assert "FIRST" in dialogues[0] and "SECOND" not in dialogues[0]
+    assert "SECOND" in dialogues[1] and "FIRST" not in dialogues[1]
+
+
+def test_build_ass_legacy_wordset_breaks_on_source_time_jump():
+    words = [
+        {"text": "alpha", "start": 0.0, "end": 0.4, "src_asset_ref": "a1", "src_start": 5.0, "src_end": 5.4},
+        {"text": "beta", "start": 0.5, "end": 0.9, "src_asset_ref": "a1", "src_start": 0.1, "src_end": 0.5},
+    ]
+    dialogues = _dialogues(build_ass(words, {}))
+    assert len(dialogues) == 2
+    assert "ALPHA" in dialogues[0] and "BETA" not in dialogues[0]
+    assert "BETA" in dialogues[1] and "ALPHA" not in dialogues[1]
+
+
+def test_build_ass_one_clip_matches_pre_change_grouping():
+    words = [
+        {"text": "hello", "start": 1.2, "end": 1.5},
+        {"text": "world", "start": 1.6, "end": 2.0},
+    ]
+    script = build_ass(words, {"uppercase": True})
+    expected = []
+    for cue in group_cues(words, uppercase=True):
+        expected.append("Dialogue: 0,0:00:01.20,0:00:02.00,Captions,,0,0,0,,HELLO WORLD")
+    assert _dialogues(script) == expected
+
+
+def test_build_ass_output_path_gets_clip_break(tmp_path):
+    words = [
+        {"text": "one", "start": 0.0, "end": 0.3, "src_clip_id": "c1"},
+        {"text": "two", "start": 0.3, "end": 0.6, "src_clip_id": "c2"},
+    ]
+    out = tmp_path / "captions.ass"
+    script = build_ass(words, {}, output_path=out)
+    assert out.read_text(encoding="utf-8") == script
+    assert len(_dialogues(out.read_text(encoding="utf-8"))) == 2

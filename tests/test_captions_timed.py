@@ -275,3 +275,17 @@ def test_resolve_whisper_config_reads_engine_config(tmp_path):
     assert resolved["device"] == "cuda"
     assert resolved["compute_type"] == "float16"
     assert resolved["allow_cpu"] is False
+
+
+def test_build_ass_translated_words_still_break_on_clip_change(tmp_path):
+    words = [
+        {"text": "bonjour", "start": 0.0, "end": 0.3, "src_clip_id": "c1"},
+        {"text": "monde", "start": 0.3, "end": 0.6, "src_clip_id": "c1"},
+        {"text": "au", "start": 0.6, "end": 0.9, "src_clip_id": "c2"},
+        {"text": "revoir", "start": 0.9, "end": 1.2, "src_clip_id": "c2"},
+    ]
+    dialogues = [line for line in burn.build_ass(words, {}).splitlines()
+                 if line.startswith("Dialogue: 0,")]
+    assert len(dialogues) == 2
+    assert "BONJOUR" in dialogues[0] and "MONDE" in dialogues[0] and "AU" not in dialogues[0]
+    assert "AU" in dialogues[1] and "REVOIR" in dialogues[1] and "BONJOUR" not in dialogues[1]

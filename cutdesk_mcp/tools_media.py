@@ -281,6 +281,7 @@ def _map_words_to_timeline(video_clips, words_by_ref):
             item["src_start"] = float(word["start"])
             item["src_end"] = float(word["end"])
             item["src_asset_ref"] = ref
+            item["src_clip_id"] = clip.get("clip_id")
             mapped.append(item)
     mapped.sort(key=lambda w: (w["start"], w["end"], str(w.get("text", ""))))
     return mapped

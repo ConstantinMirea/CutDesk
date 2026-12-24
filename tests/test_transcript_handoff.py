@@ -156,3 +156,21 @@ def test_explicit_asset_id_still_works(project):
     _, stored = _stored(project)
     assert stored["asset_ref"] == project["asset_id"]
     assert len(stored["words"]) == len(WORDS)
+
+
+def test_map_words_to_timeline_carries_src_clip_id():
+    from cutdesk_mcp.tools_media import _map_words_to_timeline
+
+    clips = [
+        {"clip_id": "c1", "asset_ref": "a1", "src_in": 0.0, "src_out": 5.0, "tl_in": 0.0},
+        {"clip_id": "c2", "asset_ref": "a2", "src_in": 0.0, "src_out": 5.0, "tl_in": 5.0},
+    ]
+    words_by_ref = {
+        "a1": [{"text": "one", "start": 0.0, "end": 0.4}],
+        "a2": [{"text": "two", "start": 0.0, "end": 4.9}],
+    }
+    mapped = _map_words_to_timeline(clips, words_by_ref)
+    by_text = {word["text"]: word for word in mapped}
+    assert by_text["one"]["src_clip_id"] == "c1"
+    assert by_text["two"]["src_clip_id"] == "c2"
+    assert by_text["two"]["end"] == 5.0  # clamped to clip_end

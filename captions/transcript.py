@@ -76,6 +76,8 @@ def build_transcript(asset_ref, asset_version, words, clips, lang="en"):
             built["src_end"] = float(word["src_end"])
         if word.get("src_asset_ref") is not None:
             built["src_asset_ref"] = word["src_asset_ref"]
+        if word.get("src_clip_id") is not None:
+            built["src_clip_id"] = word["src_clip_id"]
         if "speaker" in word:
             built["speaker"] = word["speaker"]
         built_words.append(built)
