@@ -79,6 +79,10 @@ The approvals web page is at `/ui`. It uses token login. It lists approvals. It 
 `separate_stems` in `audio/stems.py` separates vocals and music. It needs demucs installed. It needs a model and backend configured. It fails closed with `DemucsNotConfigured` when demucs is not configured. It uses the GPU lease.
 
 
+## GPU lock
+
+When `config.local.toml` has no `[gpu]` table, GPU-encoder renders share a per-user local lock — `cutdesk-gpu.lock` in `LOCALAPPDATA\CutDesk\locks` on Windows, or `$XDG_CACHE_HOME/CutDesk/locks` (else `~/.cache/CutDesk/locks`) elsewhere — so one GPU render runs at a time across all CutDesk processes on the computer, and renders waiting on it show `waiting_gpu` naming the holder and can be cancelled while waiting. CPU renders (e.g. `libx264`) skip the lock entirely. A `[gpu]` table in `config.local.toml` keeps the existing JobsBoard lock behaviour.
+
 ## Configuration
 
 All runtime settings live in the TOML files at the repo root. `config.toml` is tracked and carries no secrets and no machine-specific paths; machine-specific or secret values go into the gitignored `config.local.toml`, which overrides the tracked file.

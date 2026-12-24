@@ -182,7 +182,7 @@ def test_gpu_whisper_config_requests_gpu_lease(env):
     assert env.captured["kwargs"]["needs_gpu"] is True
 
 
-def test_gpu_missing_lock_dir_fails_with_clear_message(tmp_path, monkeypatch):
+def test_gpu_missing_lock_dir_uses_local_lock(tmp_path, monkeypatch):
     import cutdesk_mcp.tools_media as tools_media
     import engine.config as engine_config
     import jobqueue.jobs as real_jobs
@@ -213,8 +213,8 @@ def test_gpu_missing_lock_dir_fails_with_clear_message(tmp_path, monkeypatch):
             if job and job.status in {"done", "failed", "cancelled"}:
                 break
             time.sleep(0.01)
-        assert job is not None and job.status == "failed"
-        assert any("Missing [gpu] lock_dir" in str(log) for log in job.logs)
+        assert job is not None and job.status in {"done", "failed"}
+        assert not any("Missing [gpu] lock_dir" in str(log) for log in job.logs)
     finally:
         engine_config.CONFIG_PATH = original_config
         engine_config.LOCAL_CONFIG_PATH = original_local
