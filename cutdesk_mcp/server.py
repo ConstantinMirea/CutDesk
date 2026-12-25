@@ -11,6 +11,7 @@ the tool arguments as a JSON body; ``GET /health`` needs no token.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -111,10 +112,15 @@ def create_app() -> FastAPI:
     @app.post("/tools/{name}")
     async def run_tool(name: str, request: Request) -> JSONResponse:
         require_auth(request)
-        try:
-            args = await request.json()
-        except Exception:
+        raw_body = await request.body()
+        if not raw_body.strip():
             args = {}
+        else:
+            try:
+                args = json.loads(raw_body)
+            except Exception:
+                return JSONResponse(status_code=400,
+                                    content={"error": "Request body is not valid JSON"})
         if not isinstance(args, dict):
             args = {}
         if request.headers.get("x-cutdesk-agent") and "agent" not in args:
@@ -137,7 +143,10 @@ def create_app() -> FastAPI:
         except FileExistsError as error:
             return JSONResponse(status_code=409, content={"error": str(error)})
         except FileNotFoundError as error:
-            return JSONResponse(status_code=404, content={"error": str(error)})
+            content = {"error": str(error)}
+            if name == "delete_project":
+                content["deleted"] = False
+            return JSONResponse(status_code=404, content=content)
         except ValueError as error:
             return JSONResponse(status_code=400, content={"error": str(error)})
         except Exception as error:  # core-layer failure: say what to fix

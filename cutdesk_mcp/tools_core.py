@@ -161,6 +161,8 @@ def _project_lease(handler):
 
         project_id = str(_require(args, "project_id", handler.__name__))
         project_dir = store._project_dir(project_id, None)
+        if not (project_dir / "current.json").is_file():
+            raise FileNotFoundError("project '{}' not found".format(project_id))
         agent = str(args.get("agent", "mcp"))
         locks.acquire_lock(str(project_dir), agent)
         return handler(args)

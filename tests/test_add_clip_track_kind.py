@@ -111,6 +111,16 @@ def test_other_name_with_unknown_asset_gets_video_kind():
     assert _track("unknown", "V1")["kind"] == "video"
 
 
+def test_add_clip_rejects_unknown_non_hex_asset_id():
+    tools_core._create_project({"name": "rej"})
+    with pytest.raises(ValueError) as excinfo:
+        _add("rej", "V1", "missing-asset")
+    message = str(excinfo.value)
+    assert "missing-asset" in message
+    assert "not a registered asset" in message
+    assert store.open_project("rej")["tracks"] == []
+
+
 def test_existing_track_is_never_modified():
     tools_core._create_project({"name": "existing"})
     _add("existing", "A1", "media/song.wav")

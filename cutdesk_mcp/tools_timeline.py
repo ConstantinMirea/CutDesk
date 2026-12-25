@@ -35,6 +35,11 @@ def _require_registered_asset(asset_id: str) -> None:
     pre-registry projects keep adding such clips as before.
     """
     if not (len(asset_id) == 64 and all(char in "0123456789abcdefABCDEF" for char in asset_id)):
+        if "/" not in asset_id and "\\" not in asset_id:
+            raise ValueError(
+                "add_clip: asset_id '{}' is not a registered asset and not a media path; "
+                "run import_asset first".format(asset_id)
+            )
         return
     from project import assets
 

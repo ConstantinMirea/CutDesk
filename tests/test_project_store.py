@@ -8,6 +8,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from project import model, store
+from cutdesk_mcp import tools_core
 
 
 def test_create_then_open_roundtrip(tmp_path):
@@ -87,6 +88,14 @@ def test_originals_never_modified(tmp_path):
 
     assert hashlib.sha256(original.read_bytes()).hexdigest() == before
     assert set(path.name for path in tmp_path.iterdir()) == {"media", "projects"}
+
+
+def test_delete_missing_project_lease_creates_no_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "DEFAULT_WORK_DIR", str(tmp_path))
+    with pytest.raises(FileNotFoundError) as excinfo:
+        tools_core._project_lease(tools_core._delete_project)({"project_id": "nope"})
+    assert "project 'nope' not found" in str(excinfo.value)
+    assert (tmp_path / "projects" / "nope").exists() is False
 
 
 def test_create_duplicate_raises_clean_fileexistserror(tmp_path):
