@@ -68,6 +68,11 @@ def test_loudnorm_presets():
         raise AssertionError("loudness_targets('bogus') did not raise ValueError")
 
 
+def test_loudnorm_custom_target():
+    assert loudnorm_filter(integrated_lufs=-12).startswith("loudnorm=I=-12:")
+    assert loudnorm_filter(integrated_lufs=-12) == "loudnorm=I=-12:TP=-1:LRA=11"
+
+
 def test_loudnorm_two_pass():
     measured = {"input_i": -14.0, "input_tp": -1.0, "input_lra": 11.0, "input_thresh": -24.0, "target_offset": 0.0}
     assert loudnorm_filter(measured=measured) == (

@@ -528,7 +528,12 @@ def apply_preset_options(command, preset) -> list[str]:
         if idx < len(argv):
             def _fmt(value):
                 return str(int(value)) if float(value).is_integer() else str(value)
-            argv[idx] = re.sub(r"loudnorm=I=[^:;,]+", f"loudnorm=I={_fmt(loudness_target)}", argv[idx])
+            # A plan built from a project-saved loudness target already carries
+            # its own I= value (compose._project_loudness_target); rewrite only
+            # when the filter still holds the default -14 target.
+            match = re.search(r"loudnorm=I=([^:;,]+)", argv[idx])
+            if match and _fmt(match.group(1)) == "-14":
+                argv[idx] = re.sub(r"loudnorm=I=[^:;,]+", f"loudnorm=I={_fmt(loudness_target)}", argv[idx])
     insertions: list[str] = []
     if getattr(preset, "video_bitrate_cap", None):
         insertions.extend(["-b:v", str(preset.video_bitrate_cap)])
