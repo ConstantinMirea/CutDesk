@@ -4,6 +4,7 @@ import pytest
 
 import cutdesk_mcp.tools_core  # noqa: F401  (import before tools_timeline for registry)
 import cutdesk_mcp.tools_timeline  # noqa: F401
+import cutdesk_mcp.tools_media  # noqa: F401
 import cutdesk_mcp.tools
 from project import store
 
@@ -103,3 +104,12 @@ def test_fade_and_keyframes_on_missing_clip_raise_clear_error(monkeypatch, tmp_p
             "project_id": "p", "clip_id": "missing",
             "keyframes": [[0.0, -20.0], [2.0, 0.0]],
         })
+
+
+def test_set_fit_preview_uses_youtube_1080_dimensions(monkeypatch, tmp_path):
+    monkeypatch.setattr(store, "DEFAULT_WORK_DIR", str(tmp_path))
+    store.create_project("yt", "youtube-1080")
+    result = _handler("set_fit")({"project_id": "yt", "mode": "crop"})["result"]
+    assert "scale=1920:1080" in result["filter"]
+    assert "scale=1080:1920" not in result["filter"]
+    assert cutdesk_mcp.tools_media._fit_filter_preview("crop", (1920, 1080)).startswith("scale=1920:1080")

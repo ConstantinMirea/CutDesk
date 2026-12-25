@@ -143,3 +143,18 @@ def test_movie_paths_are_single_quoted_in_both_builders():
     graph = _overlay.build_render_filtergraph("[v0]", ("[voice]", "[music]"), 1080, 1920, unc)
     assert expected in graph
     assert r"movie=\\" not in graph  # never the unquoted form
+
+
+def test_overlay_logo_uses_1920x1080_timeline_geometry():
+    """A 1920x1080 timeline places the top-right logo inside 1920x1080."""
+    class Timeline:
+        width = 1920
+        height = 1080
+    geometry = overlay_geometry(1920, 1080, "top-right")
+    assert geometry == {"width": 300, "x": 1592, "y": 28}
+    assert 0 <= geometry["x"] and geometry["x"] + geometry["width"] <= 1920
+    assert 0 <= geometry["y"] and geometry["y"] <= 1080
+    fragment = _overlay.overlay_logo(Timeline(), "logo.png")
+    assert "overlay=x=1592:y=28" in fragment
+    assert "overlay=x=752:y=240" not in fragment
+    assert "overlay=x=1592:y=28" in build_overlay_filter(1920, 1080, "logo.png", "top-right")
