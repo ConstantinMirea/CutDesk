@@ -31,7 +31,7 @@ CORE_MODULES = [
     "engine", "engine.config", "engine.probe", "engine.ffmpeg", "engine.render", "engine.compose", "engine.plugins",
     "jobqueue", "jobqueue.jobs",
     "presets", "presets.platforms",
-    "visual", "visual.overlay",
+    "visual", "visual.overlay", "visual.waveform",
     "audio", "audio.duck", "audio.envelope", "audio.loudness",
     "captions", "captions.whisper", "captions.burn",
 ]
@@ -54,6 +54,7 @@ def _install_mocks() -> dict:
     mocks["jobqueue"].jobs = mocks["jobqueue.jobs"]
     mocks["presets"].platforms = mocks["presets.platforms"]
     mocks["visual"].overlay = mocks["visual.overlay"]
+    mocks["visual"].waveform = mocks["visual.waveform"]
     mocks["audio"].duck = mocks["audio.duck"]
     mocks["audio"].envelope = mocks["audio.envelope"]
     mocks["audio"].loudness = mocks["audio.loudness"]
@@ -97,7 +98,7 @@ _PARENT_CHILDREN = {
     "engine": ("config", "probe", "ffmpeg", "render", "compose", "plugins"),
     "jobqueue": ("jobs",),
     "presets": ("platforms",),
-    "visual": ("overlay",),
+    "visual": ("overlay", "waveform"),
     "audio": ("duck", "loudness", "envelope"),
     "captions": ("whisper", "burn"),
 }
@@ -224,6 +225,7 @@ def setup_module() -> None:
 
     overlay = sys.modules["visual.overlay"]
     overlay.load_brand_manifest.return_value = None
+    sys.modules["visual.waveform"].build_filters.return_value = []
     overlay.resolve_logo_path.return_value = "logo.png"
     overlay.build_overlay_filter.return_value = "overlay-filter"
 
@@ -1110,6 +1112,7 @@ def test_delete_missing_project_404_and_dry_run_unchanged():
                               headers=AUTH_HEADER)
         assert response.status_code == 404, response.text
         assert "project 'nope' not found" in response.json()["error"]
+        assert response.json()["deleted"] is False
         assert "D:\\" not in response.text
         assert "\\" not in response.text
 
@@ -1124,6 +1127,15 @@ def test_delete_missing_project_404_and_dry_run_unchanged():
     finally:
         store.delete_project.side_effect = None
         store.delete_project.return_value = None
+
+
+def test_malformed_json_body_returns_400():
+    client = _client()
+    response = client.post("/tools/trim", content=b'{"project_id": ',
+                          headers={**AUTH_HEADER, "content-type": "application/json"})
+    assert response.status_code == 400, response.text
+    assert "not valid JSON" in response.json()["error"]
+    assert "trim requires" not in response.json()["error"]
 
 
 def test_unknown_legacy_tool_returns_404():

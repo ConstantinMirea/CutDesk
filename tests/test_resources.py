@@ -258,6 +258,31 @@ def test_mirror_tools_match_resources(tmp_path):
             assert uri in result["note"]
 
 
+def test_rest_tools_serve_the_five_mirror_tools(tmp_path):
+    manifest_path = _manifest(tmp_path)
+    overlay = sys.modules["visual.overlay"]
+    with mock.patch.object(overlay, "load_brand_manifest",
+                           return_value=json.loads(manifest_path.read_text(encoding="utf-8"))), \
+         mock.patch.object(sys.modules["engine.config"], "get_config",
+                           return_value={"resources": {}}), \
+         mock.patch.object(sys.modules["presets.platforms"], "PLATFORMS",
+                           {"shorts": object(), "reels": object()}):
+        mirror = {
+            "list_presets": "cutdesk://presets",
+            "list_fonts": "cutdesk://fonts",
+            "list_luts": "cutdesk://luts",
+            "list_templates": "cutdesk://templates",
+            "list_brand_kit": "cutdesk://brand-kit",
+        }
+        client = _client()
+        for name, uri in mirror.items():
+            text, _body = _read(uri)
+            expected = json.loads(text)
+            response = client.post("/tools/" + name, json={}, headers=_auth_header())
+            assert response.status_code == 200, response.text
+            assert response.json()["result"] == expected
+
+
 def test_unreadable_brand_kit_returns_resource_error_not_500(tmp_path):
     missing = tmp_path / "missing-brand.json"
     with mock.patch.object(sys.modules["visual.overlay"], "load_brand_manifest",
