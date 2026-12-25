@@ -67,7 +67,7 @@ def _export_audio(args: Job) -> Job:
     import engine.audio_export
     if fmt not in engine.audio_export.FORMATS:
         raise ValueError(
-            "export_audio: unknown format '{}'; valid formats are m4a, mp3, wav".format(fmt)
+            "export_audio: unknown format '{}'; valid formats are flac, m4a, mp3, wav".format(fmt)
         )
     loudness = float(args["loudness"]) if args.get("loudness") is not None else None
     from project import store

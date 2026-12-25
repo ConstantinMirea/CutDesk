@@ -1,5 +1,7 @@
 """Tests for the CutDesk in-process render job queue."""
 
+import errno
+import os
 from pathlib import Path
 import sys
 import time
@@ -118,4 +120,37 @@ def test_failed_job_records_error_field_and_retry_clears_it():
     assert done.status == "done"
     assert done.error is None
     assert len(attempts) == 2
+
+
+def test_persist_retries_errno_32_then_succeeds(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs, "_jobs_dir", lambda: tmp_path / "jobs")
+    real_replace = os.replace
+    calls = []
+
+    def flaky_replace(src, dst):
+        calls.append((src, dst))
+        if len(calls) <= 2:
+            raise OSError(32, "The process cannot access the file because it is being used by another process")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    jobs._persist(jobs.Job(job_id="retry32"))
+    assert len(calls) == 3
+    assert (tmp_path / "jobs" / "retry32.json").exists()
+
+
+def test_persist_does_not_retry_other_oserrors(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs, "_jobs_dir", lambda: tmp_path / "jobs")
+    calls = []
+
+    def failing_replace(src, dst):
+        calls.append((src, dst))
+        raise OSError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    job = jobs.Job(job_id="no-retry")
+    jobs._persist(job)
+    assert len(calls) == 1
+    assert not (tmp_path / "jobs" / "no-retry.json").exists()
+    assert any("persist failed:" in log for log in job.logs)
 

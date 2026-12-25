@@ -111,7 +111,15 @@ def _persist(job: Job) -> None:
         directory.mkdir(parents=True, exist_ok=True)
         tmp_path = directory / f"{job.job_id}.json.tmp"
         tmp_path.write_text(json.dumps(record), encoding="utf-8")
-        os.replace(tmp_path, directory / f"{job.job_id}.json")
+        destination = directory / f"{job.job_id}.json"
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, destination)
+                break
+            except OSError as err:
+                if getattr(err, "errno", None) != 32 or attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
     except (OSError, engine_config.ConfigError) as err:
         try:
             job.log(f"persist failed: {err}")
