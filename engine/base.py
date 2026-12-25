@@ -211,7 +211,10 @@ class FfmpegEngine:
             )
             measured = compose.measure_loudness_pass(primary, media) if media else {}
         if measured:
-            primary = compose.substitute_loudnorm(primary, measured)
+            primary = compose.substitute_loudnorm(
+                primary, measured,
+                integrated_lufs=compose._project_loudness_target({"project": project}),
+            )
         nvdec = self._nvdec_enabled()
         if nvdec:
             primary = self._insert_hwaccel(primary)

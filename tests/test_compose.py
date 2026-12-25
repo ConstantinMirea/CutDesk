@@ -333,6 +333,17 @@ def test_substitute_loudnorm_two_pass():
     assert compose.substitute_loudnorm(argv, {}) == argv
 
 
+def test_substitute_loudnorm_keeps_project_target():
+    """Pass 2 keeps a project-saved -12 target instead of the -14 default."""
+    measured = {"input_i": -14.0, "input_tp": -1.0, "input_lra": 11.0,
+                "input_thresh": -24.0, "target_offset": 0.0}
+    argv = ["ffmpeg", "-filter_complex", "loudnorm=I=-12:TP=-1:LRA=11", "-f", "mp4", "out"]
+    updated = compose.substitute_loudnorm(argv, measured, integrated_lufs=-12)
+    assert updated[2].startswith("loudnorm=I=-12:")
+    assert "measured_I=" in updated[2]
+    assert not updated[2].startswith("loudnorm=I=-14:")
+
+
 def test_render_manifest_sidecar_written(monkeypatch, tmp_path, isolated_config):
     """A successful render writes <output>.render.json with argv and hashes."""
     assets = make_assets(tmp_path)

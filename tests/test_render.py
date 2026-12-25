@@ -464,6 +464,62 @@ def _write_render_config(tmp_path, text):
     return config_module
 
 
+def _stereo_timeline_project(tmp_path, target):
+    """A2234 fixture: 14.0 s video clip plus a stereo music clip ending at 9.0 s."""
+    import hashlib
+
+    def asset(name, duration, is_video):
+        path = tmp_path / name
+        path.write_bytes(b"bytes-" + name.encode())
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        probe = {"duration": duration, "audio_codec": "aac", "audio_channels": 2}
+        if is_video:
+            probe.update({"width": 1920, "height": 1080})
+        return digest, {digest: {"path": str(path), "sha256": digest, "probe": probe}}
+
+    v_digest, assets = asset("v.mp4", 14.0, True)
+    m_digest, music_assets = asset("m.wav", 9.0, False)
+    assets.update(music_assets)
+    project = {
+        "name": "stereo-timeline", "work_dir": str(tmp_path),
+        "tracks": [
+            {"track_id": "v0", "kind": "video", "clips": [
+                {"clip_id": "c1", "asset_ref": v_digest, "src_in": 0.0, "src_out": 14.0,
+                 "tl_in": 0.0, "tl_out": 14.0}]},
+            {"track_id": "music", "kind": "music", "clips": [
+                {"clip_id": "c2", "asset_ref": m_digest, "src_in": 0.0, "src_out": 9.0,
+                 "tl_in": 0.0, "tl_out": 9.0}]},
+        ],
+        "assets": assets,
+        "render_settings": {"loudness": {"target_integrated_lufs": target}},
+    }
+    return project, assets
+
+
+def _build_plan_stereo(tmp_path, target):
+    compose = render_module.compose
+    project, assets = _stereo_timeline_project(tmp_path, target)
+    argv = compose.build_render_plan(
+        project, get_preset("shorts"), assets, config={"prefer": "libx264"})
+    return _filtergraph_of(argv)
+
+
+def test_build_render_plan_stereo_full_timeline_loudness_minus14(tmp_path):
+    graph = _build_plan_stereo(tmp_path, -14)
+    audio = graph.rsplit(";", 1)[-1]
+    assert audio.endswith("[audioout]")
+    assert "aformat=channel_layouts=stereo[audioout]" in audio
+    assert "apad=whole_dur=14" in audio
+    assert "atrim=end=14" in audio
+    assert "loudnorm=I=-14" in audio
+
+
+def test_build_render_plan_stereo_loudness_minus12(tmp_path):
+    graph = _build_plan_stereo(tmp_path, -12)
+    assert "loudnorm=I=-12" in graph
+    assert "loudnorm=I=-14" not in graph
+
+
 def test_default_config_render_writes_under_output_dir(monkeypatch, tmp_path):
     work = tmp_path / "work"
     _write_render_config(tmp_path, f"[paths]\nwork_dir = '{work}'\n")
