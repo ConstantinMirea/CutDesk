@@ -41,7 +41,6 @@ import cutdesk_mcp.tools_render
 import cutdesk_mcp.tools_speech
 import cutdesk_mcp.tools_timeline
 import cutdesk_mcp.tools_visual
-import cutdesk_mcp.resources
 
 Job = Dict[str, Any]
 Handler = Callable[[Job], Job]
@@ -89,7 +88,6 @@ def _build_registry() -> Dict[str, Tuple[Dict[str, Any], Handler]]:
     cutdesk_mcp.tools_audio.register(registry)
     cutdesk_mcp.tools_speech.register(registry)
     cutdesk_mcp.tools_io.register(registry)
-    cutdesk_mcp.resources.register(registry)
     import engine.plugins
     engine.plugins.load_plugins(registry)
     # Final refresh, last regardless of module order: some register() calls

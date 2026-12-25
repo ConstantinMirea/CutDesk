@@ -9,16 +9,21 @@ from pathlib import Path
 from typing import Any
 
 
-def run_command(cmd: list[str]) -> str:
+def run_command(cmd: list[str], merge_stderr: bool = False) -> str:
     """Run an external command and return its standard output as text.
 
     The single shared command runner for the engine layer: output is decoded
     as UTF-8 with replacement characters so foreign media filenames in tool
-    output never raise UnicodeDecodeError.
+    output never raise UnicodeDecodeError. With ``merge_stderr=True`` the
+    standard error is appended after the standard output, for tools (such as
+    ffmpeg's filter stats) that report on stderr.
     """
-    return subprocess.run(
+    result = subprocess.run(
         cmd, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace"
-    ).stdout
+    )
+    if merge_stderr:
+        return result.stdout + result.stderr
+    return result.stdout
 
 
 def _sha256(path: Path) -> str:

@@ -220,7 +220,7 @@ def setup_module() -> None:
     jobs.submit.side_effect = _fake_submit
 
     platforms = sys.modules["presets.platforms"]
-    platforms.get_preset.return_value = types.SimpleNamespace(name="shorts")
+    platforms.get_preset.return_value = types.SimpleNamespace(name="shorts", width=1080, height=1920)
     platforms.PLATFORMS = {"shorts": platforms.get_preset.return_value}
 
     overlay = sys.modules["visual.overlay"]
