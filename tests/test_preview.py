@@ -35,7 +35,7 @@ def _wait_done(job_id, timeout=10.0):
 def _record_argv(tmp_path, monkeypatch, stdout=""):
     calls = []
 
-    def fake_run_command(argv):
+    def fake_run_command(argv, **kwargs):
         calls.append(list(argv))
         output = argv[-1]
         if str(output).endswith((".png", ".mp4", ".png")) or output.endswith("-"):
