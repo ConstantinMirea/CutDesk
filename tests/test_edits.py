@@ -202,3 +202,34 @@ def test_from_project_duplicate_ids_and_persisted_counter_do_not_raise():
     low = _saved_project({"video": ["clip-4"]}, next_clip_number=2)
     assert TimelineProject.from_project(low).add_clip(
         "video", "media/two.mp4", 0.0, 1.0, 10.0) == "clip-5"
+
+
+def test_from_project_uses_preset_dimensions():
+    project = _saved_project({"video": ["clip-1"]}, preset="youtube-1080")
+    timeline = TimelineProject.from_project(project)
+    assert timeline.width == 1920
+    assert timeline.height == 1080
+    for preset, dimensions in (
+        ("youtube-4k", (3840, 2160)),
+        ("reels", (1080, 1920)),
+        ("shorts", (1080, 1920)),
+        ("tiktok", (1080, 1920)),
+        ("instagram-4x5", (1080, 1350)),
+        ("unknown", (1080, 1920)),
+    ):
+        loaded = TimelineProject.from_project(_saved_project({"video": ["clip-1"]}, preset=preset))
+        assert (loaded.width, loaded.height) == dimensions
+
+
+def test_trim_and_split_video_clip_do_not_move_audio_clip():
+    project = TimelineProject()
+    video_id = project.add_clip("video", "v1", 0.0, 5.0, 0.0)
+    project.add_clip("audio", "a1", 0.0, 5.0, 0.0)
+    # Overlapping audio clips: a cross-track de-overlap after a video edit
+    # would push the second audio clip to 5.0; it must keep its start.
+    project.add_clip("audio", "a2", 0.0, 5.0, 2.0)
+    project.trim(video_id, new_in=0.0, new_out=2.0)
+    tracks = {track["id"]: track for track in project.tracks}
+    assert [clip["at"] for clip in tracks["audio"]["clips"]] == [0.0, 2.0]
+    project.split(video_id, 1.0)
+    assert [clip["at"] for clip in tracks["audio"]["clips"]] == [0.0, 2.0]
