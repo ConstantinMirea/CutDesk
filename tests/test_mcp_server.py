@@ -1110,6 +1110,7 @@ def test_delete_missing_project_404_and_dry_run_unchanged():
                               headers=AUTH_HEADER)
         assert response.status_code == 404, response.text
         assert "project 'nope' not found" in response.json()["error"]
+        assert response.json()["deleted"] is False
         assert "D:\\" not in response.text
         assert "\\" not in response.text
 
@@ -1124,6 +1125,15 @@ def test_delete_missing_project_404_and_dry_run_unchanged():
     finally:
         store.delete_project.side_effect = None
         store.delete_project.return_value = None
+
+
+def test_malformed_json_body_returns_400():
+    client = _client()
+    response = client.post("/tools/trim", content=b'{"project_id": ',
+                          headers={**AUTH_HEADER, "content-type": "application/json"})
+    assert response.status_code == 400, response.text
+    assert "not valid JSON" in response.json()["error"]
+    assert "trim requires" not in response.json()["error"]
 
 
 def test_unknown_legacy_tool_returns_404():
