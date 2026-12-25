@@ -399,7 +399,7 @@ def qc_basic(output, preset=None, loudness_target=-14.0):
             "-vf", "blackdetect=d=0.5:pix_th=0.10",
             "-af", "silencedetect=n=-50dB:d=0.5,ebur128",
             "-f", "null", "-",
-        ]
+        ], merge_stderr=True
     ) or ""
     items = []
     if "black_start:" in text:
@@ -415,7 +415,16 @@ def qc_basic(output, preset=None, loudness_target=-14.0):
         items.append({"check": "silencedetect", "status": "pass",
                       "detail": "no silence segments detected"})
     if preset is not None:
-        match = re.search(r"\b(\d+)x(\d+)\b", text)
+        # The resolution to compare is the input video stream's, not the first
+        # NxM anywhere in ffmpeg's log (other lines can carry other sizes).
+        video_lines = [line for line in text.splitlines() if "Video:" in line]
+        match = None
+        for line in reversed(video_lines):
+            match = re.search(r"\b(\d+)x(\d+)\b", line)
+            if match:
+                break
+        if match is None:
+            match = re.search(r"\b(\d+)x(\d+)\b", text)
         if match and (int(match.group(1)), int(match.group(2))) != (int(preset.width), int(preset.height)):
             items.append({"check": "duration_resolution", "status": "fail",
                           "detail": "reported resolution {}x{} differs from preset '{}' {}x{}".format(
@@ -430,7 +439,11 @@ def qc_basic(output, preset=None, loudness_target=-14.0):
     else:
         items.append({"check": "duration_resolution", "status": "pass",
                       "detail": "no preset given; resolution check skipped"})
-    loud_matches = re.findall(r"I:\s*(-?[\d.]+)\s*LUFS", text)
+    # Prefer the ebur128 Summary's integrated value over the per-frame
+    # running I: lines; fall back to the last I: line when there is no Summary.
+    summary = text.rpartition("Summary:")[2] if "Summary:" in text else ""
+    loud_matches = re.findall(r"I:\s*(-?[\d.]+)\s*LUFS", summary) or re.findall(
+        r"I:\s*(-?[\d.]+)\s*LUFS", text)
     if loud_matches:
         integrated = float(loud_matches[-1])
         if abs(integrated - float(loudness_target)) > 1.0:
