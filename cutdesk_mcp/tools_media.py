@@ -213,7 +213,8 @@ def _set_fit(args: Job) -> Job:
                                "fit mode '{}' would be saved for project '{}'".format(mode, project_id))
     _save_render_settings(project_id, "fit", mode)
     settings = _saved_render_settings(project_id)
-    filter_text = _fit_filter_preview(mode)
+    from project import store
+    filter_text = _fit_filter_preview(mode, _project_dimensions(store.open_project(project_id)))
     return {"result": {"project_id": project_id, "render_settings": settings,
                        "filter": filter_text},
             "note": "Saved fit mode '{}' for project '{}'.".format(mode, project_id)}
@@ -229,16 +230,18 @@ def _fit_modes() -> tuple:
         return ("crop", "pad", "blur-pad")
 
 
-def _fit_filter_preview(mode: str) -> str:
+def _fit_filter_preview(mode: str, dimensions=(1080, 1920)) -> str:
     """Return the effective fit filter fragment for *mode*.
 
     engine.compose is lazily imported; an unknown mode gives a clear fix-it
-    error instead of a crash.
+    error instead of a crash. *dimensions* is the project's preset
+    (width, height), defaulting to 1080x1920 when no project is given.
     """
+    width, height = dimensions
     try:
         from engine import compose as compose_module
 
-        return compose_module._fit_filter(mode, 1080, 1920)  # noqa: SLF001
+        return compose_module._fit_filter(mode, width, height)  # noqa: SLF001
     except ValueError as error:
         raise ValueError("set_fit: {}; expected one of crop, pad, blur-pad".format(error)) from None
     except Exception as error:  # pragma: no cover - defensive

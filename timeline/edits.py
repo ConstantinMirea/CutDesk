@@ -59,6 +59,19 @@ def _clip_id_number(clip_id):
     return int(match.group(1)) if match else None
 
 
+def _preset_dimensions(preset):
+    """Return (width, height) for *preset*; unknown presets stay 1080x1920."""
+    dimensions = {
+        "youtube-1080": (1920, 1080),
+        "youtube-4k": (3840, 2160),
+        "reels": (1080, 1920),
+        "shorts": (1080, 1920),
+        "tiktok": (1080, 1920),
+        "instagram-4x5": (1080, 1350),
+    }
+    return dimensions.get(str(preset or ""), (1080, 1920))
+
+
 def split_clip_fades(first, second):
     """Keep fades only on the outer edges of a split (A2002).
 
@@ -98,7 +111,8 @@ class TimelineProject:
 
     @classmethod
     def from_project(cls, project, engine=None):
-        instance = cls(width=1080, height=1920, engine=engine)
+        width, height = _preset_dimensions(project.get("preset"))
+        instance = cls(width=width, height=height, engine=engine)
         instance.edl_version = project["version"]
         instance.tracks = []
         highest_number = 0
@@ -244,7 +258,7 @@ class TimelineProject:
         self.edl_version += 1
 
     def trim(self, clip_id, new_in=None, new_out=None):
-        _, clip = self._find_clip(clip_id)
+        track, clip = self._find_clip(clip_id)
         if clip is None:
             raise KeyError(clip_id)
         in_point = clip["in_point"] if new_in is None else new_in
@@ -253,7 +267,7 @@ class TimelineProject:
         clip["in_point"] = float(in_point)
         clip["out_point"] = float(out_point)
         self.edl_version += 1
-        self._deoverlap_all()
+        self._deoverlap_track(track)
 
     def split(self, clip_id, at):
         track, clip = self._find_clip(clip_id)
@@ -284,7 +298,7 @@ class TimelineProject:
         clips = track["clips"]
         clips.insert(clips.index(clip) + 1, second_clip)
         self.edl_version += 1
-        self._deoverlap_all()
+        self._deoverlap_track(track)
         return second_clip["id"]
 
     # Alias named in A1983 spec.
@@ -436,14 +450,17 @@ class TimelineProject:
         self.tracks = [self._find_track(tid) for tid in track_ids]
         self.edl_version += 1
 
+    def _deoverlap_track(self, track):
+        ordered = sorted(track["clips"], key=lambda c: c["at"])
+        prev_end = None
+        for clip in ordered:
+            if prev_end is not None and clip["at"] < prev_end:
+                clip["at"] = float(prev_end)
+            prev_end = clip["at"] + self._clip_timeline_duration(clip)
+
     def _deoverlap_all(self):
         for track in self.tracks:
-            ordered = sorted(track["clips"], key=lambda c: c["at"])
-            prev_end = None
-            for clip in ordered:
-                if prev_end is not None and clip["at"] < prev_end:
-                    clip["at"] = float(prev_end)
-                prev_end = clip["at"] + self._clip_timeline_duration(clip)
+            self._deoverlap_track(track)
 
     def _clip_timeline_duration(self, clip):
         speed = float(clip.get("speed", 1.0) or 1.0)

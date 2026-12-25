@@ -202,3 +202,34 @@ def test_from_project_duplicate_ids_and_persisted_counter_do_not_raise():
     low = _saved_project({"video": ["clip-4"]}, next_clip_number=2)
     assert TimelineProject.from_project(low).add_clip(
         "video", "media/two.mp4", 0.0, 1.0, 10.0) == "clip-5"
+
+
+def test_from_project_uses_preset_dimensions():
+    project = _saved_project({"video": ["clip-1"]}, preset="youtube-1080")
+    timeline = TimelineProject.from_project(project)
+    assert timeline.width == 1920
+    assert timeline.height == 1080
+    for preset, dimensions in (
+        ("youtube-4k", (3840, 2160)),
+        ("reels", (1080, 1920)),
+        ("shorts", (1080, 1920)),
+        ("tiktok", (1080, 1920)),
+        ("instagram-4x5", (1080, 1350)),
+        ("unknown", (1080, 1920)),
+    ):
+        loaded = TimelineProject.from_project(_saved_project({"video": ["clip-1"]}, preset=preset))
+        assert (loaded.width, loaded.height) == dimensions
+
+
+def test_trim_and_split_video_clip_do_not_move_audio_clip():
+    project = TimelineProject()
+    video_id = project.add_clip("video", "v1", 0.0, 5.0, 0.0)
+    project.add_clip("audio", "a1", 0.0, 5.0, 2.0)
+    # Trim the video clip so its end precedes the audio start; de-overlap
+    # must stay on the video track only.
+    project.trim(video_id, new_in=0.0, new_out=2.0)
+    tracks = {track["id"]: track for track in project.tracks}
+    assert tracks["audio"]["clips"][0]["at"] == 2.0
+    # Split the video clip; the audio clip still keeps its start.
+    project.split(video_id, 1.0)
+    assert tracks["audio"]["clips"][0]["at"] == 2.0
