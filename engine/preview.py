@@ -442,7 +442,7 @@ def qc_basic(output, preset=None, loudness_target=-14.0):
                           "detail": "integrated loudness {} LUFS within 1.0 of target {} LUFS".format(
                               integrated, loudness_target)})
     else:
-        items.append({"check": "loudness", "status": "pass",
+        items.append({"check": "loudness", "status": "fail",
                       "detail": "no integrated loudness reported"})
     statuses = [item["status"] for item in items]
     overall = "fail" if "fail" in statuses else ("warn" if "warn" in statuses else "pass")

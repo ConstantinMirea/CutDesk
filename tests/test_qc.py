@@ -193,6 +193,21 @@ def test_checks_contains_exactly_five_ffmpeg_checks():
     ]
 
 
+def test_qc_basic_loudness_missing_fails(monkeypatch):
+    import engine.preview as preview
+    import engine.ffmpeg as ffmpeg_mod
+    # No black_start, no silence_start, no "I: ... LUFS" line.
+    monkeypatch.setattr(ffmpeg_mod, "run_command", lambda *args, **kwargs: "Duration: 00:00:01.00, start: 0.000000\n")
+    # preview bound its own ffmpeg module object; patch through it too.
+    monkeypatch.setattr(preview.ffmpeg, "run_command", lambda *args, **kwargs: "Duration: 00:00:01.00, start: 0.000000\n")
+    result = preview.qc_basic("x.mp4")
+    loudness = [item for item in result["items"] if item["check"] == "loudness"]
+    assert len(loudness) == 1
+    assert loudness[0]["status"] == "fail"
+    assert loudness[0]["detail"] == "no integrated loudness reported"
+    assert result["overall"] == "fail"
+
+
 def test_qc_overall_on_clean_fixture(clean_fixture):
     result = qc(clean_fixture)
     assert result["passed"] is True

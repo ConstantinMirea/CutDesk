@@ -1179,6 +1179,43 @@ def _stage_transitions(ctx: dict[str, Any]) -> None:
             _validate_transition(clip)
 
 
+def _finished_timeline_duration(ctx: dict[str, Any]) -> float:
+    """Finished (post-transition) timeline duration, as the video join produces.
+
+    Sums the effective leg durations of every video leg and subtracts each
+    xfade duration (an xfade overlaps the two legs by that amount); gaps and
+    picture clips share the same leg rule, so audio padded/trimmed to this
+    value covers exactly the rendered picture.
+    """
+    total = 0.0
+    for position, entry in enumerate(ctx.get("video_inputs") or []):
+        total += _leg_duration(entry)
+        if position:
+            transition = _transition_of(entry)
+            if transition is not None:
+                total -= max(0.0, float(transition.get("duration", 0.0) or 0.0))
+    return max(0.0, total)
+
+
+def _project_loudness_target(ctx: dict[str, Any]):
+    """Saved project loudness target (LUFS), or None to use the default."""
+    loudness = (ctx["project"].get("render_settings") or {}).get("loudness")
+    if isinstance(loudness, dict):
+        value = loudness.get("target_integrated_lufs")
+        if value is not None:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _audioout_tail(ctx: dict[str, Any]) -> str:
+    """Stereo, full-timeline suffix appended after loudnorm/anull on [audioout] branches."""
+    duration = _finished_timeline_duration(ctx)
+    return f",apad=whole_dur={duration:g},atrim=end={duration:g},aformat=channel_layouts=stereo"
+
+
 def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     """Assemble the final -filter_complex: fit, logo overlay, captions, duck, loudnorm.
 
@@ -1335,7 +1372,7 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
         else:
             music_label = music_labels[0]
         graph.append(build_duck_filter("[speechbus]", music_label, **_duck_kwargs(duck)))
-        graph.append(f"[ducked]aresample=48000,{loudnorm_filter(measured=ctx.get('measured'))}[audioout]")
+        graph.append(f"[ducked]aresample=48000,{loudnorm_filter(integrated_lufs=_project_loudness_target(ctx), measured=ctx.get('measured'))}{_audioout_tail(ctx)}[audioout]")
     else:
         # No duck stage: speech and music simply mix (music-only projects pass
         # the music through unducked).
@@ -1343,11 +1380,11 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
         if mix_labels:
             graph.append(_mix_labels(mix_labels, "[amixout]"))
             if ctx.get("speech_all_silent") and not music_labels:
-                graph.append("[amixout]aresample=48000,anull[audioout]")
+                graph.append(f"[amixout]aresample=48000,anull{_audioout_tail(ctx)}[audioout]")
             else:
-                graph.append(f"[amixout]aresample=48000,{loudnorm_filter(measured=ctx.get('measured'))}[audioout]")
+                graph.append(f"[amixout]aresample=48000,{loudnorm_filter(integrated_lufs=_project_loudness_target(ctx), measured=ctx.get('measured'))}{_audioout_tail(ctx)}[audioout]")
         else:
-            graph.append("anullsrc=r=48000:cl=stereo:d=1,aresample=48000,anull[audioout]")
+            graph.append(f"anullsrc=r=48000:cl=stereo:d=1,aresample=48000,anull{_audioout_tail(ctx)}[audioout]")
     if wave_labels:
         graph.append(_mix_labels(wave_labels, "[wavesrc]"))
     elif waveform is not None:
@@ -1602,18 +1639,27 @@ def measure_loudness_pass(argv: list[str], media_path, runner=None) -> dict:
     return measured if isinstance(measured, dict) else {}
 
 
-def substitute_loudnorm(argv: list[str], measured: dict) -> list[str]:
-    """Pass 2: replace the one-pass loudnorm filter with the measured one."""
+def substitute_loudnorm(argv: list[str], measured: dict, integrated_lufs: float = None) -> list[str]:
+    """Pass 2: replace the one-pass loudnorm filter with the measured one.
+
+    *integrated_lufs* carries the project-saved target through both passes;
+    when the argv's one-pass filter was built with a different target, the
+    generic default is not found, so scan for any loudnorm=I=... filter and
+    rebuild it with the target and the measurement.
+    """
     if not measured:
         return list(argv)
-    one_pass = loudnorm_filter()
-    two_pass = loudnorm_filter(measured=measured)
+    one_pass = loudnorm_filter(integrated_lufs=integrated_lufs)
+    two_pass = loudnorm_filter(integrated_lufs=integrated_lufs, measured=measured)
     if one_pass == two_pass:
         return list(argv)
     updated = list(argv)
+    pattern = re.compile(r"loudnorm=I=[^:;,]+(?::TP=[^:;,]+:LRA=[^:;,]+)?")
     for index, value in enumerate(updated):
         if one_pass in value:
             updated[index] = value.replace(one_pass, two_pass)
+        elif "loudnorm=I=" in value:
+            updated[index] = pattern.sub(two_pass, value, count=1)
     return updated
 
 
