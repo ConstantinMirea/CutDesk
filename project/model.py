@@ -7,7 +7,7 @@ import json
 
 PROJECT_SCHEMA_VERSION = 1
 
-RENDER_SETTING_KEYS = ("overlay", "duck", "loudness", "captions", "fit", "ass_path", "logo", "ken_burns", "cleanup", "text", "layout")
+RENDER_SETTING_KEYS = ("overlay", "duck", "loudness", "captions", "fit", "ass_path", "logo", "ken_burns", "cleanup", "text", "layout", "waveform")
 
 _PROJECT_KEYS = ("name", "preset", "version", "created_at", "tracks", "overlays", "asset_refs", "schema_version", "render_settings")
 _TRACK_KEYS = ("track_id", "kind", "clips")

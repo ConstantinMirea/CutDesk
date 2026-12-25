@@ -65,6 +65,8 @@ def build_audio_export_plan(project: dict, output_format, loudness, output_path)
 
     from engine import render as engine_render
 
+    settings = {key: value for key, value in (project.get("render_settings") or {}).items() if key != "waveform"}
+    project = {**project, "render_settings": settings}  # a sound file has no picture for the waveform
     assets = engine_render._resolve_render_assets(project)
     plan = compose.build_render_plan(project, platforms.get_preset("shorts"), assets)
     idx = plan.index("-filter_complex")

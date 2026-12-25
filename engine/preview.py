@@ -116,7 +116,44 @@ def _slice_project_to_range(project, start_value, end_value):
         kept_overlays.append(overlay)
     if "overlays" in sliced:
         sliced["overlays"] = kept_overlays
+    _shift_render_settings(sliced, start_value, end_value)
     return sliced
+
+
+def _shift_render_settings(sliced, start_value, end_value):
+    """Move everything in render_settings that has a time (waveform, lower thirds, captions) along with the range."""
+    settings = sliced.get("render_settings")
+    if not isinstance(settings, dict) or start_value <= 0:
+        return
+    if isinstance(settings.get("waveform"), dict):
+        from visual import waveform
+
+        moved = waveform.shift(settings["waveform"], start_value, end_value)
+        if moved is None:
+            del settings["waveform"]
+        else:
+            settings["waveform"] = moved
+    if isinstance(settings.get("text"), list):
+        kept = []
+        for item in settings["text"]:
+            if isinstance(item, dict) and item.get("in") is not None and item.get("out") is not None:
+                if float(item["out"]) <= start_value or float(item["in"]) >= end_value:
+                    continue
+                item = {**item, "in": max(0.0, float(item["in"]) - start_value), "out": float(item["out"]) - start_value}
+            kept.append(item)
+        settings["text"] = kept
+    for key in ("caption_path", "ass_path"):
+        if settings.get(key):
+            from engine import compose
+
+            try:
+                script = Path(settings[key]).read_text(encoding="utf-8")
+                target = _work_dir(sliced) / "previews" / "captions-{}.ass".format(uuid4().hex[:8])
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(compose._shift_ass_script(script, [(0.0, start_value)]), encoding="utf-8")
+                settings[key] = str(target)
+            except (OSError, UnicodeDecodeError):
+                pass  # the render itself says what is wrong with the caption file
 
 
 def _drop_hwaccel(command):
@@ -170,7 +207,9 @@ def render_range(project, start, end, preset="preview"):
     engine = get_engine(config.get_config())
     plan = engine_render.prepare_render_plan(
         engine, sliced_project, resolved, render_assets, out,
-        resolved.video_codec, None, end_value - start_value,
+        # CPU only, as promised: the other presets name an Nvidia encoder, which fails on a machine without such a card.
+        "libx264" if engine_render._is_gpu_codec(resolved.video_codec) else resolved.video_codec,
+        None, end_value - start_value,
     )
     command = _drop_hwaccel(plan["command"])
 
@@ -182,8 +221,56 @@ def render_range(project, start, end, preset="preview"):
     return _load_jobs_module().submit(work)
 
 
+def _picture_clips(project):
+    return [clip for track in project.get("tracks") or [] if isinstance(track, dict)
+            and str(track.get("kind", "")).lower() not in ("audio", "voice", "music")
+            for clip in track.get("clips") or [] if isinstance(clip, dict)]
+
+
+def _joins(clip):
+    """Seconds this clip overlaps the one before it (0 without a transition)."""
+    transition = clip.get("transition")
+    if not isinstance(transition, dict) or transition.get("type") in (None, "cut"):
+        return 0.0
+    return float(transition.get("duration", 0) or 0)
+
+
+def _timeline_frame_command(project, t_value, duration, out):
+    """ffmpeg argv for the picture of the finished video at *t_value*, in the project's own format.
+
+    The same filtergraph as a render. It starts three seconds early, so waveform and loudness have settled, or at the start of
+    the clip there when a zoom, fade or transition counts from its beginning.
+    """
+    from engine import render as engine_render
+    from engine.base import get_engine
+    from presets import platforms
+
+    name = str(project.get("preset") or "")
+    preset = platforms.PLATFORMS.get({"youtube": "youtube-1080"}.get(name, name)) or platforms.get_preset("shorts")
+    clips = _picture_clips(project)
+    begin = max(0.0, t_value - 3.0)
+    moving = (project.get("render_settings") or {}).get("ken_burns") or any(
+        clip.get(key) for clip in clips for key in ("transition", "fade_in_s", "fade_out_s", "ken_burns"))
+    if moving:
+        begin = max([float(c.get("tl_in", 0) or 0) for c in clips if float(c.get("tl_in", 0) or 0) <= begin], default=0.0)
+    part = _slice_project_to_range(project, begin, duration)
+    assets = engine_render._resolve_render_assets(part)
+    plan = engine_render.prepare_render_plan(get_engine(config.get_config()), part, preset, assets, out,
+                                             "libx264", None, duration - begin)
+    command = _drop_hwaccel(plan["command"])
+    graph = command.index("-filter_complex") + 1
+    text = command[graph]
+    if "anullsink" not in text and "[audioout]" in text:
+        text += ";[audioout]anullsink"
+    shorter = sum(_joins(c) for c in clips if begin < float(c.get("tl_in", 0) or 0) <= t_value)
+    whole = sum(_joins(c) for c in clips if float(c.get("tl_in", 0) or 0) > begin)
+    # At the very end there is no picture any more: take the last one.
+    at = max(0.0, min(t_value - begin - shorter, duration - begin - whole - 1.5 / preset.fps))
+    return command[:graph] + [text, "-map", "[_videoout]", "-ss", "{:.6f}".format(at), "-frames:v", "1", str(out)]
+
+
 def render_frame(project, t):
-    """Render one frame at *t* seconds to a PNG under ``<work_dir>/previews``."""
+    """Render the picture of the finished video at *t* seconds to a PNG under ``<work_dir>/previews``."""
     t_value = float(t)
     duration = _duration_seconds(project)
     if t_value < 0 or t_value > duration:
@@ -192,10 +279,13 @@ def render_frame(project, t):
                 t_value, duration
             )
         )
-    source = _project_source(project, "preview")
     out_dir = _work_dir(project) / "previews"
     out = out_dir / "{}-t{}.png".format(_sanitize(project.get("name", "preview")), t_value)
     out.parent.mkdir(parents=True, exist_ok=True)
+    if _picture_clips(project):
+        ffmpeg.run_command(_timeline_frame_command(project, t_value, duration, out))
+        return str(out)
+    source = _project_source(project, "preview")
     ffmpeg.run_command(
         ["ffmpeg", "-y", "-ss", str(t_value), "-i", str(source), "-frames:v", "1", str(out)]
     )

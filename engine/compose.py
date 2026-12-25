@@ -28,6 +28,7 @@ from audio.duck import build_duck_filter
 from audio.envelope import fade, set_volume
 from audio.loudness import loudnorm_filter, measure_loudness
 from engine import config as engine_config
+from visual.waveform import build_filters as build_waveform_filters
 from visual.overlay import (  # noqa: F401 - escape_filter_path re-exported
     escape_filter_path,
     load_brand_manifest,
@@ -403,7 +404,7 @@ def _stage_inputs(ctx: dict[str, Any]) -> None:
         argv.extend(["-ss", f"{src_in:.6f}", "-t", f"{duration:.6f}",
                      "-protocol_whitelist", "file", "-i", str(source)])
         index = argv.count("-i") - 1
-        entry = {"index": index, "clip": clip, "at": at, "end": at + duration}
+        entry = {"index": index, "clip": clip, "at": at, "end": at + duration, "track": track}
         if kind == "music" or (kind != "voice" and ducked_asset and str(clip.get("asset_ref") or "") == ducked_asset):
             # duck_music names its music by asset: it is music on any audio track, not only on one called "music".
             music_entries.append(entry)
@@ -424,7 +425,7 @@ def _stage_inputs(ctx: dict[str, Any]) -> None:
         if _clip_has_audio(clip, assets):
             if not voice_present:
                 at_ms = max(0, int(round(float(entry.get("start", 0) or 0) * 1000)))
-                speech_entries.append({"index": entry["index"], "clip": clip,
+                speech_entries.append({"index": entry["index"], "clip": clip, "track": entry.get("track"),
                                        "at": at_ms / 1000.0,
                                        "end": entry["end"]})
             continue
@@ -488,6 +489,37 @@ def _stage_logo(ctx: dict[str, Any]) -> None:
         # safe_zone off: the logo rides the frame corner, no safe margins.
         geometry = dict(geometry, x=0, y=0)
     ctx["logo_geometry"] = (geometry, opacity)
+
+
+def _waveform_settings(ctx: dict[str, Any]) -> dict | None:
+    """The saved waveform, or None: not set, or its track has no sound in this render."""
+    settings = (ctx["project"].get("render_settings") or {}).get("waveform")
+    if not isinstance(settings, dict):
+        return None
+    if settings.get("source", "mix") == "mix":
+        return settings
+    entries = (ctx.get("speech_audio") or []) + (ctx.get("music_audio") or [])
+    return settings if any(_on_waveform_track(entry, settings) for entry in entries) else None
+
+
+def _on_waveform_track(entry: dict, settings: dict) -> bool:
+    """True when this audio entry stands on the track the waveform listens to (by its name or its kind)."""
+    track = entry.get("track") or {}
+    source = str(settings.get("source"))
+    return source in (str(track.get("track_id") or track.get("id") or ""), str(track.get("kind") or "").lower())
+
+
+def _tap(graph: list[str], labels: list[str], listen: list[bool]) -> tuple[list[str], list[str]]:
+    """Split the labels to listen to. Returns (labels for the mix, labels for the waveform); the sound stays the same."""
+    kept, tapped = [], []
+    for label, wanted in zip(labels, listen):
+        if wanted:
+            name = label.strip("[]")
+            graph.append(f"{label}asplit=2[{name}mix][{name}wave]")
+            tapped.append(f"[{name}wave]")
+            label = f"[{name}mix]"
+        kept.append(label)
+    return kept, tapped
 
 
 def _ass_time_to_seconds(text: str) -> float | None:
@@ -1205,6 +1237,17 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     graph.append("[vcat]null[_fit]")
 
     chain_in = "_fit"
+    shift_boundaries = _caption_shift_boundaries(ctx)
+    waveform = _waveform_settings(ctx)
+    if waveform is not None:
+        # Below the logo, the captions and the lower thirds. Its times are timeline times: transitions shorten the video.
+        shown = [None if waveform.get(key) is None else _output_time(shift_boundaries, float(waveform[key]))
+                 for key in ("start", "end")]
+        wave_filter, wave_overlay = build_waveform_filters(waveform, preset.width, preset.height, preset.fps, *shown)
+        # aresample: showwaves takes 16 bit only, and without a converter of its own it would turn the whole mix into 16 bit.
+        graph.append(f"[wavesrc]aresample=48000,{wave_filter}[wave]")
+        graph.append(f"[{chain_in}][wave]{wave_overlay}[_wave]")
+        chain_in = "_wave"
     logo_label = _logo_stream_label(ctx)
     if logo_label is not None:
         geometry, opacity = ctx["logo_geometry"]
@@ -1236,7 +1279,6 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     # A1928: every video xfade boundary is paired with an acrossfade for the
     # two clips' audio; the crossed audio replaces the two adelayed legs.
     boundary_audio_pairs: list = []
-    shift_boundaries = _caption_shift_boundaries(ctx)
     for position in range(1, len(video_inputs)):
         left_entry = video_inputs[position - 1]
         right_entry = video_inputs[position]
@@ -1249,8 +1291,8 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
                 and _clip_has_audio(left_clip, ctx["assets"])
                 and _clip_has_audio(right_clip, ctx["assets"])):
             boundary_audio_pairs.append((
-                {"input_index": left_entry["index"], "clip": left_clip},
-                {"input_index": right_entry["index"], "clip": right_clip},
+                {"input_index": left_entry["index"], "clip": left_clip, "track": left_entry.get("track")},
+                {"input_index": right_entry["index"], "clip": right_clip, "track": right_entry.get("track")},
                 float(transition.get("duration", 0.0) or 0.0),
             ))
     across_fragments: list = []
@@ -1264,10 +1306,22 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
         if entry.get("index") not in consumed_audio_inputs
     ]
     speech_fragments, speech_labels = _delayed_labels(speech_entries, preset, "sp", shift_boundaries)
-    speech_labels = speech_labels + across_labels
     music_fragments, music_labels = _delayed_labels(ctx.get("music_audio") or [], preset, "mu", shift_boundaries)
     graph.extend(speech_fragments)
     graph.extend(music_fragments)
+    wave_labels: list = []
+    if waveform is not None and waveform.get("source", "mix") != "mix":
+        across_tracks: list = []  # one chain of crossed clips per across label, see _acrossfade_fragments
+        for position, (left, right, _duration) in enumerate(boundary_audio_pairs):
+            if position == 0 or boundary_audio_pairs[position - 1][1]["input_index"] != left["input_index"]:
+                across_tracks.append([left])
+            across_tracks[-1].append(right)
+        speech_labels, tapped = _tap(graph, speech_labels, [_on_waveform_track(e, waveform) for e in speech_entries])
+        across_labels, crossed = _tap(graph, across_labels, [any(_on_waveform_track(side, waveform) for side in chain)
+                                                             for chain in across_tracks])
+        music_labels, played = _tap(graph, music_labels, [_on_waveform_track(e, waveform) for e in ctx.get("music_audio") or []])
+        wave_labels = tapped + crossed + played
+    speech_labels = speech_labels + across_labels
     duck = (ctx["project"].get("render_settings") or {}).get("duck")
     if duck is not None and music_labels:
         # Speech bus keyed by nothing else: the music bus is compressed by it.
@@ -1294,6 +1348,12 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
                 graph.append(f"[amixout]aresample=48000,{loudnorm_filter(measured=ctx.get('measured'))}[audioout]")
         else:
             graph.append("anullsrc=r=48000:cl=stereo:d=1,aresample=48000,anull[audioout]")
+    if wave_labels:
+        graph.append(_mix_labels(wave_labels, "[wavesrc]"))
+    elif waveform is not None:
+        # The whole mix, exactly as it is heard: the last audio filter ends in [audioout], a copy goes to the waveform.
+        graph[-1] = graph[-1].removesuffix("[audioout]") + "[mixout]"
+        graph.append("[mixout]asplit=2[wavesrc][audioout]")
     ctx["graph"] = graph
     return ";".join(graph)
 
@@ -1449,6 +1509,8 @@ def _resolve_logo_path(project: dict) -> str | None:
     legacy_path = render_settings.get("logo_path")
     if isinstance(legacy_path, str) and legacy_path:
         return legacy_path
+    if isinstance(render_settings.get("waveform"), dict):
+        return None  # a video with a waveform gets a logo only when overlay_logo asked for one
     manifest = project.get("_manifest")
     if "_manifest" not in project:
         # Only fall back to the live brand manifest when the project carries no

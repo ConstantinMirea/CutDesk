@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 def _number(value: float) -> str:
-    return str(int(value)) if float(value).is_integer() else str(value)
+    return str(int(float(value))) if float(value).is_integer() else str(value)
 
 
 TARGETS = {

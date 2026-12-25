@@ -508,7 +508,10 @@ def apply_preset_options(command, preset) -> list[str]:
             if idx < len(result):
                 fc = result[idx]
                 pos = fc.find("[_videoout]")
-                if pos != -1:
+                if "[wavesrc]" in fc:
+                    # The waveform needs the sound chains, also in a video without sound.
+                    result[idx] = fc + ";[audioout]anullsink"
+                elif pos != -1:
                     semi = fc.find(";", pos)
                     if semi != -1:
                         result[idx] = fc[:semi]

@@ -262,6 +262,37 @@ def _lower_third(args: Job) -> Job:
     return {"result": {"project_id": project_id, "text": item}, "note": "Lower third '{}' added to project '{}' from {} to {}.".format(name, project_id, float(start), float(end))}
 
 
+def _waveform_overlay(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "waveform_overlay"))
+    from cutdesk_mcp.tools_media import _project_dimensions
+    from project import store
+    from visual import waveform
+
+    project = store.open_project(project_id)
+    if args.get("clear"):
+        if _dry(args):
+            return _dry_run_result("waveform_overlay", {"project_id": project_id, "waveform": None},
+                                   "waveform would be removed from project '{}'".format(project_id))
+        removed = project.setdefault("render_settings", {}).pop("waveform", None) is not None
+        if removed:
+            store.save_project(project)
+        return {"result": {"project_id": project_id, "waveform": None, "removed": removed},
+                "note": ("Waveform removed from project '{}'." if removed else "Project '{}' had no waveform.").format(project_id)}
+    tracks = project.get("tracks") or []
+    settings = waveform.make_settings(args, _project_dimensions(project), [str(track["track_id"]) for track in tracks])
+    source = settings["source"]
+    where = "{}x{} at x={}, y={}".format(settings["width"], settings["height"], settings["x"], settings["y"])
+    if _dry(args):
+        return _dry_run_result("waveform_overlay", {"project_id": project_id, "waveform": settings},
+                               "waveform of '{}' would be shown on project '{}', {}".format(source, project_id, where))
+    project.setdefault("render_settings", {})["waveform"] = settings
+    store.save_project(project)
+    note = "Waveform of '{}' saved for project '{}', {}.".format(source, project_id, where)
+    if source != "mix" and not any(source in (str(t["track_id"]), str(t.get("kind")).lower()) and t.get("clips") for t in tracks):
+        note += " Track '{}' has no clips yet: the waveform appears once it has sound.".format(source)
+    return {"result": {"project_id": project_id, "waveform": settings}, "note": note}
+
+
 def _picture_in_picture(args: Job) -> Job:
     project_id = str(_require(args, "project_id", "picture_in_picture"))
     position = str(args.get("position", "top-right"))
@@ -288,7 +319,7 @@ def _picture_in_picture(args: Job) -> Job:
 
 
 def register(registry) -> None:
-    """Register the 6 visual tools on *registry*."""
+    """Register the visual tools on *registry*."""
     registry.add(
         "apply_lut",
         "Apply a .cube LUT to a project's video before the logo overlay.",
@@ -409,6 +440,35 @@ def register(registry) -> None:
             ["project_id", "name", "title", "in", "out"],
         ),
         _lower_third,
+        write=True,
+    )
+    from visual import waveform
+
+    default = waveform.DEFAULTS
+    registry.add(
+        "waveform_overlay",
+        "Show a live audio waveform on a project's video, below captions, lower thirds and the logo. Call it again to change it, "
+        "with clear=true to remove it. A project with a waveform gets the brand logo only when overlay_logo was used.",
+        _schema(
+            {
+                "project_id": {"type": "string"},
+                "source": {"type": "string", "default": default["source"], "description": "mix (everything that is heard), voice, music or a track id."},
+                "width": {"type": "integer", "default": default["width"], "minimum": 16, "description": "Pixels."},
+                "height": {"type": "integer", "default": default["height"], "minimum": 16, "description": "Pixels."},
+                "position": {"type": "string", "enum": list(waveform.POSITIONS), "description": "Named place. Default: bottom-right (x 1052, y 932 on 1920x1080), bottom-center on a vertical video."},
+                "x": {"type": "integer", "description": "Left edge in pixels of the project's frame; wins over position."},
+                "y": {"type": "integer", "description": "Top edge in pixels of the project's frame; wins over position."},
+                "mode": {"type": "string", "enum": list(waveform.MODES), "default": default["mode"]},
+                "colors": {"type": "string", "default": default["colors"], "description": "FFmpeg showwaves colours, one per channel, split by |."},
+                "scale": {"type": "string", "enum": list(waveform.SCALES), "default": default["scale"]},
+                "opacity": {"type": "number", "default": default["opacity"], "minimum": 0, "maximum": 1},
+                "start": {"type": "number", "description": "Timeline second from which the waveform is visible."},
+                "end": {"type": "number", "description": "Timeline second until which the waveform is visible."},
+                "clear": {"type": "boolean", "default": False, "description": "Remove the waveform."},
+            },
+            ["project_id"],
+        ),
+        _waveform_overlay,
         write=True,
     )
     registry.add(
