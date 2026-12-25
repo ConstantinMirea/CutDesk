@@ -126,7 +126,7 @@ def create_app() -> FastAPI:
         if request.headers.get("x-cutdesk-agent") and "agent" not in args:
             args = dict(args)
             args["agent"] = request.headers.get("x-cutdesk-agent")
-        entry = tools_module.TOOLS.get(name)
+        entry = tools_module.TOOLS.get(name) or getattr(app.state, "mcp_registry", {}).get(name)
         if entry is None:
             available = sorted(tools_module.TOOLS)
             return JSONResponse(

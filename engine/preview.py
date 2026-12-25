@@ -399,7 +399,7 @@ def qc_basic(output, preset=None, loudness_target=-14.0):
             "-vf", "blackdetect=d=0.5:pix_th=0.10",
             "-af", "silencedetect=n=-50dB:d=0.5,ebur128",
             "-f", "null", "-",
-        ]
+        ], merge_stderr=True
     ) or ""
     items = []
     if "black_start:" in text:
