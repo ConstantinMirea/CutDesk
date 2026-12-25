@@ -114,6 +114,17 @@ def build_overlay_filter(
     )
 
 
+def overlay_logo(timeline, logo_path, position="top-right", opacity=1.0) -> str:
+    """Build a logo overlay filter for *timeline* using its frame size.
+
+    Uses ``timeline.width`` / ``timeline.height`` (set from the project's
+    preset by ``TimelineProject.from_project``), so a 1920x1080 project
+    places the logo inside 1920x1080 rather than a portrait frame.
+    """
+    return build_overlay_filter(timeline.width, timeline.height, logo_path,
+                               position=position, opacity=opacity)
+
+
 def build_render_filtergraph(
     video_label,
     audio_labels,
