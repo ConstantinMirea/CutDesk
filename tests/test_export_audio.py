@@ -98,22 +98,58 @@ def test_plan_wav_audio_only(tmp_path):
     assert "-r" not in argv
 
 
+def _assert_no_video_chains(argv):
+    """Assert the plan's graph has no setpts chain and no video chain feeding amix."""
+    graph = _graph(argv)
+    assert "setpts" not in graph
+    chains = [chain.strip() for chain in graph.split(";") if chain.strip()]
+    for chain in chains:
+        if "amix=" in chain:
+            inputs = re.match(r"(?:\[[^\]]+\])+", chain)
+            assert inputs, f"amix chain without inputs: {chain!r}"
+            for label in re.findall(r"\[([^\]]+)\]", inputs.group(0)):
+                producer = next(
+                    (c for c in chains if re.search(r"\[" + re.escape(label) + r"\]\s*$", c)), None)
+                if producer is not None:
+                    assert ":v]" not in producer, f"video chain feeds amix: {producer!r}"
+                    assert "setpts" not in producer, f"setpts chain feeds amix: {producer!r}"
+    return graph
+
+
 def test_plan_formats_mp3_m4a_and_unknown(tmp_path):
     project = _project(tmp_path)
     mp3 = audio_export.build_audio_export_plan(project, "mp3", None, tmp_path / "o.mp3")
     assert "-c:a" in mp3 and mp3[mp3.index("-c:a") + 1] == "libmp3lame"
-    assert "-b:a" in mp3 and mp3[mp3.index("-b:a") + 1] == "192k"
+    assert "-b:a" in mp3 and mp3[mp3.index("-b:a") + 1] == "320k"
     assert "-f" in mp3 and mp3[mp3.index("-f") + 1] == "mp3"
     assert mp3[-1].endswith(".mp3")
 
     m4a = audio_export.build_audio_export_plan(project, "m4a", None, tmp_path / "o.m4a")
     assert m4a[m4a.index("-c:a") + 1] == "aac"
+    assert m4a[m4a.index("-b:a") + 1] == "192k"
     assert m4a[m4a.index("-f") + 1] == "ipod"
     assert m4a[-1].endswith(".m4a")
 
     with pytest.raises(ValueError) as excinfo:
         audio_export.build_audio_export_plan(project, "ogg", None, tmp_path / "o.ogg")
-    assert "valid formats are m4a, mp3, wav" in str(excinfo.value)
+    assert "valid formats are flac, m4a, mp3, wav" in str(excinfo.value)
+
+
+def test_plan_all_formats_have_no_video_chains(tmp_path):
+    project = _project(tmp_path)
+    for fmt in ("wav", "mp3", "m4a", "flac"):
+        _assert_no_video_chains(audio_export.build_audio_export_plan(
+            project, fmt, None, tmp_path / f"o.{fmt}"))
+
+
+def test_plan_flac(tmp_path):
+    assert audio_export._check_format("flac") == "flac"
+    flac = audio_export.build_audio_export_plan(
+        _project(tmp_path), "flac", None, tmp_path / "o.flac")
+    assert flac[flac.index("-c:a") + 1] == "flac"
+    assert flac[flac.index("-f") + 1] == "flac"
+    assert flac[-1].endswith(".flac")
+    assert "-b:a" not in flac
 
 
 def test_plan_loudness_overrides_default(tmp_path):
