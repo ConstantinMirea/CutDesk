@@ -131,7 +131,7 @@ def create_app() -> FastAPI:
             available = sorted(tools_module.TOOLS)
             return JSONResponse(
                 status_code=404,
-                content={"error": f"Unknown tool {name}. Available: {available}"},
+                content={"error": "Unknown tool '{}'; known tools are {}".format(name, available)},
             )
         schema, handler = entry
         is_write = "dry_run" in schema.get("properties", {})
