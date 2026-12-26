@@ -158,3 +158,29 @@ def test_overlay_logo_uses_1920x1080_timeline_geometry():
     assert "overlay=x=1592:y=28" in fragment
     assert "overlay=x=752:y=240" not in fragment
     assert "overlay=x=1592:y=28" in build_overlay_filter(1920, 1080, "logo.png", "top-right")
+
+
+def test_overlay_geometry_landscape_top_right():
+    assert overlay_geometry(1920, 1080, "top-right") == {"width": 300, "x": 1592, "y": 28}
+
+
+def test_overlay_logo_uses_project_preset_frame(monkeypatch, tmp_path):
+    import cutdesk_mcp.tools_core  # noqa: F401
+    import cutdesk_mcp.tools_media  # noqa: F401
+    import cutdesk_mcp.tools
+    from project import store
+
+    monkeypatch.setattr(store, "DEFAULT_WORK_DIR", str(tmp_path))
+    store.create_project("p", "youtube-1080")
+    logo_path = str(tmp_path / "logo.png")
+    # Patch the module the handler actually imports (the real
+    # visual.overlay already bound on the visual package), not the
+    # separately file-loaded _overlay object: patching only _overlay /
+    # sys.modules leaves the handler calling the unpatched module.
+    monkeypatch.setattr("visual.overlay.load_brand_manifest",
+                        lambda: {"logos": {"primary": "logo.png"}})
+    monkeypatch.setattr("visual.overlay.resolve_logo_path",
+                        lambda manifest, key: logo_path)
+    result = cutdesk_mcp.tools.TOOLS["overlay_logo"][1]({"project_id": "p"})["result"]
+    assert "overlay=x=1592:y=28" in result["filter"]
+    assert "scale=300:-1" in result["filter"]

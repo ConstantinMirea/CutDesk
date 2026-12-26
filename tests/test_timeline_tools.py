@@ -112,4 +112,15 @@ def test_set_fit_preview_uses_youtube_1080_dimensions(monkeypatch, tmp_path):
     result = _handler("set_fit")({"project_id": "yt", "mode": "crop"})["result"]
     assert "scale=1920:1080" in result["filter"]
     assert "scale=1080:1920" not in result["filter"]
-    assert cutdesk_mcp.tools_media._fit_filter_preview("crop", (1920, 1080)).startswith("scale=1920:1080")
+    assert cutdesk_mcp.tools_media._fit_filter_preview("crop", 1920, 1080).startswith("scale=1920:1080")
+
+
+def test_set_fit_preview_uses_project_preset_dimensions(monkeypatch, tmp_path):
+    monkeypatch.setattr(store, "DEFAULT_WORK_DIR", str(tmp_path))
+    store.create_project("p", "youtube-1080")
+    result = _handler("set_fit")({"project_id": "p", "mode": "pad"})["result"]
+    assert result["filter"].startswith(
+        "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:")
+    store.create_project("s", "shorts")
+    short_result = _handler("set_fit")({"project_id": "s", "mode": "pad"})["result"]
+    assert short_result["filter"].startswith("scale=1080:1920:")

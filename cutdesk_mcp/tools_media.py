@@ -75,7 +75,10 @@ def _overlay_logo(args: Job) -> Job:
             "the manifest referenced by config.local.toml (a logos.main-only kit is not accepted)"
         )
     logo_path = overlay_module.resolve_logo_path(manifest, "logos.primary")
-    fragment = overlay_module.build_overlay_filter(timeline.width, timeline.height, logo_path,
+    from project import store as _store
+
+    width, height = _project_dimensions(_store.open_project(project_id))
+    fragment = overlay_module.build_overlay_filter(width, height, logo_path,
                                                   position=position, opacity=opacity)
     _save_render_settings(project_id, "logo", {"position": position, "opacity": opacity, "safe_zone": safe_zone, "path": str(logo_path)})
     settings = _saved_render_settings(project_id)
@@ -214,7 +217,9 @@ def _set_fit(args: Job) -> Job:
     _save_render_settings(project_id, "fit", mode)
     settings = _saved_render_settings(project_id)
     from project import store
-    filter_text = _fit_filter_preview(mode, _project_dimensions(store.open_project(project_id)))
+
+    width, height = _project_dimensions(store.open_project(project_id))
+    filter_text = _fit_filter_preview(mode, width, height)
     return {"result": {"project_id": project_id, "render_settings": settings,
                        "filter": filter_text},
             "note": "Saved fit mode '{}' for project '{}'.".format(mode, project_id)}
@@ -230,14 +235,13 @@ def _fit_modes() -> tuple:
         return ("crop", "pad", "blur-pad")
 
 
-def _fit_filter_preview(mode: str, dimensions=(1080, 1920)) -> str:
+def _fit_filter_preview(mode: str, width: int = 1080, height: int = 1920) -> str:
     """Return the effective fit filter fragment for *mode*.
 
     engine.compose is lazily imported; an unknown mode gives a clear fix-it
-    error instead of a crash. *dimensions* is the project's preset
-    (width, height), defaulting to 1080x1920 when no project is given.
+    error instead of a crash. *width*/*height* are the project's preset
+    dimensions, defaulting to 1080x1920 when no project is given.
     """
-    width, height = dimensions
     try:
         from engine import compose as compose_module
 
