@@ -201,17 +201,23 @@ def render_range(project, start, end, preset="preview"):
     )
     sliced_project = _slice_project_to_range(project, start_value, end_value)
     from engine import render as engine_render
-    from engine.base import get_engine
 
     render_assets = engine_render._resolve_render_assets(sliced_project)
-    engine = get_engine(config.get_config())
-    plan = engine_render.prepare_render_plan(
-        engine, sliced_project, resolved, render_assets, out,
-        # CPU only, as promised: the other presets name an Nvidia encoder, which fails on a machine without such a card.
-        "libx264" if engine_render._is_gpu_codec(resolved.video_codec) else resolved.video_codec,
-        None, end_value - start_value,
-    )
-    command = _drop_hwaccel(plan["command"])
+    from engine import compose
+
+    # Build the plan the way a full render does (compose + retarget + preset
+    # options), not through engine.plan_render: the engine path measures
+    # loudness on the first asset and substitutes a two-pass loudnorm, and
+    # inserts GPU decode options, so a range preview's waveform and sound
+    # would differ from the finished video's. CPU only, as promised: the
+    # other presets name an Nvidia encoder, which fails on a machine
+    # without such a card.
+    command = _drop_hwaccel(engine_render.apply_preset_options(
+        engine_render._retarget(
+            compose.build_render_plan(sliced_project, resolved, render_assets),
+            "libx264" if engine_render._is_gpu_codec(resolved.video_codec) else resolved.video_codec,
+            out,
+        ), resolved))
 
     def work():
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -242,7 +248,6 @@ def _timeline_frame_command(project, t_value, duration, out):
     the clip there when a zoom, fade or transition counts from its beginning.
     """
     from engine import render as engine_render
-    from engine.base import get_engine
     from presets import platforms
 
     name = str(project.get("preset") or "")
@@ -255,9 +260,13 @@ def _timeline_frame_command(project, t_value, duration, out):
         begin = max([float(c.get("tl_in", 0) or 0) for c in clips if float(c.get("tl_in", 0) or 0) <= begin], default=0.0)
     part = _slice_project_to_range(project, begin, duration)
     assets = engine_render._resolve_render_assets(part)
-    plan = engine_render.prepare_render_plan(get_engine(config.get_config()), part, preset, assets, out,
-                                             "libx264", None, duration - begin)
-    command = _drop_hwaccel(plan["command"])
+    from engine import compose
+
+    # Same plan as a full render (compose + retarget + preset options), not
+    # engine.plan_render, whose loudness measurement on the first asset and
+    # GPU-decode insertion would make the frame's waveform differ.
+    command = _drop_hwaccel(engine_render.apply_preset_options(
+        engine_render._retarget(compose.build_render_plan(part, preset, assets), "libx264", out), preset))
     graph = command.index("-filter_complex") + 1
     text = command[graph]
     if "anullsink" not in text and "[audioout]" in text:
