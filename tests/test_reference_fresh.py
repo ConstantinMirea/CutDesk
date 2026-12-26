@@ -65,6 +65,12 @@ def test_reference_md_is_up_to_date(gen, tmp_path):
         assert "Example:" in text
 
 
+def test_checked_in_reference_matches_generator(gen):
+    """The checked-in reference equals the generator output byte for byte."""
+    assert _reference_text() == gen.render_reference()
+    assert gen.main(["--check"]) == 0
+
+
 def test_reference_lists_every_tool(gen):
     """Every tool in the live registry appears with its description and flags."""
     import cutdesk_mcp.tools
