@@ -1144,7 +1144,24 @@ def test_unknown_legacy_tool_returns_404():
     assert response.status_code == 404, response.text
     error_body = response.json()
     assert "error" in error_body
-    assert error_body["error"].startswith("Unknown tool 'no_such_tool_xyz'")
+    assert error_body["error"].startswith("Unknown tool no_such_tool_xyz")
+
+
+def test_known_tool_from_registry_is_dispatched_not_404():
+    import cutdesk_mcp.tools as tools_module
+
+    client = _client()
+    name = sorted(tools_module.TOOLS)[0]
+    schema, handler = tools_module.TOOLS[name]
+    # Stub the handler so dispatch is observable without real handler
+    # behaviour (which may legitimately answer 404 for missing data).
+    tools_module.TOOLS[name] = (schema, lambda args: {"result": {"dispatched": name}})
+    try:
+        response = client.post("/tools/{}".format(name), json={}, headers=AUTH_HEADER)
+    finally:
+        tools_module.TOOLS[name] = (schema, handler)
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["dispatched"] == name
 
 
 def test_failed_job_error_is_real_reason():
