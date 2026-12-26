@@ -1144,7 +1144,7 @@ def test_unknown_legacy_tool_returns_404():
     assert response.status_code == 404, response.text
     error_body = response.json()
     assert "error" in error_body
-    assert error_body["error"].startswith("Unknown tool no_such_tool_xyz")
+    assert error_body["error"].startswith("Unknown tool 'no_such_tool_xyz'")
 
 
 def test_known_tool_from_registry_is_dispatched_not_404():

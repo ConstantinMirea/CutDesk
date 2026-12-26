@@ -287,6 +287,8 @@ def test_rest_unknown_tool_returns_404():
     response = _client().post("/tools/no_such_tool_xyz", json={}, headers=_auth_header())
     assert response.status_code == 404
     assert response.json()["error"].startswith("Unknown tool 'no_such_tool_xyz'")
+    import cutdesk_mcp.tools as tools_module
+    assert response.json()["error"] == "Unknown tool 'no_such_tool_xyz'; known tools are {}".format(sorted(tools_module.TOOLS))
 
 
 def test_rest_malformed_json_returns_400():
