@@ -283,6 +283,20 @@ def test_rest_tools_serve_the_five_mirror_tools(tmp_path):
             assert response.json()["result"] == expected
 
 
+def test_rest_unknown_tool_returns_404():
+    response = _client().post("/tools/no_such_tool_xyz", json={}, headers=_auth_header())
+    assert response.status_code == 404
+    assert response.json()["error"].startswith("Unknown tool 'no_such_tool_xyz'")
+
+
+def test_rest_malformed_json_returns_400():
+    response = _client().post(
+        "/tools/list_presets", content=b'{"args": ',
+        headers={**_auth_header(), "Content-Type": "application/json"})
+    assert response.status_code == 400
+    assert "not valid JSON" in response.json()["error"]
+
+
 def test_unreadable_brand_kit_returns_resource_error_not_500(tmp_path):
     missing = tmp_path / "missing-brand.json"
     with mock.patch.object(sys.modules["visual.overlay"], "load_brand_manifest",
