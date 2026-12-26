@@ -330,9 +330,17 @@ def test_frame_and_range_show_the_same_as_the_render(media, tmp_path):
             assert abs(shown - differs(picture(video, WIDE, at), WIDE, area)[0]) < 0.03
     job_id = preview.render_range(made, 2.0, 4.0, "youtube-1080")
     limit = time.monotonic() + 180
-    while jobs.get_job(job_id).status not in ("done", "failed", "cancelled") and time.monotonic() < limit:
+    job = None
+    while time.monotonic() < limit:
+        job = jobs.get_job(job_id)
+        if job is not None and job.status in ("done", "failed", "cancelled"):
+            break
         time.sleep(0.1)
-    job = jobs.get_job(job_id)
+    if job is None or job.status not in ("done", "failed", "cancelled"):
+        raise AssertionError(
+            "job {} did not reach a terminal status within 180 seconds"
+            .format(job_id)
+        )
     assert job.status == "done", list(vars(job).items())
     for at, visible in ((0.5, True), (1.5, False)):
         assert (differs(picture(job.output["output"], WIDE, at), WIDE, area)[0] > 0.03) is visible

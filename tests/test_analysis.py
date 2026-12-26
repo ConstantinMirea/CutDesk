@@ -152,14 +152,24 @@ def test_remove_silence_all_silent_refused(tmp_path, work_dir):
     assert store.open_project("demo", work_dir)["version"] == before_version
 
 
-def test_detect_beats_not_configured_names_config_key(tmp_path, work_dir):
+def test_detect_beats_not_configured_names_config_key(tmp_path, work_dir, monkeypatch):
     from audio.analysis import detect_beats
 
-    wav = _lavfi(tmp_path / "mix.wav", [("tone", 1.0), ("silent", 1.0), ("tone", 1.0)])
-    with pytest.raises(ValueError) as excinfo:
-        detect_beats(str(wav))
-    assert "[analysis] beats_backend" in str(excinfo.value)
-    assert "not configured" in str(excinfo.value)
+    # Isolate from any live config.local.toml that sets
+    # [analysis] beats_backend: point LOCAL_CONFIG_PATH at a file that
+    # does not exist and clear the cached merged config before running.
+    monkeypatch.setattr(engine_config, "LOCAL_CONFIG_PATH",
+                        tmp_path / "absent-local-config.toml")
+    engine_config.reload()
+    try:
+        wav = _lavfi(tmp_path / "mix.wav", [("tone", 1.0), ("silent", 1.0), ("tone", 1.0)])
+        with pytest.raises(ValueError) as excinfo:
+            detect_beats(str(wav))
+        assert "[analysis] beats_backend" in str(excinfo.value)
+        assert "not configured" in str(excinfo.value)
+    finally:
+        monkeypatch.undo()
+        engine_config.reload()
 
 
 def test_detect_beats_switch_on_mocked_librosa(tmp_path, work_dir, monkeypatch):
