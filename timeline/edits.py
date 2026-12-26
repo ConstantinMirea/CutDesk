@@ -61,15 +61,15 @@ def _clip_id_number(clip_id):
 
 def _preset_dimensions(preset):
     """Return (width, height) for *preset*; unknown presets stay 1080x1920."""
-    dimensions = {
-        "youtube-1080": (1920, 1080),
-        "youtube-4k": (3840, 2160),
-        "reels": (1080, 1920),
-        "shorts": (1080, 1920),
-        "tiktok": (1080, 1920),
-        "instagram-4x5": (1080, 1350),
-    }
-    return dimensions.get(str(preset or ""), (1080, 1920))
+    name = str(preset or "")
+    name = {"youtube": "youtube-1080"}.get(name, name)
+    try:
+        from presets import platforms
+
+        preset_obj = platforms.get_preset(name)
+    except Exception:
+        return 1080, 1920
+    return int(preset_obj.width), int(preset_obj.height)
 
 
 def split_clip_fades(first, second):
@@ -267,7 +267,7 @@ class TimelineProject:
         clip["in_point"] = float(in_point)
         clip["out_point"] = float(out_point)
         self.edl_version += 1
-        self._deoverlap_track(track)
+        self._deoverlap_all(track)
 
     def split(self, clip_id, at):
         track, clip = self._find_clip(clip_id)
@@ -298,7 +298,7 @@ class TimelineProject:
         clips = track["clips"]
         clips.insert(clips.index(clip) + 1, second_clip)
         self.edl_version += 1
-        self._deoverlap_track(track)
+        self._deoverlap_all(track)
         return second_clip["id"]
 
     # Alias named in A1983 spec.
@@ -458,7 +458,10 @@ class TimelineProject:
                 clip["at"] = float(prev_end)
             prev_end = clip["at"] + self._clip_timeline_duration(clip)
 
-    def _deoverlap_all(self):
+    def _deoverlap_all(self, track=None):
+        if track is not None:
+            self._deoverlap_track(track)
+            return
         for track in self.tracks:
             self._deoverlap_track(track)
 

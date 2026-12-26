@@ -221,6 +221,41 @@ def test_from_project_uses_preset_dimensions():
         assert (loaded.width, loaded.height) == dimensions
 
 
+def test_from_project_uses_preset_dimensions_empty_tracks():
+    cases = [
+        ({"version": 1, "preset": "youtube-1080", "tracks": []}, (1920, 1080)),
+        ({"version": 1, "preset": "youtube-4k", "tracks": []}, (3840, 2160)),
+        ({"version": 1, "preset": "instagram-4x5", "tracks": []}, (1080, 1350)),
+        ({"version": 1, "preset": "reels", "tracks": []}, (1080, 1920)),
+        ({"version": 1, "tracks": []}, (1080, 1920)),
+        ({"version": 1, "preset": "unknown-preset", "tracks": []}, (1080, 1920)),
+        ({"version": 1, "preset": "x", "tracks": []}, (1280, 720)),
+        ({"version": 1, "preset": "youtube", "tracks": []}, (1920, 1080)),
+    ]
+    for project, expected in cases:
+        edl = TimelineProject.from_project(project).get_timeline()["edl"]
+        assert (edl["width"], edl["height"]) == expected
+
+
+def test_trim_and_split_leave_audio_track_positions_unchanged():
+    project = TimelineProject()
+    video_id = project.add_clip("video", "v1", 0.0, 8.0, 0.0)
+    project.add_clip("video", "v2", 0.0, 5.0, 2.0)
+    project.add_clip("audio", "a1", 0.0, 10.0, 0.0)
+    project.add_clip("audio", "a2", 0.0, 5.0, 2.0)
+
+    def ats(track_id):
+        tracks = {t["id"]: t for t in project.get_timeline()["edl"]["tracks"]}
+        return [clip["at"] for clip in tracks[track_id]["clips"]]
+
+    project.trim(video_id, new_out=4.0)
+    assert ats("audio") == [0.0, 2.0]
+    assert ats("video") == [0.0, 4.0]  # overlapping second video clip pushed forward
+    project.split(video_id, 2.0)
+    assert ats("audio") == [0.0, 2.0]
+    assert ats("video")[2] == 4.0
+
+
 def test_trim_and_split_video_clip_do_not_move_audio_clip():
     project = TimelineProject()
     video_id = project.add_clip("video", "v1", 0.0, 5.0, 0.0)
