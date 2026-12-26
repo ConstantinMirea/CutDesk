@@ -60,7 +60,7 @@ The approvals web page is at `/ui`. It uses token login. It lists approvals. It 
 
 ## Audio export
 
-`export_audio` exports audio from a project. Use it for audio-only output.
+`export_audio` exports audio from a project. Use it for audio-only output. Formats are wav, mp3 (320k), m4a and flac; video-only stages are dropped from the render graph, and rendered audio is stereo spanning the full finished timeline duration. See [docs/CAPABILITIES.md](docs/CAPABILITIES.md) for the full capability list and [docs/CHANGELOG.md](docs/CHANGELOG.md) for recent fixes.
 
 ## Caption translation
 
