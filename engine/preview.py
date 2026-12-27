@@ -92,10 +92,13 @@ def _slice_project_to_range(project, start_value, end_value):
                 continue
             new_tl_in = max(tl_in, start_value) - start_value
             new_tl_out = min(tl_out, end_value) - start_value
-            if tl_in < start_value and clip.get("src_in") is not None:
-                clip["src_in"] = float(clip.get("src_in", 0) or 0) + (start_value - tl_in)
+            original_src_in = clip.get("src_in")
+            if tl_in < start_value and original_src_in is not None:
+                clip["src_in"] = float(original_src_in or 0) + (start_value - tl_in)
             if tl_out > end_value and clip.get("src_out") is not None:
-                clip["src_out"] = float(clip.get("src_in", 0) or 0) + (new_tl_out - new_tl_in)
+                # Anchor on the original src_in, not the just-advanced one:
+                # kept source length is measured from where the clip started.
+                clip["src_out"] = float(original_src_in or 0) + (new_tl_out - new_tl_in) + (start_value - tl_in if tl_in < start_value else 0.0)
             clip["tl_in"] = new_tl_in
             clip["tl_out"] = new_tl_out
             kept_clips.append(clip)
