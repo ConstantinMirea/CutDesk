@@ -109,6 +109,44 @@
         "type": "object"
       }
     },
+    "build_recipe_from_manifest": {
+      "description": "Build a 9:16 template reel project from a MediaBot clips_only manifest.json.",
+      "inputSchema": {
+        "description": "Build a 9:16 template reel project from a MediaBot clips_only manifest.json.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Validate the arguments and return the structured result without mutating anything.",
+            "type": "boolean"
+          },
+          "manifest_path": {
+            "description": "Path to a mediabot.recipe.clips_only.v1 manifest.json.",
+            "type": "string"
+          },
+          "music_path": {
+            "description": "Music file; defaults to the template's default bed, if any.",
+            "type": "string"
+          },
+          "project_name": {
+            "description": "Project name; defaults to the manifest name.",
+            "type": "string"
+          },
+          "render": {
+            "default": false,
+            "description": "Queue a render job after building the project.",
+            "type": "boolean"
+          },
+          "template": {
+            "description": "Template name; defaults to '<recipe>-9x16' from the manifest.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "manifest_path"
+        ],
+        "type": "object"
+      }
+    },
     "cancel_job": {
       "description": "Cancel a queued render job.",
       "inputSchema": {

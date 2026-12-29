@@ -38,6 +38,7 @@ import cutdesk_mcp.tools_intel
 import cutdesk_mcp.tools_io
 import cutdesk_mcp.tools_media
 import cutdesk_mcp.tools_render
+import cutdesk_mcp.tools_recipe
 import cutdesk_mcp.tools_speech
 import cutdesk_mcp.tools_timeline
 import cutdesk_mcp.tools_visual
@@ -84,6 +85,7 @@ def _build_registry() -> Dict[str, Tuple[Dict[str, Any], Handler]]:
     cutdesk_mcp.tools_intel.register(registry)
     cutdesk_mcp.tools_visual.register(registry)
     cutdesk_mcp.tools_render.register(registry)
+    cutdesk_mcp.tools_recipe.register(registry)
     cutdesk_mcp.tools_agent.register(registry)
     cutdesk_mcp.tools_audio.register(registry)
     cutdesk_mcp.tools_speech.register(registry)
