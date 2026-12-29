@@ -1270,6 +1270,19 @@ def _project_loudness_target(ctx: dict[str, Any]):
     return None
 
 
+def _project_loudness_true_peak(ctx: dict[str, Any]):
+    """Saved project true-peak target (dBTP), or None to use the default."""
+    loudness = (ctx["project"].get("render_settings") or {}).get("loudness")
+    if isinstance(loudness, dict):
+        value = loudness.get("target_true_peak_dbtp")
+        if value is not None:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
 def _audioout_tail(ctx: dict[str, Any]) -> str:
     """Stereo, full-timeline suffix appended after loudnorm/anull on [audioout] branches."""
     duration = _finished_timeline_duration(ctx)
@@ -1707,14 +1720,72 @@ def measure_loudness_pass(argv: list[str], media_path, runner=None) -> dict:
     """Pass 1 of the two-pass loudness: measure the mixed audio.
 
     Returns the loudnorm input_* measurement dict, or {} when the measurement
-    is unavailable (the plan then keeps the one-pass loudnorm filter).
+    is unavailable (the plan then keeps the one-pass loudnorm filter). A
+    non-finite input_i (-inf for silence, inf) means the measurement cannot
+    feed a two-pass filter, so {} is returned instead of emitting
+    measured_I=-inf / offset=inf.
     """
-    del argv  # the measurement runs on the source media, not the final mux
+    del argv  # the measurement runs on the mixed WAV, not the final mux
     try:
         measured = measure_loudness(media_path, runner=runner)
     except Exception:
         return {}
-    return measured if isinstance(measured, dict) else {}
+    if not isinstance(measured, dict) or not measured:
+        return {}
+    input_i = measured.get("input_i")
+    if input_i is None or not isinstance(input_i, (int, float)) or input_i != input_i \
+            or input_i in (float("inf"), float("-inf")):
+        return {}
+    for key in ("input_tp", "input_lra", "input_thresh", "target_offset"):
+        value = measured.get(key)
+        if value is None or not isinstance(value, (int, float)) or value != value \
+                or value in (float("inf"), float("-inf")):
+            return {}
+    return measured
+
+
+def build_mixed_wav_plan(argv: list[str], wav_path) -> list[str]:
+    """Derive an audio-only measurement argv from a render argv.
+
+    Reuses the plan's input prefix and its exact ``-filter_complex`` (the
+    one-pass loudnorm graph, whose measured values describe the mix before
+    pass 2), mapping only ``[audioout]`` as uncompressed 48 kHz WAV. The
+    video mapping, codec, rate and output tail of the render argv are
+    dropped, so measuring the WAV measures the finished programme's mix
+    rather than any single source asset.
+    """
+    index = argv.index("-filter_complex")
+    prefix = list(argv[:index])
+    graph = argv[index + 1]
+    return prefix + [
+        "-filter_complex", graph,
+        "-map", "[audioout]", "-vn",
+        "-c:a", "pcm_s16le", "-ar", "48000",
+        "-f", "wav", str(wav_path),
+    ]
+
+
+def render_mixed_wav(argv: list[str], wav_path, runner=None) -> str | None:
+    """Render the plan's mixed audio to *wav_path* and return its path.
+
+    Returns None when ffmpeg is unavailable, the plan has no filter graph,
+    or the render fails - the loudness pass then falls back to {} and the
+    render keeps its one-pass loudnorm filter.
+    """
+    if not argv or "-filter_complex" not in argv:
+        return None
+    if runner is None:
+        runner = subprocess.run
+    wav_argv = build_mixed_wav_plan(argv, wav_path)
+    try:
+        result = runner(wav_argv, capture_output=True, text=True, check=False)
+    except Exception:
+        return None
+    if getattr(result, "returncode", None) != 0:
+        return None
+    if not Path(wav_path).is_file() or Path(wav_path).stat().st_size == 0:
+        return None
+    return str(wav_path)
 
 
 def substitute_loudnorm(argv: list[str], measured: dict, integrated_lufs: float = None) -> list[str]:

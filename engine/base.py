@@ -204,12 +204,13 @@ class FfmpegEngine:
         )
         measured: dict = {}
         if primary:
-            media = next(
-                (str(Path(str(entry.get("path")))) for entry in render_assets.values()
-                 if isinstance(entry, dict) and entry.get("path")),
-                None,
-            )
-            measured = compose.measure_loudness_pass(primary, media) if media else {}
+            mix_media = None
+            try:
+                mix_wav = output_path.parent / f".{output_path.stem}-mix.wav"
+                mix_media = compose.render_mixed_wav(primary, mix_wav)
+            except Exception:
+                mix_media = None
+            measured = compose.measure_loudness_pass(primary, mix_media) if mix_media else {}
         if measured:
             primary = compose.substitute_loudnorm(
                 primary, measured,

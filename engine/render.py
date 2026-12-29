@@ -266,6 +266,7 @@ def render(project: dict, preset: Preset) -> str:
             if not output_path.exists() or output_path.stat().st_size == 0:
                 output_path.unlink(missing_ok=True)
                 raise RuntimeError(f"render produced no output: {output_path}")
+            loudness = _correct_export_loudness(project, preset, output_path, measured)
             digest = hashlib.sha256()
             size_bytes = 0
             with output_path.open("rb") as render_output:
@@ -287,7 +288,7 @@ def render(project: dict, preset: Preset) -> str:
             result["video_codec"] = video_codec
             result["requested_video_codec"] = requested_codec
         result["parts"] = split_output_parts(output_path, preset, _auto_split_mb(project))
-        _write_render_manifest(project, preset, output_path, primary, video_codec, result, measured,
+        _write_render_manifest(project, preset, output_path, primary, video_codec, result, loudness,
                                render_assets)
         return result
 
@@ -378,6 +379,73 @@ def _input_files(render_assets: dict) -> list[Path]:
         elif isinstance(entry, (str, Path)):
             paths.append(Path(str(entry)))
     return paths
+
+
+def _correct_export_loudness(project: dict, preset: Preset, output_path: Path, measured: dict) -> dict:
+    """Post-encode loudness correction: measure the exported file and fix it.
+
+    The two-pass measurement in _plan_compose describes the mix before
+    encode; this loop measures the actual exported file with ebur128 and,
+    only when it is not silent and more than 0.5 LU from the saved target,
+    re-muxes it with the gain needed and a true-peak limiter capped at the
+    saved true-peak target. At most two passes. Silent files are left
+    untouched and recorded silent. Returns the sidecar ``loudness`` record:
+    the pass-1 measured keys plus ``output_integrated_lufs``,
+    ``output_true_peak_dbtp`` (None when silent), ``target_integrated_lufs``
+    and ``silent``.
+    """
+    from audio.loudness import gain_to_target_filter, measure_export_loudness
+
+    target = compose._project_loudness_target({"project": project})
+    if target is None:
+        target = float(getattr(preset, "loudness_target", -14.0) or -14.0)
+    true_peak = compose._project_loudness_true_peak({"project": project})
+    if true_peak is None:
+        true_peak = -1.0
+    loudness = dict(measured or {})
+    loudness["target_integrated_lufs"] = float(target)
+    try:
+        current = measure_export_loudness(output_path)
+    except Exception:
+        current = {"integrated_lufs": None, "true_peak_dbtp": None, "silent": True}
+    loudness["output_integrated_lufs"] = current.get("integrated_lufs")
+    loudness["output_true_peak_dbtp"] = current.get("true_peak_dbtp")
+    loudness["silent"] = bool(current.get("silent", True))
+    if not getattr(preset, "audio", True):
+        return loudness
+    for _pass in range(2):
+        if current.get("silent"):
+            break
+        integrated = current.get("integrated_lufs")
+        if integrated is None or abs(float(integrated) - float(target)) <= 0.5:
+            break
+        _gain = float(target) - float(integrated)
+        filter_text = gain_to_target_filter(_gain, true_peak)
+        corrected = output_path.parent / f".{output_path.stem}-corrected.{output_path.suffix}"
+        try:
+            run_ffmpeg(
+                [
+                    "ffmpeg", "-y", "-i", str(output_path),
+                    "-af", filter_text,
+                    "-c:v", "copy",
+                    "-map", "0",
+                    str(corrected),
+                ],
+                lambda *_: None, lambda: None,
+            )
+        except Exception:
+            break
+        if not corrected.exists() or corrected.stat().st_size == 0:
+            break
+        corrected.replace(output_path)
+        try:
+            current = measure_export_loudness(output_path)
+        except Exception:
+            current = {"integrated_lufs": None, "true_peak_dbtp": None, "silent": True}
+        loudness["output_integrated_lufs"] = current.get("integrated_lufs")
+        loudness["output_true_peak_dbtp"] = current.get("true_peak_dbtp")
+        loudness["silent"] = bool(current.get("silent", True))
+    return loudness
 
 
 def _write_render_manifest(project: dict, preset: Preset, output_path: Path, argv: list[str],
