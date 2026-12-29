@@ -16,6 +16,7 @@ and ``allow_cpu_fallback``.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import subprocess
 from pathlib import Path
@@ -1270,6 +1271,19 @@ def _project_loudness_target(ctx: dict[str, Any]):
     return None
 
 
+def _project_loudness_true_peak(ctx: dict[str, Any]) -> float:
+    """Saved project true-peak target (dBTP), defaulting to -1.0."""
+    loudness = (ctx["project"].get("render_settings") or {}).get("loudness")
+    if isinstance(loudness, dict):
+        value = loudness.get("target_true_peak_dbtp")
+        if value is not None:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                pass
+    return -1.0
+
+
 def _audioout_tail(ctx: dict[str, Any]) -> str:
     """Stereo, full-timeline suffix appended after loudnorm/anull on [audioout] branches."""
     duration = _finished_timeline_duration(ctx)
@@ -1687,6 +1701,54 @@ def build_render_plan(project: dict, preset: Preset, assets: Any, config: dict |
     return ctx["argv"]
 
 
+def mix_programme_argv(argv: list[str], work_dir) -> list[str]:
+    """Re-target a render argv at a mixed-programme WAV.
+
+    Copies the inputs and ``-filter_complex`` from *argv*, maps only
+    ``[audioout]``, drops every loudnorm filter from the graph (the mix is
+    measured un-normalised), and writes pcm_s16le WAV at 48000 Hz to
+    ``<work_dir>/mix.wav``.
+    """
+    from pathlib import Path
+
+    target = Path(str(work_dir)) / "mix.wav"
+    result: list[str] = ["ffmpeg", "-y"]
+    index = 0
+    filter_complex = None
+    while index < len(argv):
+        token = str(argv[index])
+        if token == "-filter_complex" and index + 1 < len(argv):
+            filter_complex = str(argv[index + 1])
+            index += 2
+            continue
+        if token in ("-map", "-progress", "-nostats", "-f", "-c:v", "-r", "-c:a", "-ar"):
+            index += 2
+            continue
+        if token.startswith("-"):
+            # Any other output option: copy it with its value when present.
+            if index + 1 < len(argv) and not str(argv[index + 1]).startswith("-"):
+                result.extend([token, str(argv[index + 1])])
+                index += 2
+            else:
+                result.append(token)
+                index += 1
+            continue
+        # The last bare positional is the render's own output path; the mix
+        # writes its own WAV instead.
+        if index == len(argv) - 1:
+            index += 1
+            continue
+        result.append(token)
+        index += 1
+    if filter_complex:
+        filter_complex = re.sub(r"loudnorm=(?:[^:;,]+:)*[^:;,]+", "anull", filter_complex)
+        result.extend(["-filter_complex", filter_complex, "-map", "[audioout]",
+                       "-c:a", "pcm_s16le", "-ar", "48000", str(target)])
+    else:
+        result.extend(["-map", "[audioout]", "-c:a", "pcm_s16le", "-ar", "48000", str(target)])
+    return result
+
+
 def _video_clip_count(project: dict) -> int:
     """Count the clips on the picture (non-audio) tracks."""
     return sum(
@@ -1707,14 +1769,24 @@ def measure_loudness_pass(argv: list[str], media_path, runner=None) -> dict:
     """Pass 1 of the two-pass loudness: measure the mixed audio.
 
     Returns the loudnorm input_* measurement dict, or {} when the measurement
-    is unavailable (the plan then keeps the one-pass loudnorm filter).
+    is unavailable (the plan then keeps the one-pass loudnorm filter). A
+    non-finite ``input_i`` (silent / infinite source) also yields {}, so no
+    ``measured_I=-inf`` or ``offset=inf`` filter is ever emitted.
     """
     del argv  # the measurement runs on the source media, not the final mux
     try:
         measured = measure_loudness(media_path, runner=runner)
     except Exception:
         return {}
-    return measured if isinstance(measured, dict) else {}
+    if not isinstance(measured, dict):
+        return {}
+    try:
+        input_i = float(measured.get("input_i"))
+    except (TypeError, ValueError):
+        return {}
+    if not math.isfinite(input_i):
+        return {}
+    return measured
 
 
 def substitute_loudnorm(argv: list[str], measured: dict, integrated_lufs: float = None) -> list[str]:

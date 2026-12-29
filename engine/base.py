@@ -13,6 +13,7 @@ bound, the current ``sys.modules`` entry is used instead.
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Protocol
@@ -204,12 +205,17 @@ class FfmpegEngine:
         )
         measured: dict = {}
         if primary:
-            media = next(
-                (str(Path(str(entry.get("path")))) for entry in render_assets.values()
-                 if isinstance(entry, dict) and entry.get("path")),
-                None,
-            )
-            measured = compose.measure_loudness_pass(primary, media) if media else {}
+            mix_media = None
+            try:
+                mix_dir = Path(str(project.get("work_dir") or output_path.parent))
+                mix_argv = compose.mix_programme_argv(primary, mix_dir)
+                mix_media = mix_argv[-1]
+                subprocess.run(mix_argv, capture_output=True, text=True, check=False)
+                if not Path(str(mix_media)).is_file():
+                    mix_media = None
+            except Exception:
+                mix_media = None
+            measured = compose.measure_loudness_pass(primary, mix_media) if mix_media else {}
         if measured:
             primary = compose.substitute_loudnorm(
                 primary, measured,
