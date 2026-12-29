@@ -24,6 +24,7 @@ from engine import config
 from engine.base import get_engine
 from engine import compose
 from engine import ffmpeg as engine_ffmpeg
+from audio import loudness as _loudness_module
 from engine import gpu_lock
 from jobqueue import jobs
 
@@ -266,6 +267,44 @@ def render(project: dict, preset: Preset) -> str:
             if not output_path.exists() or output_path.stat().st_size == 0:
                 output_path.unlink(missing_ok=True)
                 raise RuntimeError(f"render produced no output: {output_path}")
+            target_lufs = compose._project_loudness_target({"project": project})
+            if target_lufs is None:
+                target_lufs = float(_loudness_module.loudness_targets()["integrated_lufs"])
+            loudness_settings = (project.get("render_settings") or {}).get("loudness") or {}
+            target_true_peak = loudness_settings.get("target_true_peak_dbtp", -1.0)
+            try:
+                target_true_peak = float(target_true_peak)
+            except (TypeError, ValueError):
+                target_true_peak = -1.0
+            try:
+                output_loudness = _loudness_module.measure_export_loudness(output_path)
+            except Exception:
+                output_loudness = {"integrated_lufs": None, "true_peak_dbtp": None, "silent": True}
+            if not output_loudness.get("silent") and output_loudness.get("integrated_lufs") is not None:
+                for _pass in range(2):
+                    if abs(output_loudness["integrated_lufs"] - target_lufs) <= 0.5:
+                        break
+                    _gain = target_lufs - output_loudness["integrated_lufs"]
+                    _af = _loudness_module.gain_to_target_filter(_gain, target_true_peak)
+                    _tmp = output_path.with_name(output_path.stem + f".loudfix{_pass}" + output_path.suffix)
+                    try:
+                        run_ffmpeg(
+                            ["ffmpeg", "-y", "-i", str(output_path),
+                             "-map", "0:v", "-c:v", "copy", "-map", "0:a",
+                             "-af", _af, "-c:a", preset.audio_codec, "-ar", "48000",
+                             "-f", preset.container, str(_tmp)],
+                            lambda *_: None, lambda: None,
+                        )
+                    except BaseException:
+                        _tmp.unlink(missing_ok=True)
+                        break
+                    _tmp.replace(output_path)
+                    try:
+                        output_loudness = _loudness_module.measure_export_loudness(output_path)
+                    except Exception:
+                        output_loudness = {"integrated_lufs": None, "true_peak_dbtp": None, "silent": True}
+                    if output_loudness.get("silent"):
+                        break
             digest = hashlib.sha256()
             size_bytes = 0
             with output_path.open("rb") as render_output:
@@ -288,7 +327,8 @@ def render(project: dict, preset: Preset) -> str:
             result["requested_video_codec"] = requested_codec
         result["parts"] = split_output_parts(output_path, preset, _auto_split_mb(project))
         _write_render_manifest(project, preset, output_path, primary, video_codec, result, measured,
-                               render_assets)
+                               render_assets, output_loudness=output_loudness,
+                               target_integrated_lufs=target_lufs)
         return result
 
     return jobs.submit(work)
@@ -382,7 +422,8 @@ def _input_files(render_assets: dict) -> list[Path]:
 
 def _write_render_manifest(project: dict, preset: Preset, output_path: Path, argv: list[str],
                            video_codec: str, result: dict, measured: dict,
-                           render_assets: dict | None = None) -> None:
+                           render_assets: dict | None = None, output_loudness: dict | None = None,
+                           target_integrated_lufs: float | None = None) -> None:
     """Write the <output>.render.json sidecar (project, argv, encoder, loudness)."""
     try:
         project_sha = hashlib.sha256(
@@ -403,7 +444,19 @@ def _write_render_manifest(project: dict, preset: Preset, output_path: Path, arg
         "ffmpeg_version": str(result.get("encoder_version", "")),
         "video_codec": video_codec,
         "requested_video_codec": str(preset.video_codec),
-        "loudness": measured,
+        "loudness": {
+            **dict(measured or {}),
+            "output_integrated_lufs": (
+                None if (output_loudness or {}).get("silent")
+                else (output_loudness or {}).get("integrated_lufs")
+            ),
+            "output_true_peak_dbtp": (
+                None if (output_loudness or {}).get("silent")
+                else (output_loudness or {}).get("true_peak_dbtp")
+            ),
+            "target_integrated_lufs": target_integrated_lufs,
+            "silent": bool((output_loudness or {}).get("silent", True)),
+        },
         "output_sha256": str(result.get("sha256", "")),
         "duration_seconds": result.get("duration_seconds"),
         "size_bytes": result.get("size_bytes"),
