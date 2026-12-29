@@ -1,6 +1,7 @@
 """FFmpeg loudness normalisation helpers."""
 
 import json
+import math
 import re
 import subprocess
 from pathlib import Path
@@ -84,10 +85,86 @@ def measure_loudness(media_path, runner=None) -> dict:
             f"{output[-200:]}"
         )
     report = json.loads(matches[-1])
-    for key in ("input_i", "input_tp", "input_lra", "input_thresh"):
+    for key in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset"):
         if key in report:
             report[key] = float(report[key])
     return report
+
+
+def _parse_ebur128_summary(text: str) -> tuple[float, float] | None:
+    """Return (integrated LUFS, true peak dBTP) from the LAST ebur128 summary.
+
+    The Summary block (printed once at EOF, after the per-frame stats) carries
+    the whole-programme integrated loudness and the True Peak; earlier
+    per-frame blocks share the same I:/Peak: labels, so only the text after
+    the last "Summary" marker is read. Returns None when no summary is present.
+    """
+    text = text or ""
+    index = text.rfind("Summary")
+    segment = text[index:] if index != -1 else text
+    integrated = re.findall(r"(?<![A-Za-z])I:\s*(-?[\d.]+|-inf)\s+LUFS", segment)
+    if not integrated:
+        return None
+    peaks = re.findall(r"True Peak:\s*(-?[\d.]+|-inf)\s+dBFS", segment)
+    if not peaks:
+        peaks = re.findall(r"(?<!True )Peak:\s*(-?[\d.]+|-inf)\s+dBFS", segment)
+    if not peaks:
+        return None
+
+    def _to_float(raw: str) -> float:
+        return float("-inf") if raw == "-inf" else float(raw)
+
+    return _to_float(integrated[-1]), _to_float(peaks[-1])
+
+
+def measure_export_loudness(media_path, runner=None) -> dict:
+    """Measure the exported file with ebur128; silent-safe.
+
+    Returns {"integrated_lufs": float, "true_peak_dbtp": float} for a finite
+    mix, or {"integrated_lufs": None, "true_peak_dbtp": None, "silent": True}
+    when the mix is silent (-inf integrated) or the measurement fails for any
+    reason (missing JSON, runner exception, no summary block).
+    """
+    silent = {"integrated_lufs": None, "true_peak_dbtp": None, "silent": True}
+    if runner is None:
+        runner = subprocess.run
+    try:
+        result = runner(
+            [
+                "ffmpeg", "-hide_banner", "-i", str(media_path), "-vn",
+                "-af", "ebur128=peak=true", "-f", "null", "-",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except Exception:
+        return dict(silent)
+    output = getattr(result, "stderr", "") or getattr(result, "stdout", "")
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    parsed = _parse_ebur128_summary(output)
+    if parsed is None:
+        return dict(silent)
+    integrated, peak = parsed
+    if not math.isfinite(integrated):
+        return dict(silent)
+    return {
+        "integrated_lufs": float(integrated),
+        "true_peak_dbtp": float(peak),
+        "silent": False,
+    }
+
+
+def gain_to_target_filter(gain_db: float, true_peak_dbtp: float = -1.0) -> str:
+    """Audio filter applying *gain_db* and capping the true peak.
+
+    The alimiter limit is *true_peak_dbtp* minus 0.1 dB of headroom, so the
+    corrected export stays at or below the saved true-peak target.
+    """
+    limit_linear = 10 ** ((float(true_peak_dbtp) - 0.1) / 20.0)
+    limit = str(int(limit_linear)) if float(limit_linear).is_integer() else str(limit_linear)
+    return f"volume={float(gain_db):g}dB,alimiter=limit={limit}"
 
 
 def make_loudness_report(input_measured: dict, output_measured: dict, preset: str = None) -> dict:

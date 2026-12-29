@@ -13,9 +13,12 @@ bound, the current ``sys.modules`` entry is used instead.
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Protocol
+
+logger = logging.getLogger(__name__)
 
 
 class NotSupported(RuntimeError):
@@ -203,13 +206,27 @@ class FfmpegEngine:
             else None
         )
         measured: dict = {}
-        if primary:
-            media = next(
-                (str(Path(str(entry.get("path")))) for entry in render_assets.values()
-                 if isinstance(entry, dict) and entry.get("path")),
-                None,
+        if primary and "-filter_complex" in primary and preset.audio:
+            mix_media = output_path.parent / f"{output_path.stem}.mix-measure.wav"
+            mix_argv = list(primary[:primary.index("-filter_complex") + 2])
+            if "-y" not in mix_argv:
+                mix_argv.insert(0, "-y")
+            mix_argv.extend(
+                ["-vn", "-map", "[audioout]", "-c:a", "pcm_s16le", str(mix_media)]
             )
-            measured = compose.measure_loudness_pass(primary, media) if media else {}
+            try:
+                _helper("run_ffmpeg")(mix_argv, lambda *_: None, lambda: None)
+                if not mix_media.is_file() or mix_media.stat().st_size == 0:
+                    raise RuntimeError(f"mix measure render produced no output: {mix_media}")
+                measured = compose.measure_loudness_pass(primary, str(mix_media))
+            except Exception:
+                logger.exception(
+                    "mix loudness measurement failed for %s; keeping one-pass loudnorm",
+                    output_path,
+                )
+                measured = {}
+            finally:
+                mix_media.unlink(missing_ok=True)
         if measured:
             primary = compose.substitute_loudnorm(
                 primary, measured,
