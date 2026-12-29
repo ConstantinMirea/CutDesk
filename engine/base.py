@@ -203,13 +203,35 @@ class FfmpegEngine:
             else None
         )
         measured: dict = {}
-        if primary:
-            media = next(
-                (str(Path(str(entry.get("path")))) for entry in render_assets.values()
-                 if isinstance(entry, dict) and entry.get("path")),
-                None,
-            )
-            measured = compose.measure_loudness_pass(primary, media) if media else {}
+        mix_media = None
+        if primary and any("[audioout]" in str(token) for token in primary):
+            try:
+                mix_media = str(Path(str(output_path)).parent / ".mix-measure.wav")
+                # Same -filter_complex (inputs + graph), audio only, PCM WAV.
+                prefix_end = primary.index("-filter_complex") + 2
+                mix_argv = list(primary[:prefix_end]) + ["-vn", "-map", "[audioout]",
+                                                         "-c:a", "pcm_s16le", mix_media]
+                runner = render_globals.get("run_ffmpeg")
+                if runner is None:
+                    from engine import render as _render_module
+                    runner = _render_module.run_ffmpeg
+                runner(mix_argv, lambda *_: None, lambda: None)
+            except Exception:
+                try:
+                    Path(mix_media).unlink(missing_ok=True)
+                except Exception:
+                    pass
+                mix_media = None
+            if mix_media:
+                try:
+                    measured = compose.measure_loudness_pass(primary, mix_media) if mix_media else {}
+                finally:
+                    try:
+                        Path(mix_media).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            else:
+                measured = {}
         if measured:
             primary = compose.substitute_loudnorm(
                 primary, measured,
