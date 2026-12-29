@@ -13,9 +13,13 @@ bound, the current ``sys.modules`` entry is used instead.
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Protocol
+from uuid import uuid4
+
+logger = logging.getLogger(__name__)
 
 
 class NotSupported(RuntimeError):
@@ -203,13 +207,36 @@ class FfmpegEngine:
             else None
         )
         measured: dict = {}
-        if primary:
-            media = next(
-                (str(Path(str(entry.get("path")))) for entry in render_assets.values()
-                 if isinstance(entry, dict) and entry.get("path")),
-                None,
-            )
-            measured = compose.measure_loudness_pass(primary, media) if media else {}
+        if primary and preset.audio:
+            # Two-pass loudness must measure the final mix, not one source
+            # asset: render the mix audio (same inputs, same -filter_complex
+            # as the export) to a WAV and measure that, then substitute the
+            # measured two-pass loudnorm into the export argv.
+            work_dir = Path(str(project.get("work_dir", ""))) if project.get("work_dir") else output_path.parent
+            mix_path = work_dir / f".mix-measure-{uuid4().hex}.wav"
+            try:
+                if "-filter_complex" in primary:
+                    cut = primary.index("-filter_complex")
+                    mix_argv = primary[:cut + 2] + [
+                        "-vn", "-map", "[audioout]", "-c:a", "pcm_s16le",
+                        str(mix_path),
+                    ]
+                    run_ffmpeg = render_globals.get("run_ffmpeg")
+                    if run_ffmpeg is None:
+                        from engine import render as render_module
+                        run_ffmpeg = render_module.run_ffmpeg
+                    run_ffmpeg(mix_argv, lambda *_args: None, lambda: None)
+                if mix_path.is_file() and mix_path.stat().st_size > 0:
+                    measured = compose.measure_loudness_pass(primary, mix_path)
+                else:
+                    logger.warning("mix-measure render produced no audio file; keeping one-pass loudnorm")
+                try:
+                    mix_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            except Exception:
+                logger.exception("mix-measure loudness pass failed; keeping one-pass loudnorm")
+                measured = {}
         if measured:
             primary = compose.substitute_loudnorm(
                 primary, measured,

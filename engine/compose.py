@@ -1270,6 +1270,19 @@ def _project_loudness_target(ctx: dict[str, Any]):
     return None
 
 
+def _project_loudness_peak_target(ctx: dict[str, Any]):
+    """Saved project true-peak target (dBTP), or None to use the default."""
+    loudness = (ctx["project"].get("render_settings") or {}).get("loudness")
+    if isinstance(loudness, dict):
+        value = loudness.get("target_true_peak_dbtp")
+        if value is not None:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
 def _audioout_tail(ctx: dict[str, Any]) -> str:
     """Stereo, full-timeline suffix appended after loudnorm/anull on [audioout] branches."""
     duration = _finished_timeline_duration(ctx)
@@ -1709,12 +1722,25 @@ def measure_loudness_pass(argv: list[str], media_path, runner=None) -> dict:
     Returns the loudnorm input_* measurement dict, or {} when the measurement
     is unavailable (the plan then keeps the one-pass loudnorm filter).
     """
-    del argv  # the measurement runs on the source media, not the final mux
     try:
         measured = measure_loudness(media_path, runner=runner)
     except Exception:
         return {}
-    return measured if isinstance(measured, dict) else {}
+    if not isinstance(measured, dict):
+        return {}
+    # loudnorm JSON carries every value as a string; coerce to float and
+    # reject a silent (-inf) or otherwise non-finite measurement so it never
+    # reaches loudnorm as measured_I=-inf / offset=inf (keep one-pass).
+    normalised = dict(measured)
+    for key in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset"):
+        try:
+            number = float(normalised[key])
+        except (KeyError, TypeError, ValueError):
+            return {}
+        if number != number or number in (float("inf"), float("-inf")):
+            return {}
+        normalised[key] = number
+    return normalised
 
 
 def substitute_loudnorm(argv: list[str], measured: dict, integrated_lufs: float = None) -> list[str]:

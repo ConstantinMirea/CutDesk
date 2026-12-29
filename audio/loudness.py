@@ -1,6 +1,7 @@
 """FFmpeg loudness normalisation helpers."""
 
 import json
+import math
 import re
 import subprocess
 from pathlib import Path
@@ -97,6 +98,74 @@ def make_loudness_report(input_measured: dict, output_measured: dict, preset: st
         "targets": loudness_targets(preset),
         "input": dict(input_measured),
         "output": dict(output_measured),
+    }
+
+
+def _finite_number(value):
+    """Return float(value) when finite, else None."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def gain_to_target_filter(gain_db: float, true_peak_dbtp: float = -1.0) -> str:
+    """Volume + true-peak limiter filter for a post-encode loudness correction.
+
+    The limiter ceiling sits 0.1 dB below the saved true-peak target so the
+    corrected pass can never push the true peak over the target.
+    """
+    gain = _finite_number(gain_db)
+    if gain is None:
+        raise ValueError(f"gain must be finite, got {gain_db!r}")
+    peak = _finite_number(true_peak_dbtp)
+    if peak is None:
+        raise ValueError(f"true_peak_dbtp must be finite, got {true_peak_dbtp!r}")
+    limit = 10.0 ** ((peak - 0.1) / 20.0)
+    return f"volume={gain:g}dB,alimiter=limit={limit:.6f}:level=false"
+
+
+def measure_export_loudness(media_path, runner=None) -> dict:
+    """Measure the exported file's loudness with ebur128.
+
+    Returns ``{integrated_lufs, true_peak_dbtp}`` from the LAST ebur128
+    summary block, or ``{integrated_lufs: None, true_peak_dbtp: None,
+    silent: True}`` when the file is silent (integrated ``-inf``) or the
+    measurement cannot be made.
+    """
+    if runner is None:
+        runner = subprocess.run
+    try:
+        result = runner(
+            [
+                "ffmpeg", "-hide_banner", "-nostats", "-i", str(media_path),
+                "-filter_complex", "ebur128=peak=true:framerate=100[out]",
+                "-map", "[out]", "-f", "null", "-",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        output = getattr(result, "stderr", "") or getattr(result, "stdout", "")
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", errors="replace")
+    except Exception:
+        return {"integrated_lufs": None, "true_peak_dbtp": None, "silent": True}
+    integrated = None
+    peak = None
+    for match in re.finditer(r"Integrated loudness:\s*\n\s*I:\s*([^\n]+)", output):
+        integrated = match.group(1).strip()
+    for match in re.finditer(r"True peak:\s*\n\s*Peak:\s*([^\n]+)", output):
+        peak = match.group(1).strip()
+    if integrated is None:
+        return {"integrated_lufs": None, "true_peak_dbtp": None, "silent": True}
+    integrated_number = _finite_number(integrated.replace("dB", "").strip())
+    if integrated_number is None:
+        return {"integrated_lufs": None, "true_peak_dbtp": None, "silent": True}
+    peak_number = _finite_number((peak or "").replace("dB", "").strip()) if peak else None
+    return {
+        "integrated_lufs": integrated_number,
+        "true_peak_dbtp": peak_number,
+        "silent": False,
     }
 
 
