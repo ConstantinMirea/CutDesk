@@ -13,9 +13,12 @@ bound, the current ``sys.modules`` entry is used instead.
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Protocol
+
+logger = logging.getLogger(__name__)
 
 
 class NotSupported(RuntimeError):
@@ -204,12 +207,42 @@ class FfmpegEngine:
         )
         measured: dict = {}
         if primary:
-            media = next(
-                (str(Path(str(entry.get("path")))) for entry in render_assets.values()
-                 if isinstance(entry, dict) and entry.get("path")),
-                None,
+            has_audio = any(
+                isinstance(track, dict)
+                and str(track.get("kind", "")).lower() in ("audio", "voice", "music")
+                and track.get("clips")
+                for track in project.get("tracks", []) or []
             )
-            measured = compose.measure_loudness_pass(primary, media) if media else {}
+            if has_audio:
+                try:
+                    mix_wav = output_path.with_name(
+                        f".{output_path.stem}.mix-measure.wav"
+                    )
+                    mix_argv = list(primary[: primary.index("-filter_complex") + 2])
+                    mix_argv.extend(
+                        [
+                            "-vn",
+                            "-map",
+                            "[audioout]",
+                            "-c:a",
+                            "pcm_s16le",
+                            "-ar",
+                            "48000",
+                            str(mix_wav),
+                        ]
+                    )
+                    _helper("run_ffmpeg")(mix_argv, lambda *_: None, lambda: None)
+                    if not mix_wav.is_file() or mix_wav.stat().st_size == 0:
+                        raise RuntimeError(
+                            f"mix-measure render produced no output: {mix_wav}"
+                        )
+                    measured = compose.measure_loudness_pass(mix_argv, str(mix_wav))
+                except Exception:
+                    logger.exception(
+                        "mix-measure loudness pass failed for %s; keeping the "
+                        "one-pass loudnorm filter", output_path,
+                    )
+                    measured = {}
         if measured:
             primary = compose.substitute_loudnorm(
                 primary, measured,

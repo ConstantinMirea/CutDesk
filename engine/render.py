@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 import queue as queue_module
 import re
@@ -20,6 +21,7 @@ from uuid import uuid4
 
 from presets.platforms import Preset
 
+from audio.loudness import gain_to_target_filter, measure_export_loudness
 from engine import config
 from engine.base import get_engine
 from engine import compose
@@ -254,6 +256,7 @@ def render(project: dict, preset: Preset) -> str:
         primary = plan["command"]
         fallback = plan["fallback_command"]
         measured = plan.get("measured") or {}
+        loudness = _export_loudness_targets(project, preset)
 
         video_codec = requested_codec
         details: dict[str, str] = {}
@@ -275,6 +278,15 @@ def render(project: dict, preset: Preset) -> str:
         except BaseException:
             output_path.unlink(missing_ok=True)
             raise
+        output_loudness = _correct_export_loudness(
+            output_path, loudness, run_ffmpeg, jobs.checkpoint
+        )
+        digest = hashlib.sha256()
+        size_bytes = 0
+        with output_path.open("rb") as render_output:
+            while chunk := render_output.read(1024 * 1024):
+                digest.update(chunk)
+                size_bytes += len(chunk)
         result = {
             "output_path": str(Path(output_path).resolve()),
             "sha256": digest.hexdigest(),
@@ -287,8 +299,8 @@ def render(project: dict, preset: Preset) -> str:
             result["video_codec"] = video_codec
             result["requested_video_codec"] = requested_codec
         result["parts"] = split_output_parts(output_path, preset, _auto_split_mb(project))
-        _write_render_manifest(project, preset, output_path, primary, video_codec, result, measured,
-                               render_assets)
+        _write_render_manifest(project, preset, output_path, primary, video_codec, result,
+                               {**dict(measured or {}), **output_loudness}, render_assets)
         return result
 
     return jobs.submit(work)
@@ -378,6 +390,83 @@ def _input_files(render_assets: dict) -> list[Path]:
         elif isinstance(entry, (str, Path)):
             paths.append(Path(str(entry)))
     return paths
+
+
+def _export_loudness_targets(project: dict, preset: Preset) -> dict:
+    """Saved integrated/true-peak targets, preset loudness as the fallback."""
+    target = -14.0
+    true_peak = -1.0
+    preset_target = getattr(preset, "loudness_target", None)
+    if preset_target is not None:
+        try:
+            target = float(preset_target)
+        except (TypeError, ValueError):
+            pass
+    saved = (project.get("render_settings") or {}).get("loudness")
+    if isinstance(saved, dict):
+        if saved.get("target_integrated_lufs") is not None:
+            try:
+                target = float(saved["target_integrated_lufs"])
+            except (TypeError, ValueError):
+                pass
+        if saved.get("target_true_peak_dbtp") is not None:
+            try:
+                true_peak = float(saved["target_true_peak_dbtp"])
+            except (TypeError, ValueError):
+                pass
+    return {"target_integrated_lufs": target, "target_true_peak_dbtp": true_peak}
+
+
+def _correct_export_loudness(output_path: Path, targets: dict, runner, cancel) -> dict:
+    """Post-encode loudness check and up to two gain corrections.
+
+    Measures the exported file with ebur128; corrects only when the mix is
+    not silent and ``abs(integrated - target) > 0.5`` LU. Each pass re-muxes
+    the video stream with ``-c:v copy`` and re-encodes the audio with a gain
+    plus a true-peak limiter. Silent mixes are left untouched. Returns the
+    ``output_*``/``silent``/``target_*`` sidecar fields.
+    """
+    target = float(targets.get("target_integrated_lufs", -14.0))
+    true_peak = float(targets.get("target_true_peak_dbtp", -1.0))
+    measured = measure_export_loudness(output_path)
+    for _pass in range(2):
+        integrated = measured.get("integrated_lufs")
+        if (
+            measured.get("silent")
+            or integrated is None
+            or not math.isfinite(float(integrated))
+            or abs(float(integrated) - target) <= 0.5
+        ):
+            break
+        _gain = target - float(integrated)
+        corrected = output_path.with_name(output_path.stem + ".loudness-corrected" + output_path.suffix)
+        try:
+            runner(
+                [
+                    "ffmpeg", "-y", "-i", str(output_path),
+                    "-c:v", "copy",
+                    "-af", gain_to_target_filter(_gain, true_peak),
+                    "-f", preset_container(output_path),
+                    str(corrected),
+                ],
+                lambda *_: None,
+                cancel,
+            )
+            corrected.replace(output_path)
+        except Exception:
+            corrected.unlink(missing_ok=True)
+            break
+        measured = measure_export_loudness(output_path)
+    return {
+        "output_integrated_lufs": measured.get("integrated_lufs"),
+        "output_true_peak_dbtp": measured.get("true_peak_dbtp"),
+        "target_integrated_lufs": target,
+        "silent": bool(measured.get("silent", False)),
+    }
+
+
+def preset_container(output_path: Path) -> str:
+    return output_path.suffix.lstrip(".") or "mp4"
 
 
 def _write_render_manifest(project: dict, preset: Preset, output_path: Path, argv: list[str],

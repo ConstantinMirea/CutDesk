@@ -16,6 +16,7 @@ and ``allow_cpu_fallback``.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import subprocess
 from pathlib import Path
@@ -1270,6 +1271,19 @@ def _project_loudness_target(ctx: dict[str, Any]):
     return None
 
 
+def _project_loudness_true_peak(ctx: dict[str, Any]):
+    """Saved project true-peak target (dBTP), or None to use the default."""
+    loudness = (ctx["project"].get("render_settings") or {}).get("loudness")
+    if isinstance(loudness, dict):
+        value = loudness.get("target_true_peak_dbtp")
+        if value is not None:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
 def _audioout_tail(ctx: dict[str, Any]) -> str:
     """Stereo, full-timeline suffix appended after loudnorm/anull on [audioout] branches."""
     duration = _finished_timeline_duration(ctx)
@@ -1704,17 +1718,30 @@ def _output_path_for(project: dict, preset: Preset) -> Path:
 
 
 def measure_loudness_pass(argv: list[str], media_path, runner=None) -> dict:
-    """Pass 1 of the two-pass loudness: measure the mixed audio.
+    """Pass 1 of the two-pass loudness: measure the mixed finished programme.
 
+    *media_path* is the rendered mixed audio (``.mix-measure.wav`` from the
+    same ``-filter_complex`` as the export), never a single source asset.
     Returns the loudnorm input_* measurement dict, or {} when the measurement
-    is unavailable (the plan then keeps the one-pass loudnorm filter).
+    is unavailable or any measured value is non-finite (the plan then keeps
+    the one-pass loudnorm filter).
     """
-    del argv  # the measurement runs on the source media, not the final mux
     try:
         measured = measure_loudness(media_path, runner=runner)
     except Exception:
         return {}
-    return measured if isinstance(measured, dict) else {}
+    if not isinstance(measured, dict):
+        return {}
+    for key in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset"):
+        if key not in measured:
+            return {}
+        try:
+            value = float(measured[key])
+        except (TypeError, ValueError):
+            return {}
+        if not math.isfinite(value):
+            return {}
+    return measured
 
 
 def substitute_loudnorm(argv: list[str], measured: dict, integrated_lufs: float = None) -> list[str]:
