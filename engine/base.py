@@ -13,9 +13,12 @@ bound, the current ``sys.modules`` entry is used instead.
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Protocol
+
+logger = logging.getLogger(__name__)
 
 
 class NotSupported(RuntimeError):
@@ -203,13 +206,42 @@ class FfmpegEngine:
             else None
         )
         measured: dict = {}
-        if primary:
-            media = next(
-                (str(Path(str(entry.get("path")))) for entry in render_assets.values()
-                 if isinstance(entry, dict) and entry.get("path")),
-                None,
-            )
-            measured = compose.measure_loudness_pass(primary, media) if media else {}
+        mix_media = None
+        if primary and any("[audioout]" in str(token) for token in primary):
+            mix_path = Path(str(output_path)).parent / ".mix-measure.wav"
+            try:
+                mix_media = str(mix_path)
+                # Same -filter_complex (inputs + graph), audio only, PCM WAV.
+                # primary already starts with ffmpeg -y; keep it so a stale
+                # .mix-measure.wav never blocks the measure render.
+                prefix_end = primary.index("-filter_complex") + 2
+                mix_argv = list(primary[:prefix_end]) + ["-vn", "-map", "[audioout]",
+                                                         "-c:a", "pcm_s16le", "-ar", "48000",
+                                                         mix_media]
+                runner = render_globals.get("run_ffmpeg")
+                if runner is None:
+                    from engine import render as _render_module
+                    runner = _render_module.run_ffmpeg
+                runner(mix_argv, lambda *_: None, lambda: None)
+                if not mix_path.is_file() or mix_path.stat().st_size == 0:
+                    raise RuntimeError(f"mix-measure render produced no WAV: {mix_path}")
+                try:
+                    measured = compose.measure_loudness_pass(primary, mix_media)
+                except Exception:
+                    logger.exception("mix-measure loudness measurement failed for %s", output_path)
+                    measured = {}
+            except Exception:
+                # Loud, not silent: a project with audio should carry the
+                # measured keys in its sidecar. Only a genuine measurement
+                # failure falls back to {} (the one-pass loudnorm remains).
+                logger.exception("mix-measure render failed for %s", output_path)
+                measured = {}
+            finally:
+                if mix_media:
+                    try:
+                        Path(mix_media).unlink(missing_ok=True)
+                    except Exception:
+                        pass
         if measured:
             primary = compose.substitute_loudnorm(
                 primary, measured,

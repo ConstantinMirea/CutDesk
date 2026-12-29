@@ -16,6 +16,7 @@ and ``allow_cpu_fallback``.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import subprocess
 from pathlib import Path
@@ -1709,12 +1710,30 @@ def measure_loudness_pass(argv: list[str], media_path, runner=None) -> dict:
     Returns the loudnorm input_* measurement dict, or {} when the measurement
     is unavailable (the plan then keeps the one-pass loudnorm filter).
     """
-    del argv  # the measurement runs on the source media, not the final mux
+    del argv  # the measurement runs on the mixed-media WAV, not the final mux
     try:
         measured = measure_loudness(media_path, runner=runner)
     except Exception:
         return {}
-    return measured if isinstance(measured, dict) else {}
+    if not isinstance(measured, dict) or not measured:
+        return {}
+    for key, value in measured.items():
+        if isinstance(value, (int, float)) and not math.isfinite(value):
+            return {}
+    # -inf / NaN stored as strings or infinities must never reach a filter.
+    # Normalise the five measured keys to finite floats so the sidecar and
+    # loudnorm_filter always receive numbers, never raw JSON strings.
+    normalized = dict(measured)
+    for key in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset"):
+        if key in normalized:
+            try:
+                value = float(normalized[key])
+            except (TypeError, ValueError):
+                return {}
+            if not math.isfinite(value):
+                return {}
+            normalized[key] = value
+    return normalized
 
 
 def substitute_loudnorm(argv: list[str], measured: dict, integrated_lufs: float = None) -> list[str]:
