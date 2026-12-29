@@ -284,7 +284,7 @@ def resolve_encoder(config: dict | None = None, probe_vendor: Callable[[], str] 
                     "[encoder] allow_cpu_fallback is false: install an AMD or Nvidia "
                     "GPU, set [encoder] prefer explicitly, or allow the CPU fallback"
                 )
-    is_gpu = codec.startswith("h264_")
+    is_gpu = codec.startswith(("h264_", "hevc_", "av1_")) or codec.endswith(("_nvenc", "_amf", "_qsv", "_videotoolbox"))
     return {"codec": codec, "is_gpu": is_gpu, "gpu_encoder": codec if is_gpu else ""}
 
 
@@ -1673,8 +1673,15 @@ def build_render_plan(project: dict, preset: Preset, assets: Any, config: dict |
     # resolves it (prefer wins, else GPU vendor detection), else the preset.
     codec = ctx.get("video_codec")
     if not codec:
-        codec = resolve_encoder(ctx["config"] if isinstance(ctx.get("config"), dict) else None)["codec"]
+        try:
+            codec = resolve_encoder(ctx["config"] if isinstance(ctx.get("config"), dict) else None)["codec"]
+        except Exception:
+            codec = None
     video_codec = str(codec or preset.video_codec)
+    # The preset is the authority for a CPU (non-GPU) preset: a libx264 preset
+    # (e.g. preview) keeps libx264 even when [encoder] prefer says otherwise.
+    if not str(preset.video_codec).endswith(("_nvenc", "_amf", "_qsv", "_videotoolbox")):
+        video_codec = str(preset.video_codec)
     output = str(ctx["output_path"]) if ctx.get("output_path") is not None else "output"
     ctx["argv"].extend([
         "-map", "[_videoout]", "-map", "[audioout]",

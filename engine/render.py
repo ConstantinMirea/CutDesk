@@ -779,28 +779,31 @@ def _run_with_lease_engine(engine, plan, progress, fallback_command=None,
     except gpu_lock.LeaseCancelled:
         raise jobs.JobCancelled("cancelled while waiting for GPU")
     try:
-        try:
-            return engine.run(plan, progress, jobs.checkpoint)
-        except jobs.JobCancelled:
+        return engine.run(plan, progress, jobs.checkpoint)
+    except jobs.JobCancelled:
+        raise
+    except Exception as primary_error:
+        if fallback_command is None:
             raise
-        except Exception as primary_error:
-            if fallback_command is None:
-                raise
-            if lease is not None:
-                # The CPU libx264 fallback needs no GPU lock: release the
-                # lease before the fallback runs so another GPU render can
-                # proceed while this CPU encode finishes.
-                lease.release()
-                lease = None
-            if on_fallback is not None:
-                on_fallback()
-            jobs.log(f"{codec} encode failed: {primary_error}")
-            fallback_codec = fallback_command[fallback_command.index("-c:v") + 1]
-            jobs.log(f"falling back to {fallback_codec} (same command)")
+        if lease is not None:
+            # The CPU libx264 fallback needs no GPU lock: release the
+            # lease before the fallback runs so another GPU render can
+            # proceed while this CPU encode finishes.
+            lease.release()
+            lease = None
+        if on_fallback is not None:
+            on_fallback()
+        jobs.log(f"{codec} encode failed: {primary_error}")
+        fallback_codec = fallback_command[fallback_command.index("-c:v") + 1] if "-c:v" in fallback_command else CPU_FALLBACK_CODEC
+        jobs.log(f"falling back to {fallback_codec} (same command)")
+        try:
             details = engine.run({**plan, "command": fallback_command},
                                  progress, jobs.checkpoint)
-            jobs.log(f"fallback to {fallback_codec} succeeded")
-            return details
+        except Exception as fallback_error:
+            jobs.log(f"{fallback_codec} encode failed: {fallback_error}")
+            raise
+        jobs.log(f"fallback to {fallback_codec} succeeded")
+        return details
     finally:
         if lease is not None:
             lease.release()
@@ -838,9 +841,13 @@ def _run_with_lease(command: list[str], progress, fallback_command: list[str] | 
             if on_fallback is not None:
                 on_fallback()
             jobs.log(f"{codec} encode failed: {primary_error}")
-            fallback_codec = fallback_command[fallback_command.index("-c:v") + 1]
+            fallback_codec = fallback_command[fallback_command.index("-c:v") + 1] if "-c:v" in fallback_command else CPU_FALLBACK_CODEC
             jobs.log(f"falling back to {fallback_codec} (same command)")
-            details = run_ffmpeg(fallback_command, progress, jobs.checkpoint)
+            try:
+                details = run_ffmpeg(fallback_command, progress, jobs.checkpoint)
+            except Exception as fallback_error:
+                jobs.log(f"{fallback_codec} encode failed: {fallback_error}")
+                raise
             jobs.log(f"fallback to {fallback_codec} succeeded")
             return details
     finally:
