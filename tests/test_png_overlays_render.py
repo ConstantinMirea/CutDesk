@@ -1,0 +1,240 @@
+"""C550: timed PNG overlays alpha-composited from project overlays on render."""
+
+import hashlib
+import importlib
+import shutil
+import subprocess
+from pathlib import Path
+import sys
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def _is_real(module) -> bool:
+    import unittest.mock
+    return not isinstance(module, unittest.mock.MagicMock)
+
+
+def _load_from_file(name):
+    import importlib.util
+    import types
+    path = ROOT / (name.replace(".", "/") + ".py")
+    if not path.is_file():
+        init = ROOT / name.replace(".", "/") / "__init__.py"
+        if not init.is_file():
+            module = types.ModuleType(name)
+            module.__path__ = [str(ROOT / name.replace(".", "/"))]
+            sys.modules[name] = module
+            return module
+        path = init
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    parent = name.rpartition(".")[0]
+    if parent:
+        existing = sys.modules.get(parent)
+        if existing is None or not isinstance(getattr(existing, "__path__", None), list):
+            sys.modules[parent] = _load_from_file(parent)
+    spec.loader.exec_module(module)
+    sys.modules[name] = module
+    return module
+
+
+def _real_module(name):
+    previous = sys.modules.get(name)
+    sys.modules.pop(name, None)
+    try:
+        module = importlib.import_module(name)
+        if not _is_real(module):
+            module = _load_from_file(name)
+    finally:
+        if previous is not None:
+            sys.modules[name] = previous
+    return module
+
+
+_PRE_IMPORT_MODULES = dict(sys.modules)
+compose = _real_module("engine.compose")
+_presets_platforms = _real_module("presets.platforms")
+get_preset = _presets_platforms.get_preset
+sys.modules.clear()
+sys.modules.update(_PRE_IMPORT_MODULES)
+
+
+def _sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _asset_entry(path, probe):
+    return {"path": str(path), "sha256": _sha256(path), "probe": dict(probe)}
+
+
+def _run_ffmpeg(args, timeout=180):
+    result = subprocess.run(["ffmpeg", "-y", "-v", "error", *args],
+                            capture_output=True, timeout=timeout)
+    assert result.returncode == 0, result.stderr[-2000:].decode(errors="replace")
+    return result
+
+
+def _make_dark_clip(tmp_path):
+    path = tmp_path / "dark.mp4"
+    _run_ffmpeg(["-f", "lavfi", "-i",
+                 "color=c=0x101010:s=1080x1920:d=3:r=30",
+                 "-f", "lavfi", "-i", "sine=frequency=220:duration=3:sample_rate=48000",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(path)])
+    return path
+
+
+def _make_png(tmp_path, name, colour, alpha, size=(300, 200)):
+    """An RGBA PNG filled with one colour via lavfi (ffmpeg's PNG encoder)."""
+    path = tmp_path / name
+    _run_ffmpeg(["-f", "lavfi", "-i",
+                 f"color=c={colour}:s={size[0]}x{size[1]}:d=0.1",
+                 "-frames:v", "1", str(path)])
+    if alpha != 255:
+        # Bake the alpha into the PNG: re-encode with a constant alpha plane.
+        tmp = tmp_path / (path.stem + "-a.png")
+        _run_ffmpeg(["-i", str(path), "-vf",
+                     f"format=rgba,lutalpha=alpha={alpha/255:g}*255",
+                     "-frames:v", "1", str(tmp)])
+        tmp.replace(path)
+    return path
+
+
+def _make_project(tmp_path, clip_path, assets, overlays=None, include_overlays=True):
+    project = {
+        "name": "overlay-demo", "preset": "reels", "version": 1,
+        "work_dir": str(tmp_path),
+        "tracks": [{"track_id": "v0", "kind": "video", "clips": [{
+            "clip_id": "c1", "asset_ref": _sha256(clip_path),
+            "src_in": 0.0, "src_out": 3.0, "tl_in": 0.0, "tl_out": 3.0}]}],
+        "asset_refs": [],
+        "schema_version": 1,
+        "render_settings": {"_no_logo": True},
+    }
+    if include_overlays:
+        project["overlays"] = list(overlays or [])
+    return project
+
+
+def _assets_for(tmp_path, clip_path, *pngs):
+    assets = {_sha256(clip_path): _asset_entry(
+        clip_path, {"duration": 3.0, "width": 1080, "height": 1920,
+                    "audio_codec": "aac", "audio_channels": 2})}
+    for png in pngs:
+        assets[_sha256(png)] = _asset_entry(png, {"width": 300, "height": 200})
+    return assets
+
+
+def _plan(project, assets):
+    return compose.build_render_plan(project, get_preset("reels"), assets,
+                                     config={"prefer": "libx264"})
+
+
+def _graph_of(argv):
+    return argv[argv.index("-filter_complex") + 1]
+
+
+def _extract_frame(output, at, path):
+    _run_ffmpeg(["-ss", str(at), "-i", str(output), "-frames:v", "1",
+                 "-vf", "crop=1080:1920", "-pix_fmt", "rgb24", "-f", "rawvideo",
+                 str(path)])
+    return path
+
+
+def _sample_pixel(raw_path, x, y, width=1080):
+    data = Path(raw_path).read_bytes()
+    offset = (y * width + x) * 3
+    return tuple(data[offset:offset + 3])
+
+
+def _is_red(pixel):
+    r, g, b = pixel
+    return r > 180 and g < 90 and b < 90
+
+
+@pytest.fixture(autouse=True)
+def _no_ffmpeg_skip():
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed")
+
+
+def test_timed_png_overlay_is_composited_only_in_its_window(tmp_path):
+    clip = _make_dark_clip(tmp_path)
+    png = _make_png(tmp_path, "red.png", "0xff0000", 255)
+    assets = _assets_for(tmp_path, clip, png)
+    project = _make_project(tmp_path, clip, assets, [{
+        "overlay_id": "ov1", "asset_ref": _sha256(png), "in": 1.0, "out": 2.0,
+        "transform": {"x": 100, "y": 200, "width": 300},
+    }])
+    argv = _plan(project, assets)
+    graph = _graph_of(argv)
+    assert "overlay=x=100:y=200:enable='between(t,1,2)':eof_action=repeat" in graph
+    assert argv.count("-i") == 2
+    output = tmp_path / "out.mp4"
+    argv = [arg if arg != "output" else str(output) for arg in argv]
+    _run_ffmpeg(argv[1:])
+    def is_red(frame_path):
+        return _is_red(_sample_pixel(frame_path, 250, 300))
+    frame_before = _extract_frame(output, 0.5, tmp_path / "before.raw")
+    frame_mid = _extract_frame(output, 1.5, tmp_path / "mid.raw")
+    frame_after = _extract_frame(output, 2.5, tmp_path / "after.raw")
+    assert is_red(frame_mid) and not is_red(frame_before) and not is_red(frame_after)
+
+
+def test_png_overlay_alpha_is_respected(tmp_path):
+    clip = _make_dark_clip(tmp_path)
+    png = _make_png(tmp_path, "half_red.png", "0xff0000", 128)
+    assets = _assets_for(tmp_path, clip, png)
+    project = _make_project(tmp_path, clip, assets, [{
+        "overlay_id": "ov-alpha", "asset_ref": _sha256(png), "in": 0.0, "out": 3.0,
+        "transform": {"x": 100, "y": 200},
+    }])
+    argv = _plan(project, assets)
+    output = tmp_path / "out_alpha.mp4"
+    argv = [arg if arg != "output" else str(output) for arg in argv]
+    _run_ffmpeg(argv[1:])
+    frame = _extract_frame(output, 1.5, tmp_path / "alpha.raw")
+    pixel = _sample_pixel(frame, 200, 300)
+    # Half-transparent red over a dark backdrop: reddened, but not full red.
+    assert pixel[0] > 100 and pixel[0] < 220
+    assert pixel[1] < 90 and pixel[2] < 90
+
+
+def test_no_overlays_keeps_graph_unchanged(tmp_path):
+    clip = _make_dark_clip(tmp_path)
+    assets = _assets_for(tmp_path, clip)
+    empty = _plan(_make_project(tmp_path, clip, assets, overlays=[]), assets)
+    absent = _plan(_make_project(tmp_path, clip, assets, include_overlays=False), assets)
+    assert _graph_of(empty) == _graph_of(absent)
+    assert empty.count("-i") == absent.count("-i")
+
+
+def test_missing_overlay_asset_names_overlay_id_and_asset_ref(tmp_path):
+    clip = _make_dark_clip(tmp_path)
+    assets = _assets_for(tmp_path, clip)
+    project = _make_project(tmp_path, clip, assets, [{
+        "overlay_id": "ov-missing", "asset_ref": "missing-overlay-asset.png",
+        "in": 0.0, "out": 1.0, "transform": {},
+    }])
+    with pytest.raises(ValueError) as excinfo:
+        _plan(project, assets)
+    assert "ov-missing" in str(excinfo.value)
+    assert "missing-overlay-asset.png" in str(excinfo.value)
+
+
+def test_non_image_overlay_is_ignored(tmp_path):
+    clip = _make_dark_clip(tmp_path)
+    assets = _assets_for(tmp_path, clip)
+    project = _make_project(tmp_path, clip, assets, [{
+        "overlay_id": "ov-video", "asset_ref": "movie.mp4",
+        "in": 0.0, "out": 1.0, "transform": {},
+    }])
+    argv = _plan(project, assets)
+    baseline = _plan(_make_project(tmp_path, clip, assets, overlays=[]), assets)
+    assert argv.count("-i") == baseline.count("-i")
+    assert _graph_of(argv) == _graph_of(baseline)
+    assert "movie.mp4" not in argv
