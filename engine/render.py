@@ -18,6 +18,7 @@ import time
 from typing import Callable
 from uuid import uuid4
 
+from audio import loudness as audio_loudness
 from presets.platforms import Preset
 
 from engine import config
@@ -275,11 +276,65 @@ def render(project: dict, preset: Preset) -> str:
         except BaseException:
             output_path.unlink(missing_ok=True)
             raise
+        # Re-derive hash/size after any correction re-mux below.
+        output_loudness: dict = {"silent": True, "output_integrated_lufs": None,
+                                 "output_true_peak_dbtp": None}
+        if getattr(preset, "audio", True):
+            try:
+                _saved_target = compose._project_loudness_target({"project": project})
+                target_lufs = float(_saved_target) if _saved_target is not None else -14.0
+            except Exception:
+                target_lufs = -14.0
+            try:
+                true_peak_target = float(compose._project_true_peak_target({"project": project}))
+            except Exception:
+                true_peak_target = -1.0
+            if target_lufs != target_lufs or target_lufs in (float("inf"), float("-inf")):
+                target_lufs = -14.0
+            if true_peak_target != true_peak_target or true_peak_target in (float("inf"), float("-inf")):
+                true_peak_target = -1.0
+            output_loudness["target_integrated_lufs"] = target_lufs
+            _correction = {}
+            for _pass in range(2):
+                _correction = audio_loudness.measure_export_loudness(output_path)
+                _integrated = _correction.get("integrated_lufs")
+                if _correction.get("silent") or _integrated is None:
+                    break
+                if not isinstance(_integrated, (int, float)) or _integrated != _integrated or _integrated in (float("inf"), float("-inf")):
+                    break
+                if abs(_integrated - target_lufs) <= 0.5:
+                    break
+                _gain = target_lufs - _integrated
+                _filter = audio_loudness.gain_to_target_filter(_gain, true_peak_target)
+                _tmp = output_path.with_name(output_path.stem + ".loudness-fix.mp4")
+                _command = ["ffmpeg", "-y", "-i", str(output_path), "-c:v", "copy",
+                            "-af", _filter, "-c:a", str(getattr(preset, "audio_codec", "aac") or "aac"),
+                            "-ar", "48000", "-f", str(getattr(preset, "container", "mp4") or "mp4"), str(_tmp)]
+                try:
+                    run_ffmpeg(_command, lambda *_args: None, lambda: None)
+                    if _tmp.is_file() and _tmp.stat().st_size > 0:
+                        _tmp.replace(output_path)
+                except Exception:
+                    _tmp.unlink(missing_ok=True)
+                    break
+            _final = audio_loudness.measure_export_loudness(output_path)
+            if isinstance(_final, dict):
+                _final = dict(_final)
+                _final["target_integrated_lufs"] = target_lufs
+                output_loudness = _final
+        else:
+            output_loudness = {"silent": True, "output_integrated_lufs": None,
+                              "output_true_peak_dbtp": None,
+                              "target_integrated_lufs": -14.0}
+        _digest = hashlib.sha256()
+        with output_path.open("rb") as _render_output:
+            while _chunk := _render_output.read(1024 * 1024):
+                _digest.update(_chunk)
         result = {
             "output_path": str(Path(output_path).resolve()),
-            "sha256": digest.hexdigest(),
+            "sha256": _digest.hexdigest(),
             "duration_seconds": _finished_seconds(project),
-            "size_bytes": size_bytes,
+            "size_bytes": output_path.stat().st_size,
             "encoder_version": str(details.get("encoder_version", "ffmpeg")),
             "nvdec": bool(plan.get("nvdec", False)),
         }
@@ -287,8 +342,15 @@ def render(project: dict, preset: Preset) -> str:
             result["video_codec"] = video_codec
             result["requested_video_codec"] = requested_codec
         result["parts"] = split_output_parts(output_path, preset, _auto_split_mb(project))
-        _write_render_manifest(project, preset, output_path, primary, video_codec, result, measured,
-                               render_assets)
+        _measured_with_output = dict(measured) if isinstance(measured, dict) else {}
+        _measured_with_output.update({
+            "output_integrated_lufs": output_loudness.get("output_integrated_lufs", output_loudness.get("integrated_lufs")),
+            "output_true_peak_dbtp": output_loudness.get("output_true_peak_dbtp", output_loudness.get("true_peak_dbtp")),
+            "target_integrated_lufs": output_loudness.get("target_integrated_lufs"),
+            "silent": output_loudness.get("silent", True),
+        })
+        _write_render_manifest(project, preset, output_path, primary, video_codec, result,
+                               _measured_with_output, render_assets)
         return result
 
     return jobs.submit(work)

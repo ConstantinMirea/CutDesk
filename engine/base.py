@@ -176,6 +176,28 @@ class FfmpegEngine:
             "nvdec": nvdec,
         }
 
+    @staticmethod
+    def _mix_media_command(argv: list[str], mix_path) -> list[str] | None:
+        """Audio-only PCM copy of *argv*'s -filter_complex for loudness pass 1.
+
+        Returns None when the plan has no -filter_complex / [audioout] map.
+        """
+        try:
+            index = list(argv).index("-filter_complex")
+        except (TypeError, ValueError):
+            return None
+        prefix = list(argv[:index])
+        # Drop input-side trim options that belong to the final mux only if
+        # they appear after the last input (not needed: inputs are untouched).
+        graph = argv[index + 1]
+        if "[audioout]" not in graph:
+            return None
+        return prefix + [
+            "-filter_complex", graph,
+            "-map", "[audioout]", "-vn", "-c:a", "pcm_s16le", "-ar", "48000",
+            "-f", "wav", str(mix_path),
+        ]
+
     def _plan_compose(self, project: dict, preset, context: dict) -> dict:
         render_globals = self._render_globals_or_import()
 
@@ -203,13 +225,27 @@ class FfmpegEngine:
             else None
         )
         measured: dict = {}
-        if primary:
-            media = next(
-                (str(Path(str(entry.get("path")))) for entry in render_assets.values()
-                 if isinstance(entry, dict) and entry.get("path")),
-                None,
-            )
-            measured = compose.measure_loudness_pass(primary, media) if media else {}
+        mix_media = None
+        if primary and getattr(preset, "audio", True):
+            try:
+                mix_path = output_path.with_name(output_path.stem + ".loudness-mix.wav")
+                mix_command = self._mix_media_command(primary, mix_path)
+                if mix_command is not None:
+                    render_globals_or_import = self._render_globals_or_import()
+                    runner = render_globals_or_import.get("run_ffmpeg")
+                    if runner is None:
+                        from engine import render as _render_module
+                        runner = _render_module.run_ffmpeg
+                    if runner is not None:
+                        try:
+                            runner(mix_command, lambda *_args: None, lambda: None)
+                        except Exception:
+                            mix_path = None
+                        if mix_path is not None and mix_path.is_file() and mix_path.stat().st_size > 0:
+                            mix_media = str(mix_path)
+            except Exception:
+                mix_media = None
+            measured = compose.measure_loudness_pass(primary, mix_media) if mix_media else {}
         if measured:
             primary = compose.substitute_loudnorm(
                 primary, measured,

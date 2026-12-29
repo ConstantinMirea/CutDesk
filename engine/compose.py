@@ -1703,18 +1703,50 @@ def _output_path_for(project: dict, preset: Preset) -> Path:
     return work_dir / "renders" / f"{name}-{uuid4().hex}.{preset.container}"
 
 
+def _project_true_peak_target(ctx: dict[str, Any], default: float = -1.0) -> float:
+    """Saved project true-peak target (dBTP), or *default* when unset/invalid."""
+    try:
+        loudness = (ctx.get("project", {}).get("render_settings") or {}).get("loudness")
+    except Exception:
+        return default
+    if isinstance(loudness, dict):
+        value = loudness.get("target_true_peak_dbtp")
+        if value is not None:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return default
+    return default
+
+
 def measure_loudness_pass(argv: list[str], media_path, runner=None) -> dict:
     """Pass 1 of the two-pass loudness: measure the mixed audio.
 
-    Returns the loudnorm input_* measurement dict, or {} when the measurement
-    is unavailable (the plan then keeps the one-pass loudnorm filter).
+    *media_path* is the rendered mixed programme (a WAV rendered with the
+    export's own -filter_complex), never a single source asset. Returns the
+    loudnorm input_* measurement dict, or {} when the measurement is
+    unavailable or silent/non-finite (the plan then keeps the one-pass loudnorm
+    filter, avoiding measured_I=-inf / offset=inf filters).
     """
-    del argv  # the measurement runs on the source media, not the final mux
+    del argv  # the measurement runs on the mixed programme WAV
     try:
         measured = measure_loudness(media_path, runner=runner)
     except Exception:
         return {}
-    return measured if isinstance(measured, dict) else {}
+    if not isinstance(measured, dict):
+        return {}
+    for key in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset"):
+        if key not in measured:
+            continue
+        try:
+            value = float(measured[key])
+        except (TypeError, ValueError):
+            return {}
+        if value != value or value in (float("inf"), float("-inf")):
+            return {}
+    if "input_i" not in measured:
+        return {}
+    return measured
 
 
 def substitute_loudnorm(argv: list[str], measured: dict, integrated_lufs: float = None) -> list[str]:
