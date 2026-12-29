@@ -13,9 +13,12 @@ bound, the current ``sys.modules`` entry is used instead.
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Protocol
+
+logger = logging.getLogger(__name__)
 
 
 class NotSupported(RuntimeError):
@@ -203,13 +206,12 @@ class FfmpegEngine:
             else None
         )
         measured: dict = {}
-        if primary:
-            media = next(
-                (str(Path(str(entry.get("path")))) for entry in render_assets.values()
-                 if isinstance(entry, dict) and entry.get("path")),
-                None,
-            )
-            measured = compose.measure_loudness_pass(primary, media) if media else {}
+        if primary and "-filter_complex" in primary:
+            try:
+                measured = self._measure_mix(primary, render_globals, output_path.parent)
+            except Exception:
+                logger.exception("mix loudness measurement failed for %s", output_path)
+                measured = {}
         if measured:
             primary = compose.substitute_loudnorm(
                 primary, measured,
@@ -229,6 +231,41 @@ class FfmpegEngine:
             "nvdec": nvdec,
             "measured": measured,
         }
+
+    def _measure_mix(self, primary, render_globals, directory: Path) -> dict:
+        """Render the same -filter_complex to an audio-only WAV and measure it.
+
+        Returns the loudnorm measurement of the mixed programme, or {} when
+        the graph has no [audioout] or the mix render/measurement fails.
+        """
+        fc_index = primary.index("-filter_complex")
+        prefix = list(primary[:fc_index + 2])
+        if not any("[audioout]" in str(token) for token in prefix):
+            return {}
+        mix_path = Path(directory) / (".mix-measure-" + Path(primary[-1]).stem + ".wav")
+        mix_argv = [
+            "ffmpeg", "-y",
+            *prefix[1:],
+            "-vn", "-map", "[audioout]", "-c:a", "pcm_s16le",
+            "-ar", "48000", "-f", "wav", str(mix_path),
+        ]
+        mix_argv = self._insert_hwaccel(mix_argv) if self._nvdec_enabled() else mix_argv
+        run_ffmpeg = render_globals.get("run_ffmpeg")
+        if run_ffmpeg is None:
+            from engine import render as render_module
+            run_ffmpeg = render_module.run_ffmpeg
+        run_ffmpeg(mix_argv, lambda *_args: None, lambda: None)
+        if not mix_path.is_file() or mix_path.stat().st_size == 0:
+            return {}
+        mix_compose = render_globals.get("compose")
+        if mix_compose is None:
+            from engine import compose as mix_compose
+        measured = mix_compose.measure_loudness_pass(primary, mix_path)
+        try:
+            mix_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return measured if isinstance(measured, dict) else {}
 
     def run(self, plan: dict, progress, cancel) -> dict:
         return self._render_globals_or_import()["run_ffmpeg"](plan["command"], progress, cancel)

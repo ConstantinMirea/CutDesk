@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from presets.platforms import Preset
 
+from audio.loudness import gain_to_target_filter, measure_export_loudness
 from engine import config
 from engine.base import get_engine
 from engine import compose
@@ -246,6 +247,7 @@ def render(project: dict, preset: Preset) -> str:
             engine, project, preset, render_assets, output_path,
             requested_codec, fallback_codec, duration,
         )
+        _saved_target, _saved_peak = compose._loudness_targets_from_project(project)
         plan["command"] = _drop_encoder_specific_tuning(plan["command"], requested_codec)
         if plan.get("fallback_command") is not None:
             plan["fallback_command"] = _drop_encoder_specific_tuning(
@@ -272,6 +274,9 @@ def render(project: dict, preset: Preset) -> str:
                 while chunk := render_output.read(1024 * 1024):
                     digest.update(chunk)
                     size_bytes += len(chunk)
+            if preset.audio:
+                measured = _correct_export_loudness(
+                    output_path, measured, _saved_target, _saved_peak, progress)
         except BaseException:
             output_path.unlink(missing_ok=True)
             raise
@@ -378,6 +383,52 @@ def _input_files(render_assets: dict) -> list[Path]:
         elif isinstance(entry, (str, Path)):
             paths.append(Path(str(entry)))
     return paths
+
+
+def _correct_export_loudness(output_path: Path, measured: dict, target: float,
+                             true_peak_dbtp: float, progress) -> dict:
+    """Post-encode ebur128 check; re-mux with a capped gain when off target.
+
+    At most 2 correction passes; silent exports are left untouched. The
+    manifest loudness dict keeps the pre-encode measurement and records the
+    final output values, target and silence flag.
+    """
+    try:
+        report = measure_export_loudness(output_path)
+    except Exception:
+        report = {"integrated_lufs": None, "true_peak_dbtp": None, "silent": True}
+    for _pass in range(2):
+        if report.get("silent") or report.get("integrated_lufs") is None:
+            break
+        if abs(report["integrated_lufs"] - target) <= 0.5:
+            break
+        _gain = target - report["integrated_lufs"]
+        corrected = Path(str(output_path) + ".loudness.wav")
+        try:
+            run_ffmpeg([
+                "ffmpeg", "-y", "-i", str(output_path), "-vn", "-af",
+                gain_to_target_filter(_gain, true_peak_dbtp),
+                "-c:a", "pcm_s16le", "-f", "wav", str(corrected),
+            ], progress, jobs.checkpoint)
+            run_ffmpeg([
+                "ffmpeg", "-y", "-i", str(output_path), "-i", str(corrected),
+                "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+                "-c:a", "aac", "-ar", "48000", str(output_path),
+            ], progress, jobs.checkpoint)
+        except BaseException:
+            corrected.unlink(missing_ok=True)
+            raise
+        corrected.unlink(missing_ok=True)
+        try:
+            report = measure_export_loudness(output_path)
+        except Exception:
+            break
+    loudness = dict(measured or {})
+    loudness["output_integrated_lufs"] = report.get("integrated_lufs")
+    loudness["output_true_peak_dbtp"] = report.get("true_peak_dbtp")
+    loudness["target_integrated_lufs"] = target
+    loudness["silent"] = bool(report.get("silent"))
+    return loudness
 
 
 def _write_render_manifest(project: dict, preset: Preset, output_path: Path, argv: list[str],

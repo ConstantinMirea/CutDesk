@@ -1,6 +1,7 @@
 """FFmpeg loudness normalisation helpers."""
 
 import json
+import math
 import re
 import subprocess
 from pathlib import Path
@@ -108,3 +109,66 @@ def write_loudness_report(report: dict, out_path, output_measured: dict = None) 
     if output_measured is not None:
         payload["output"] = dict(output_measured)
     Path(out_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def gain_to_target_filter(gain_db: float, true_peak_dbtp: float = -1.0) -> str:
+    """Return a volume+alimiter filter applying *gain_db* with a true-peak cap.
+
+    The limiter ceiling sits 0.1 dB below the saved true-peak target so AAC
+    overshoot cannot push the re-encoded export over the target.
+    """
+    limit = 10 ** ((float(true_peak_dbtp) - 0.1) / 20.0)
+    return f"volume={float(gain_db):g}dB,alimiter=limit={limit:g}:level=false"
+
+
+def _silent_export_loudness() -> dict:
+    return {"integrated_lufs": None, "true_peak_dbtp": None, "silent": True}
+
+
+def measure_export_loudness(media_path, runner=None) -> dict:
+    """Measure an exported file with ebur128 and report integrated loudness.
+
+    Returns ``{"integrated_lufs", "true_peak_dbtp", "silent"}``; the last
+    Summary block wins. A silent mix (-inf integrated) or any measurement
+    failure reports both values as None with ``silent`` True.
+    """
+    if runner is None:
+        runner = subprocess.run
+    try:
+        result = runner(
+            [
+                "ffmpeg", "-hide_banner", "-nostats", "-i", str(media_path),
+                "-af", "ebur128=peak=true", "-f", "null", "-",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except Exception:
+        return _silent_export_loudness()
+    output = getattr(result, "stderr", "") or getattr(result, "stdout", "") or ""
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    summary = output.rpartition("Summary:")[2] if "Summary:" in output else ""
+    integrated_match = re.search(r"I:\s*(-?[\d.]+|-inf|inf)\s*LUFS", summary)
+    if integrated_match is None:
+        return _silent_export_loudness()
+    try:
+        integrated = float(integrated_match.group(1))
+    except (TypeError, ValueError):
+        return _silent_export_loudness()
+    if not math.isfinite(integrated):
+        return _silent_export_loudness()
+    peak_match = re.search(r"Peak:\s*(-?[\d.]+|-inf|inf)\s*dBFS", summary)
+    true_peak = None
+    if peak_match is not None:
+        try:
+            peak_value = float(peak_match.group(1))
+        except (TypeError, ValueError):
+            peak_value = None
+        true_peak = peak_value if peak_value is not None and math.isfinite(peak_value) else None
+    return {
+        "integrated_lufs": integrated,
+        "true_peak_dbtp": true_peak,
+        "silent": False,
+    }
