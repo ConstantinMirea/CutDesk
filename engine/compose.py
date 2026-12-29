@@ -704,6 +704,66 @@ def _stage_text(ctx: dict[str, Any]) -> None:
         ctx["progress_filters"] = progress_filters
 
 
+def _stage_png_overlays(ctx: dict[str, Any]) -> None:
+    """C550: ride ``project["overlays"]`` still images as timed -i inputs.
+
+    Only still images with alpha (.png / .webp) are composited by this stage;
+    other entries are ignored. Each accepted overlay resolves through
+    ``_clip_path`` - the same render asset mapping clips use - so a missing
+    or unresolvable asset raises a ValueError naming the overlay_id and the
+    asset_ref. Inputs are appended in list order (later entries composite
+    on top) and recorded in ``ctx["png_overlays"]`` for the filtergraph.
+    """
+    project: dict = ctx["project"]
+    assets: dict = ctx["assets"]
+    argv: list[str] = ctx["argv"]
+    # Bound every looped still to the latest overlay end (eof_action=repeat
+    # holds the last frame past the bound). An unbounded -loop input makes
+    # ffmpeg never reach EOF and the render hangs.
+    duration = 1.0
+    for _overlay in project.get("overlays") or []:
+        if isinstance(_overlay, dict):
+            try:
+                duration = max(duration, float(_overlay.get("out") or 0))
+            except (TypeError, ValueError):
+                pass
+    ctx["png_overlays"] = []
+    for overlay in project.get("overlays") or []:
+        if not isinstance(overlay, dict):
+            continue
+        overlay_id = overlay.get("overlay_id", "?")
+        asset_ref = str(overlay.get("asset_ref") or "")
+        try:
+            path = _clip_path(overlay, assets, project)
+        except ValueError:
+            # A clearly non-image reference (video/audio extension) is
+            # ignored by this stage; anything else is a missing asset.
+            if Path(asset_ref).suffix.lower() not in (".png", ".webp") and Path(asset_ref).suffix:
+                continue
+            raise ValueError(
+                f"overlay '{overlay_id}' references asset_ref '{asset_ref}' which is "
+                "not registered in the assets mapping; import the asset first"
+            ) from None
+        if path.suffix.lower() not in (".png", ".webp"):
+            continue
+        if not path.is_file():
+            raise ValueError(
+                f"overlay '{overlay_id}' references asset_ref '{asset_ref}' whose "
+                f"file '{path}' is missing; import the asset first"
+            )
+        argv.extend(["-loop", "1", "-framerate", f"{ctx['preset'].fps:g}",
+                      "-t", f"{duration:.6f}", "-protocol_whitelist", "file", "-i", str(path)])
+        transform = overlay.get("transform") if isinstance(overlay.get("transform"), dict) else {}
+        ctx["png_overlays"].append({
+            "index": argv.count("-i") - 1,
+            "overlay_id": overlay_id,
+            "asset_ref": asset_ref,
+            "in": overlay.get("in", 0),
+            "out": overlay.get("out", 0),
+            "transform": transform,
+        })
+
+
 def _stage_loudnorm(ctx: dict[str, Any]) -> None:
     """The two-pass loudnorm filter is assembled in build_render_plan after
     pass 1 measures the mixed audio (ctx['measured'] carries the measurement)."""
@@ -1304,6 +1364,23 @@ def _assemble_filtergraph(ctx: dict[str, Any]) -> str:
     if ctx.get("progress_filters"):
         graph.append(f"[{chain_in}]{','.join(ctx['progress_filters'])}[_progress]")
         chain_in = "_progress"
+    for position, overlay in enumerate(ctx.get("png_overlays") or []):
+        transform = overlay.get("transform") if isinstance(overlay.get("transform"), dict) else {}
+        start = float(overlay.get("in", 0) or 0)
+        end = float(overlay.get("out", 0) or 0)
+        enable = f"enable='between(t,{start:g},{end:g})'"
+        prefix = ""
+        if transform.get("width") is not None:
+            prefix = f"[{overlay['index']}:v]scale={transform['width']}:-1[ov{position}],"
+        elif transform.get("scale") is not None:
+            prefix = f"[{overlay['index']}:v]scale=iw*{transform['scale']}:ih*{transform['scale']}[ov{position}],"
+        x = transform.get("x", 0)
+        y = transform.get("y", 0)
+        overlay_label = f"[ov{position}]" if prefix else f"[{overlay['index']}:v]"
+        graph.append(
+            prefix + f"[{chain_in}]{overlay_label}overlay=x={x}:y={y}:{enable}:eof_action=repeat[_ov{position}]"
+        )
+        chain_in = f"_ov{position}"
     # A logo with transparency leaves the picture as RGB here; h264_amf then makes a blue video of it.
     graph.append(f"[{chain_in}]format=yuv420p[_videoout]")
 
@@ -1586,6 +1663,7 @@ def build_render_plan(project: dict, preset: Preset, assets: Any, config: dict |
         "video_codec": None,
         "output_path": None,
         "audio_labels": [],
+        "png_overlays": [],
     }
     for stage in STAGES:
         stage["apply"](ctx)
@@ -1671,6 +1749,7 @@ register_stage({"name": "transitions", "apply": _stage_transitions})
 register_stage({"name": "logo", "apply": _stage_logo})
 register_stage({"name": "captions", "apply": _stage_captions})
 register_stage({"name": "text", "apply": _stage_text})
+register_stage({"name": "png_overlays", "apply": _stage_png_overlays})
 register_stage({"name": "loudnorm", "apply": _stage_loudnorm})
 register_stage({"name": "reframe", "apply": _stage_reframe})
 register_stage({"name": "cleanup", "apply": _stage_cleanup})
