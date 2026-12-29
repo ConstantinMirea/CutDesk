@@ -1,6 +1,7 @@
 """FFmpeg loudness normalisation helpers."""
 
 import json
+import math
 import re
 import subprocess
 from pathlib import Path
@@ -88,6 +89,64 @@ def measure_loudness(media_path, runner=None) -> dict:
         if key in report:
             report[key] = float(report[key])
     return report
+
+
+def _parse_ebur_value(raw: str):
+    """Parse a dB value like ``-14.0 LUFS`` / ``-1.2 dBTP``; -inf -> None."""
+    text = raw.strip()
+    if text.lower().startswith("-inf"):
+        return None
+    match = re.match(r"(-?[0-9]*\.?[0-9]+)", text)
+    if not match:
+        return None
+    try:
+        value = float(match.group(1))
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def measure_export_loudness(media_path, runner=None) -> dict:
+    """Measure an exported file with ebur128.
+
+    Returns ``{"integrated_lufs": float | None, "true_peak_dbtp": float | None,
+    "silent": bool}`` from the final ebur128 summary. Silent when the summary
+    reports ``-inf`` (or no finite integrated value) for the integrated loudness.
+    """
+    if runner is None:
+        runner = subprocess.run
+    try:
+        result = runner(
+            ["ffmpeg", "-hide_banner", "-nostats", "-i", str(media_path),
+             "-af", "ebur128=peak=true", "-f", "null", "-"],
+            capture_output=True, text=True, check=False,
+        )
+    except Exception:
+        return {"integrated_lufs": None, "true_peak_dbtp": None, "silent": True}
+    output = getattr(result, "stderr", "") or getattr(result, "stdout", "")
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    integrated = None
+    true_peak = None
+    for match in re.finditer(r"Integrated loudness:\s*([^\n]+)", output):
+        integrated = _parse_ebur_value(match.group(1))
+    for match in re.finditer(r"True peak:\s*([^\n]+)", output):
+        true_peak = _parse_ebur_value(match.group(1))
+    if integrated is None or not math.isfinite(integrated):
+        return {"integrated_lufs": None, "true_peak_dbtp": None, "silent": True}
+    if true_peak is not None and not math.isfinite(true_peak):
+        true_peak = None
+    return {"integrated_lufs": integrated, "true_peak_dbtp": true_peak, "silent": False}
+
+
+def gain_to_target_filter(gain_db: float, true_peak_dbtp: float) -> str:
+    """Return an ffmpeg -af value: gain then a true-peak limiter.
+
+    The limiter is capped 0.1 dB below the saved true-peak target so a
+    correction pass never pushes the peak above it.
+    """
+    limit = 10 ** ((float(true_peak_dbtp) - 0.1) / 20)
+    return f"volume={_number(float(gain_db))}dB,alimiter=limit={limit:g}:level=false"
 
 
 def make_loudness_report(input_measured: dict, output_measured: dict, preset: str = None) -> dict:
