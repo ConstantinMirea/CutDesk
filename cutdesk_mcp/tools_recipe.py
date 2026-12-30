@@ -30,6 +30,8 @@ def _build_recipe_from_manifest(args: Job) -> Job:
         template=str(template) if template else None,
         music_path=str(music_path) if music_path else None,
         project_name=str(project_name) if project_name else None,
+        body_clips=args.get("body_clips"),
+        slots=args.get("slots") if isinstance(args.get("slots"), dict) else None,
     )
     if render:
         from engine import render as engine_render
@@ -52,14 +54,16 @@ def register(registry) -> None:
     """Register the recipe tools on *registry*."""
     registry.add(
         "build_recipe_from_manifest",
-        "Build a 9:16 template reel project from a MediaBot clips_only manifest.json.",
+        "Build a 9:16 template reel from a MediaBot clips_only manifest (schema mediabot.recipe.clips_only.v1, output_mode clips_only). Manifest fields: schema, output_mode, assets (path/kind), shots (frame index into assets with t0/t1), captions (t/l1/l2) and optional music (music path, music asset entry, or assets entry of kind music/audio). The three manifest clips are mapped in source order to slots.body_clips automatically -- no manual body_clips is needed. Template tips-series-9x16 receives the ordered clips as slots.body_clips and accepts music by explicit music_path or the manifest music asset; music is optional and is not required when neither supplies it.",
         _schema(
             {
-                "manifest_path": {"type": "string", "description": "Path to a mediabot.recipe.clips_only.v1 manifest.json."},
-                "template": {"type": "string", "description": "Template name; defaults to '<recipe>-9x16' from the manifest."},
-                "music_path": {"type": "string", "description": "Music file; defaults to the template's default bed, if any."},
+                "manifest_path": {"type": "string", "description": "Path to a mediabot.recipe.clips_only.v1 manifest.json (output_mode clips_only, with schema, assets, shots, captions and optional music)."},
+                "template": {"type": "string", "description": "Template name; defaults to '<recipe>-9x16' from the manifest (e.g. tips-series-9x16 receives the ordered manifest clips as slots.body_clips)."},
+                "music_path": {"type": "string", "description": "Optional explicit music file; takes precedence over the manifest music asset. Music is not required when absent."},
+                "body_clips": {"type": "array", "description": "Optional explicit slots.body_clips; when omitted, the manifest shots are mapped in order."},
+                "slots": {"type": "object", "description": "Optional extra template slots; caller-supplied body_clips/music win over generated values."},
                 "project_name": {"type": "string", "description": "Project name; defaults to the manifest name."},
-                "render": {"type": "boolean", "default": False, "description": "Queue a render job after building the project."},
+                "render": {"type": "boolean", "default": False, "description": "Queue a render job after building the project, using the reels preset."},
             },
             ["manifest_path"],
         ),
