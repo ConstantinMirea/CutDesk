@@ -453,8 +453,54 @@ def _stage_inputs(ctx: dict[str, Any]) -> None:
     )
     ctx["audio_labels"] = []
     argv.extend(["-async", "1"])
-    if ctx.get("logo_path") is None and not project.get("_no_logo"):
+    if ctx.get("logo_path") is None and _logo_enabled(project):
         ctx["logo_path"] = _resolve_logo_path(project)
+
+
+
+def _logo_enabled(project: dict) -> bool:
+    """True only when the project explicitly enables the corner logo.
+
+    Default is OFF for reels: no render_settings logo / overlay / logo_path
+    entry means no logo, and a logo dict without an explicit enabled: True
+    (or a supplied path) is also off. Legacy projects that explicitly
+    supply a logo path keep working.
+    """
+    render_settings = project.get("render_settings") or {}
+    if project.get("_no_logo"):
+        return False
+    saw_dict = False
+    for key in ("logo", "overlay"):
+        entry = render_settings.get(key)
+        if isinstance(entry, dict):
+            saw_dict = True
+            if entry.get("enabled") is True or entry.get("path"):
+                return True
+            if entry.get("enabled") is False:
+                return False
+        elif isinstance(entry, str) and entry:
+            return True
+    if saw_dict:
+        # A logo dict present but neither enabled nor carrying a path is off.
+        return False
+    return isinstance(render_settings.get("logo_path"), str) and bool(render_settings.get("logo_path"))
+
+
+def _project_text_rects(ctx: dict[str, Any]) -> list[dict]:
+    """Text-overlay rectangles for the current preset, for logo clearance."""
+    from visual.overlay import text_rectangles_from_items
+
+    project = ctx["project"]
+    preset = ctx["preset"]
+    items = (project.get("render_settings") or {}).get("text") or []
+    rects = text_rectangles_from_items(items, preset.width, preset.height)
+    # Dry-run hook headlines: a hook in the project metadata occupies the
+    # top band even before _stage_text has generated its ASS script.
+    hook = project.get("hook") or (project.get("metadata") or {}).get("hook")
+    if isinstance(hook, str) and hook:
+        rects.append({"x": 28, "y": round(preset.height * 0.125),
+                      "width": preset.width - 56, "height": max(32, round(preset.height * 0.12))})
+    return rects
 
 
 def _stage_logo(ctx: dict[str, Any]) -> None:
@@ -485,7 +531,7 @@ def _stage_logo(ctx: dict[str, Any]) -> None:
         position = str(render_settings.get("logo_position", "top-right"))
         opacity = float(render_settings.get("logo_opacity", 1.0))
         safe_zone = True
-    geometry = overlay_geometry(preset.width, preset.height, position)
+    geometry = overlay_geometry(preset.width, preset.height, position, text_rects=_project_text_rects(ctx), safe_zone=bool(safe_zone))
     if safe_zone is False:
         # safe_zone off: the logo rides the frame corner, no safe margins.
         geometry = dict(geometry, x=0, y=0)
@@ -1619,28 +1665,35 @@ def _manifest_primary_logo(manifest: dict | None) -> str | None:
 def _resolve_logo_path(project: dict) -> str | None:
     """A1823: resolve the brand logo from the render_settings logo dict.
 
-    ``render_settings["logo"]`` is read as a dict: its explicit ``path`` field
-    wins; otherwise the brand manifest ``logos.primary`` / watermark block is
-    used. A dict is never stringified into an -i path; when there is no path
-    and no manifest the logo overlay is omitted without crashing.
+    ``render_settings["logo"]`` is read as a dict: an explicit ``enabled``
+    (or a legacy supplied ``path``) opts in; otherwise the corner logo is
+    off by default for reels and this returns None. When enabled, the
+    canonical brand manifest ``logos.primary`` (or ``logos.watermark``) is
+    used - never a stored old-shield project path or a placeholder. A dict
+    is never stringified into an -i path.
     """
     render_settings = project.get("render_settings") or {}
-    logo = render_settings.get("logo")
-    if isinstance(logo, dict):
-        path = logo.get("path")
-        if path:
-            return str(path)
-    elif isinstance(logo, str) and logo:
-        # A plain string logo path is still honoured (legacy saves).
-        return logo
-    # Legacy spellings: the overlay tool may have saved the logo entry under
-    # the validated "overlay" key, and older projects carry "logo_path".
-    overlay_entry = render_settings.get("overlay")
-    if isinstance(overlay_entry, dict) and overlay_entry.get("path"):
-        return str(overlay_entry["path"])
-    legacy_path = render_settings.get("logo_path")
-    if isinstance(legacy_path, str) and legacy_path:
-        return legacy_path
+    if not _logo_enabled(project):
+        return None
+    explicit_enable = any(
+        isinstance(render_settings.get(key), dict) and render_settings[key].get("enabled") is True
+        for key in ("logo", "overlay")
+    )
+    if not explicit_enable:
+        # Legacy settings that explicitly supply a logo path: preserve the
+        # stored path exactly as saved (no manifest indirection).
+        for key in ("logo", "overlay"):
+            entry = render_settings.get(key)
+            if isinstance(entry, dict) and entry.get("path"):
+                return str(entry["path"])
+            if isinstance(entry, str) and entry:
+                return entry
+        if isinstance(render_settings.get("logo_path"), str) and render_settings.get("logo_path"):
+            return render_settings["logo_path"]
+        return None
+    # Explicit enable: the canonical brand manifest logos.primary (or
+    # watermark) supplies the logo; a stored project path (stale shield
+    # logo, MCP-saved path, etc.) is never reused.
     if isinstance(render_settings.get("waveform"), dict):
         return None  # a video with a waveform gets a logo only when overlay_logo asked for one
     manifest = project.get("_manifest")
@@ -1654,6 +1707,14 @@ def _resolve_logo_path(project: dict) -> str | None:
     primary = _manifest_primary_logo(manifest)
     if primary:
         return primary
+    logos = manifest.get("logos") if isinstance(manifest, dict) else None
+    if isinstance(logos, dict) and logos.get("watermark"):
+        try:
+            from visual.overlay import resolve_logo_path as _resolve_canonical
+
+            return _resolve_canonical(manifest, "logos.watermark")
+        except Exception:
+            pass
     block = _manifest_watermark_block(manifest)
     if block.get("path"):
         return str(block["path"])

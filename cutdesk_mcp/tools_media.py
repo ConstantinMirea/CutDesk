@@ -57,11 +57,10 @@ def _overlay_logo(args: Job) -> Job:
                                "logo would be overlaid at '{}'".format(position))
     timeline = _get_timeline(project_id)
     manifest = overlay_module.load_brand_manifest()
-    # A1782: the logo resolves through the wired brand manifest (the manifest
-    # path itself comes from the [brand] / brand_manifest entry in the
-    # gitignored config.local.toml). Only logos.primary is honoured - a
-    # logos.main-only kit is a fix-it error and there is NO silent fallback to
-    # the repository placeholder logo.
+    # C558: explicit opt-in only. The current canonical brand kit
+    # (\\CMSTORAGE\HotData\CodingAgents\brand-kits\pc-flipper\brand.json)
+    # supplies logos.primary (or logos.watermark); a stored project logo
+    # path is never consulted here.
     if not isinstance(manifest, dict):
         raise ValueError(
             "overlay_logo: no brand manifest is configured; set brand_manifest = \"brand.json\" "
@@ -69,18 +68,25 @@ def _overlay_logo(args: Job) -> Job:
             "manifest that holds logos.primary"
         )
     logos = manifest.get("logos") or {}
-    if not isinstance(logos, dict) or not logos.get("primary"):
+    if not isinstance(logos, dict) or not (logos.get("primary") or logos.get("watermark")):
         raise ValueError(
             "overlay_logo: brand manifest has no logos.primary entry; add logos.primary to "
             "the manifest referenced by config.local.toml (a logos.main-only kit is not accepted)"
         )
-    logo_path = overlay_module.resolve_logo_path(manifest, "logos.primary")
+    logo_key = "logos.primary" if logos.get("primary") else "logos.watermark"
+    logo_path = overlay_module.resolve_logo_path(manifest, logo_key)
     from project import store as _store
 
-    width, height = _project_dimensions(_store.open_project(project_id))
+    project = _store.open_project(project_id)
+    width, height = _project_dimensions(project)
+    text_items = (project.get("render_settings") or {}).get("text") or []
+    if project.get("hook") or (project.get("metadata") or {}).get("hook"):
+        text_items = [*text_items, {"kind": "hook_headline"}]
+    text_rects = overlay_module.text_rectangles_from_items(text_items, width, height)
     fragment = overlay_module.build_overlay_filter(width, height, logo_path,
-                                                  position=position, opacity=opacity)
-    _save_render_settings(project_id, "logo", {"position": position, "opacity": opacity, "safe_zone": safe_zone, "path": str(logo_path)})
+                                                   position=position, opacity=opacity,
+                                                   text_rects=text_rects, safe_zone=safe_zone)
+    _save_render_settings(project_id, "logo", {"enabled": True, "position": position, "opacity": opacity, "safe_zone": safe_zone, "path": str(logo_path)})
     settings = _saved_render_settings(project_id)
     return {"result": {"project_id": project_id, "render_settings": settings,
                        "filter": fragment},
