@@ -720,7 +720,7 @@ def _stage_captions(ctx: dict[str, Any]) -> None:
 
 
 def _stage_text(ctx: dict[str, Any]) -> None:
-    """A1943: generate overlays.ass from lower_third / animated_text items and
+    """A1943: generate overlays.ass from lower_third / animated_text / timed_text items and
     collect progress_bar drawbox fragments for the filtergraph."""
     project: dict = ctx["project"]
     settings = (project.get("render_settings") or {}).get("text") or []
@@ -733,7 +733,7 @@ def _stage_text(ctx: dict[str, Any]) -> None:
         if not isinstance(item, dict):
             continue
         kind = item.get("kind")
-        if kind in ("lower_third", "animated_text"):
+        if kind in ("lower_third", "animated_text", "timed_text"):
             ass_items.append(item)
         elif kind == "progress_bar":
             progress_filters.append(text_mod.progress_bar(

@@ -7,7 +7,7 @@ from typing import Any
 
 from captions.burn import PUBLIC_PLACEHOLDER_STYLE, _ass_color, _ass_timestamp, load_caption_style
 
-__all__ = ["escape_ass_text", "lower_third", "animated_text", "progress_bar", "build_ass_script"]
+__all__ = ["escape_ass_text", "lower_third", "animated_text", "progress_bar", "build_ass_script", "timed_text"]
 
 
 def escape_ass_text(text) -> str:
@@ -130,6 +130,32 @@ def progress_bar(color, height, position="bottom", duration=10.0, frame_width=10
     return "drawbox=x=0:y={}:w=iw*t/{:g}:h={}:color={}:t=fill".format(y, duration, height, color)
 
 
+def timed_text(text, start, end, x=0, y=0, width=1080, height=1920, style=None):
+    """A complete ASS script with a single TimedText dialogue over [start, end].
+
+    The dialogue is positioned with a \\pos override so the x/y geometry
+    from the overlay transform is honoured, and the text is escaped with
+    escape_ass_text so braces and backslashes never become ASS tags.
+    """
+    try:
+        start_value = float(start)
+        end_value = float(end)
+    except (TypeError, ValueError):
+        raise ValueError("timed_text requires numeric 'start' and 'end' seconds") from None
+    if not (start_value >= 0 and start_value < end_value):
+        raise ValueError("timed_text requires 0 <= start < end")
+    font_name, fill, outline_color, outline_width, back_colour, margin_v = _style_parts(style, width, height)
+    base_fontsize = max(32, width // 24)
+    fontsize = _shrink_fontsize(base_fontsize, len(str(text)), width)
+    lines = _script_header("CutDesk text", width, height, _style_line(
+        "TimedText", font_name, fontsize, fill, outline_color, outline_width,
+        back_colour, margin_v, 7))
+    dialogue = "{\\pos({}, {})}" .format(int(x), int(y)) + escape_ass_text(text)
+    lines.append("Dialogue: 0,{},{},TimedText,,0,0,0,,{}".format(
+        _ass_timestamp(start_value), _ass_timestamp(end_value), dialogue))
+    return "\n".join(lines) + "\n"
+
+
 def build_ass_script(overlays, style=None, width=1080, height=1920):
     """One complete ASS script with a LowerThird style and one Dialogue per overlay."""
     font_name, fill, outline_color, outline_width, back_colour, margin_v = _style_parts(style, width, height)
@@ -156,4 +182,18 @@ def build_ass_script(overlays, style=None, width=1080, height=1920):
         elif kind == "animated_text":
             dialogue = _animated_dialogue_text(item.get("text", ""), item.get("preset", "pop"), height)
             lines.append("Dialogue: 0,0:00:00.00,0:00:02.00,LowerThird,,0,0,0,,{}".format(dialogue))
+        elif kind == "timed_text":
+            transform = item.get("transform") if isinstance(item.get("transform"), dict) else {}
+            x = transform.get("x", 0)
+            y = transform.get("y", 0)
+            try:
+                x_value = int(x)
+                y_value = int(y)
+            except (TypeError, ValueError):
+                x_value, y_value = 0, 0
+            dialogue = "{\\pos({}, {})}".format(x_value, y_value) + escape_ass_text(item.get("text", ""))
+            in_time = item.get("in", item.get("start", 0))
+            out_time = item.get("out", item.get("end", 0))
+            lines.append("Dialogue: 0,{},{},LowerThird,,0,0,0,,{}".format(
+                _ass_timestamp(in_time), _ass_timestamp(out_time), dialogue))
     return "\n".join(lines) + "\n"
