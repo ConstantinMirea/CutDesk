@@ -68,11 +68,21 @@ def add_overlay(project: dict, overlay: dict) -> dict:
 
 
 def migrate_project(project: dict) -> dict:
-    """Migrate a legacy project dict to the current schema in place."""
+    """Migrate a legacy project dict to the current schema in place.
+
+    Overlay ``asset_ref`` values are imported asset ids: they are preserved
+    unchanged (never replaced with file paths) and recorded in ``asset_refs``
+    so save/reopen round-trips keep the registry lookup working.
+    """
     if "schema_version" not in project:
         project["schema_version"] = PROJECT_SCHEMA_VERSION
     if "render_settings" not in project:
         project["render_settings"] = {}
+    if "asset_refs" not in project or not isinstance(project["asset_refs"], list):
+        project["asset_refs"] = []
+    for overlay in project.get("overlays") or []:
+        if isinstance(overlay, dict) and overlay.get("asset_ref"):
+            _record_asset_ref(project, overlay["asset_ref"])
     return project
 
 

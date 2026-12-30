@@ -353,6 +353,18 @@ def _clip_refs(project: dict) -> list[tuple[str, str]]:
     return refs
 
 
+def _overlay_refs(project: dict) -> list[tuple[str, str]]:
+    """(overlay_id, asset_ref) for every overlay, in project order."""
+    refs: list[tuple[str, str]] = []
+    for overlay in project.get("overlays", []) or []:
+        if not isinstance(overlay, dict):
+            continue
+        ref = str(overlay.get("asset_ref") or overlay.get("asset_id") or "")
+        if ref:
+            refs.append((str(overlay.get("overlay_id", "?")), ref))
+    return refs
+
+
 def _registry_work_dir(project: dict):
     """The work dir whose asset registry backs *project* (None -> config)."""
     return project.get("work_dir") or None
@@ -369,15 +381,16 @@ def _resolve_render_assets(project: dict) -> dict:
     """Return the {asset_id: entry} mapping used for every render lookup.
 
     Explicit ``project["assets"]`` entries are kept as given (and first, so
-    their order is unchanged); every clip asset_ref they do not cover is
-    filled in from the asset registry. Only assets referenced by clips are
-    taken from the registry, so unrelated registered files are never
-    re-hashed by compose's asset verification. Registry entries get a
-    top-level ``sha256`` (the registry keeps it under ``probe``) so the
-    manifest's input_assets records it.
+    their order is unchanged); every clip or overlay asset_ref they do not
+    cover is filled in from the asset registry. Only assets referenced by
+    clips or overlays are taken from the registry, so unrelated registered
+    files are never re-hashed by compose's asset verification. Registry
+    entries get a top-level ``sha256`` (the registry keeps it under ``probe``)
+    so the manifest's input_assets records it.
     """
     resolved = compose._resolve_assets(project.get("assets") or {})
-    missing = [ref for _, ref in _clip_refs(project) if ref not in resolved]
+    missing = [ref for _, ref in _clip_refs(project) + _overlay_refs(project)
+               if ref not in resolved]
     if not missing:
         return resolved
     registry = _load_asset_registry(project) or {}
@@ -405,6 +418,15 @@ def _require_registered_refs(project: dict, render_assets: dict) -> None:
             index_file = asset_registry.registry_path(_registry_work_dir(project))
             raise ValueError(
                 f"clip '{clip_id}' references asset_ref '{ref}' which is not registered "
+                f"in the assets mapping (asset registry {index_file}); import the asset first"
+            )
+    for overlay_id, ref in _overlay_refs(project):
+        if _is_hex64(ref) and ref not in render_assets:
+            from project import assets as asset_registry
+
+            index_file = asset_registry.registry_path(_registry_work_dir(project))
+            raise ValueError(
+                f"overlay '{overlay_id}' references asset_ref '{ref}' which is not registered "
                 f"in the assets mapping (asset registry {index_file}); import the asset first"
             )
 

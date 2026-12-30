@@ -3,6 +3,7 @@
 import binascii
 import hashlib
 import importlib
+import json
 import struct
 import zlib
 import shutil
@@ -63,6 +64,9 @@ _PRE_IMPORT_MODULES = dict(sys.modules)
 compose = _real_module("engine.compose")
 _presets_platforms = _real_module("presets.platforms")
 get_preset = _presets_platforms.get_preset
+render_mod = _real_module("engine.render")
+assets_mod = _real_module("project.assets")
+model_mod = _real_module("project.model")
 sys.modules.clear()
 sys.modules.update(_PRE_IMPORT_MODULES)
 
@@ -234,6 +238,69 @@ def test_missing_overlay_asset_names_overlay_id_and_asset_ref(tmp_path):
         _plan(project, assets)
     assert "ov-missing" in str(excinfo.value)
     assert "missing-overlay-asset.png" in str(excinfo.value)
+
+
+def test_imported_overlay_resolves_through_registry_after_reopen(tmp_path):
+    clip = _make_dark_clip(tmp_path)
+    png = _make_png(tmp_path, "imported-red.png", "0xff0000", 255)
+    imported = assets_mod.register_asset(png, work_dir=tmp_path)
+    asset_id = imported["asset_id"]
+    assert asset_id == _sha256(png)
+    assets_mod.register_asset(clip, work_dir=tmp_path)
+    # Registering the PNG must have written the real registry index.
+    registry = json.loads((tmp_path / "assets" / "index.json").read_text(encoding="utf-8"))
+    assert assets_mod.resolve_asset_path(asset_id, tmp_path) == str(png)
+    assert asset_id in registry
+    project = model_mod.new_project("imported-overlay", "reels")
+    project["work_dir"] = str(tmp_path)
+    model_mod.add_track(project, "v0", "video")
+    model_mod.add_clip(project, "v0", {
+        "clip_id": "c1", "asset_ref": _sha256(clip),
+        "src_in": 0.0, "src_out": 3.0, "tl_in": 0.0, "tl_out": 3.0})
+    model_mod.add_overlay(project, {
+        "overlay_id": "ov1-hook", "asset_ref": asset_id,
+        "in": 1.0, "out": 2.0,
+        "transform": {"x": 100, "y": 200, "width": 300}})
+    assert asset_id in project["asset_refs"]
+    # Save and reopen: canonical JSON round-trip, then migrate, as store does.
+    reopened = json.loads(model_mod.canonical_json(project))
+    model_mod.migrate_project(reopened)
+    assert reopened["overlays"][0]["asset_ref"] == asset_id
+    assert asset_id in reopened["asset_refs"]
+    # Render with the registered mapping (no explicit project assets).
+    render_assets = render_mod._resolve_render_assets(reopened)
+    assert asset_id in render_assets and str(Path(render_assets[asset_id]["path"])) == str(png)
+    argv = _plan(reopened, render_assets)
+    graph = _graph_of(argv)
+    assert "overlay=x=100:y=200:enable='between(t,1,2)':eof_action=repeat" in graph
+    assert argv.count("-i") == 2
+    output = tmp_path / "out_imported.mp4"
+    argv = [arg if arg != "output" else str(output) for arg in argv]
+    _run_ffmpeg(argv[1:])
+    frame = _extract_frame(output, 1.5, tmp_path / "imported.raw")
+    assert _is_red(_sample_pixel(frame, 250, 300))
+
+
+def test_imported_overlay_missing_id_names_overlay_and_ref(tmp_path):
+    clip = _make_dark_clip(tmp_path)
+    assets_mod.register_asset(clip, work_dir=tmp_path)
+    project = model_mod.new_project("missing-overlay", "reels")
+    project["work_dir"] = str(tmp_path)
+    model_mod.add_track(project, "v0", "video")
+    model_mod.add_clip(project, "v0", {
+        "clip_id": "c1", "asset_ref": _sha256(clip),
+        "src_in": 0.0, "src_out": 3.0, "tl_in": 0.0, "tl_out": 3.0})
+    missing_ref = "0" * 64
+    model_mod.add_overlay(project, {
+        "overlay_id": "ov1-hook", "asset_ref": missing_ref,
+        "in": 0.0, "out": 1.0, "transform": {}})
+    with pytest.raises(ValueError) as excinfo:
+        render_mod._require_registered_refs(
+            project, render_mod._resolve_render_assets(project))
+    assert "ov1-hook" in str(excinfo.value) and missing_ref in str(excinfo.value)
+    with pytest.raises(ValueError) as plan_excinfo:
+        _plan(project, render_mod._resolve_render_assets(project))
+    assert "ov1-hook" in str(plan_excinfo.value) and missing_ref in str(plan_excinfo.value)
 
 
 def test_non_image_overlay_is_ignored(tmp_path):
