@@ -77,6 +77,7 @@ get_preset = _presets_platforms.get_preset
 _overlay = _real_module("visual.overlay")
 build_overlay_filter = _overlay.build_overlay_filter
 overlay_geometry = _overlay.overlay_geometry
+CANONICAL_KIT = r"\\CMSTORAGE\HotData\CodingAgents\brand-kits\pc-flipper"
 sys.modules.clear()
 sys.modules.update(_PRE_IMPORT_MODULES)
 
@@ -582,6 +583,92 @@ def test_render_plan_ducking_uses_speech_and_music_buses(tmp_path, isolated_conf
         amount_project, get_preset("shorts"), assets, engine_config.encoder()))
 
 
+def _no_logo_plan(argv):
+    """Assert *argv* has no corner-logo input or logo overlay fragment."""
+    inputs = [argv[i + 1] for i, item in enumerate(argv) if item == "-i"]
+    assert not any("logo" in item.lower() or "pcflipper" in item.lower() or "placeholder" in item.lower() for item in inputs)
+    assert "overlay=x=" not in _graph_of(argv)
+    return argv
+
+def _canonical_manifest():
+    return {"kit_path": CANONICAL_KIT,
+            "logos": {"primary": "logos/pcflipper-shield-primary.png",
+                      "watermark": "logos/pcflipper-shield-watermark-256w.png"}}
+
+
+def test_default_manual_9x16_reel_has_no_corner_logo_but_keeps_outro(tmp_path, isolated_config):
+    """Default manual 9:16 reel: no corner-logo input, branded outro clip stays."""
+    assets = make_assets(tmp_path)
+    outro = _timed_clip("outro-1", "a1", 0.0, 1.0, 5.0)
+    outro["kind"] = "outro"
+    project = make_project([make_clip(), outro])
+    argv = compose.build_render_plan(project, get_preset("reels"), assets, engine_config.encoder())
+    _no_logo_plan(argv)
+    # The outro is a real clip input in the video plan.
+    assert argv.count("-i") == 4  # 2 clips + 2 silent anullsrc legs
+    assert "concat=n=2" in _graph_of(argv)
+    assert not any("pcflipper-shield" in item or "placeholder-logo" in item for item in argv)
+
+
+def test_default_template_9x16_reel_has_no_corner_logo_but_keeps_outro(tmp_path, isolated_config):
+    """Default template 9:16 reel (template metadata, no explicit logo enable)."""
+    assets = make_assets(tmp_path)
+    outro = _timed_clip("outro-1", "a1", 0.0, 1.0, 5.0)
+    outro["kind"] = "outro"
+    project = make_project([make_clip(), outro])
+    project["template"] = "reels-9x16"
+    project["render_settings"] = {"fit": "crop", "text": [{"kind": "lower_third", "name": "x", "title": "y"}]}
+    argv = compose.build_render_plan(project, get_preset("reels"), assets, engine_config.encoder())
+    _no_logo_plan(argv)
+    assert "concat=n=2" in _graph_of(argv)
+
+
+def test_explicit_logo_enable_resolves_canonical_primary(tmp_path, isolated_config):
+    """Explicit enable uses the canonical brand kit, never a stored old shield."""
+    assets = make_assets(tmp_path)
+    stale = str(tmp_path / "old-shield.png")
+    project = make_project([make_clip()], {"logo": {"enabled": True, "position": "top-left",
+                                                    "opacity": 1.0, "safe_zone": True, "path": stale}})
+    project["_manifest"] = _canonical_manifest()
+    argv = compose.build_render_plan(project, get_preset("shorts"), assets, engine_config.encoder())
+    assert str(Path(CANONICAL_KIT) / "logos" / "pcflipper-shield-primary.png") in argv
+    assert stale not in argv
+    assert "overlay=x=28:y=240" in _graph_of(argv)
+
+
+def test_enabled_logo_geometry_safe_zone_and_text_clearance():
+    """Enabled logo stays in safe zones and clears hook-headline rectangles."""
+    rects = _overlay.text_rectangles_from_items(
+        [{"kind": "hook_headline", "text": "Hook"}], 1080, 1920)
+    assert rects == [{"x": 28, "y": 240, "width": 1024, "height": 230}]
+    geometry = overlay_geometry(1080, 1920, "top-right", text_rects=rects)
+    logo = _overlay.logo_rectangle(geometry)
+    assert logo["x"] >= 28 and logo["y"] >= 240
+    assert logo["x"] + logo["width"] <= 1080 - 28
+    assert logo["y"] + logo["height"] <= 1920 - 28
+    assert not _overlay._rectangles_intersect(logo, rects[0])
+    # A hook headline occupying the whole top band pushes the logo down.
+    assert geometry["y"] > 240
+    # Explicit rectangles are honoured too.
+    blocked = overlay_geometry(1080, 1920, "top-right",
+                               text_rects=[{"x": 752, "y": 240, "width": 300, "height": 300}])
+    assert blocked != {"width": 300, "x": 752, "y": 240}
+
+
+def test_enabled_logo_in_render_plan_clears_hook_headline(tmp_path, isolated_config):
+    """Dry-run hook headline: the plan's logo overlay avoids the headline."""
+    assets = make_assets(tmp_path)
+    project = make_project([make_clip()], {"logo": {"enabled": True, "position": "top-right",
+                                                    "opacity": 1.0, "safe_zone": True}})
+    project["hook"] = "Stop scrolling"
+    project["_manifest"] = _canonical_manifest()
+    argv = compose.build_render_plan(project, get_preset("shorts"), assets, engine_config.encoder())
+    assert str(Path(CANONICAL_KIT) / "logos" / "pcflipper-shield-primary.png") in argv
+    graph = _graph_of(argv)
+    assert "overlay=x=752:y=240" not in graph
+    assert "overlay=x=" in graph
+
+
 def test_render_plan_logo_dict_resolves_path_and_geometry(tmp_path, isolated_config):
     assets = make_assets(tmp_path)
     logo = tmp_path / "logo.png"
@@ -592,14 +679,14 @@ def test_render_plan_logo_dict_resolves_path_and_geometry(tmp_path, isolated_con
     assert "overlay=x=28:y=1592" in _graph_of(argv)
     assert "colorchannelmixer=aa=0.5" in _graph_of(argv)
     _assert_every_i_preceded_by_whitelist(argv)
-    manifest_project = make_project([make_clip()], {"logo": {"position": "top-left",
+    manifest_project = make_project([make_clip()], {"logo": {"enabled": True, "position": "top-left",
                                                              "opacity": 1.0, "safe_zone": True}})
     manifest_project["_manifest"] = {"kit_path": str(tmp_path), "logos": {"primary": "brand/logo.png"}}
     argv2 = compose.build_render_plan(manifest_project, get_preset("shorts"), assets, engine_config.encoder())
     assert str(tmp_path / "brand" / "logo.png") in argv2
     assert "overlay=x=28:y=240" in _graph_of(argv2)
     assert not any(isinstance(item, str) and item.startswith("{'position'") for item in argv2)
-    bare = make_project([make_clip()], {"logo": {"position": "top-right", "opacity": 0.5, "safe_zone": True}})
+    bare = make_project([make_clip()], {"logo": {"enabled": True, "position": "top-right", "opacity": 0.5, "safe_zone": True}})
     bare["_manifest"] = None
     argv3 = compose.build_render_plan(bare, get_preset("shorts"), assets, engine_config.encoder())
     assert "overlay=x=" not in _graph_of(argv3)
