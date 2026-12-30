@@ -22,6 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from engine import config as engine_config
 from jobqueue import jobs
 from project import approvals as approvals_module
+from project import model as project_model
 from project import store
 from timeline.edits import TimelineProject
 
@@ -361,6 +362,44 @@ def create_ui_router(token: str, work_dir=None, session_ttl_seconds: int = 3600,
         response = JSONResponse(status_code=200, content={"ok": True})
         response.delete_cookie(COOKIE_NAME, path="/ui", httponly=True, samesite="strict")
         return response
+
+    @router.post("/api/projects/{project_id}/overlays", status_code=201)
+    async def add_timed_overlay(request: Request, project_id: str, session=Depends(require_session)):
+        if isinstance(session, JSONResponse):
+            return session
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        from cutdesk_mcp.tools_visual import _build_timed_overlay
+
+        try:
+            project = store.open_project(project_id, work_dir)
+        except FileNotFoundError:
+            return JSONResponse(status_code=404, content={"error": "Project not found."})
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": "Project name is invalid."})
+        args = dict(body)
+        args["project_id"] = project_id
+        try:
+            overlay, text_item = _build_timed_overlay(args, "add_timed_overlay", work_dir=work_dir)
+        except ValueError as error:
+            return JSONResponse(status_code=400, content={"error": str(error)})
+        except Exception as error:
+            return JSONResponse(status_code=500, content={"error": "Overlay could not be saved: {}".format(error)})
+        if text_item is not None:
+            items = project.setdefault("render_settings", {}).setdefault("text", [])
+            items = [item for item in items if not (
+                isinstance(item, dict) and item.get("overlay_id") == overlay["overlay_id"]) ]
+            project["render_settings"]["text"] = items + [text_item]
+        try:
+            project_model.add_overlay(project, overlay)
+            store.save_project(project, work_dir)
+        except Exception as error:
+            return JSONResponse(status_code=400, content={"error": str(error)})
+        return JSONResponse(status_code=201, content={"overlay": overlay, "project_id": project_id})
 
     @router.get("/api/approvals")
     def approvals_list(session=Depends(require_session)):

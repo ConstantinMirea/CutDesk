@@ -7,7 +7,7 @@ from typing import Any
 
 from captions.burn import PUBLIC_PLACEHOLDER_STYLE, _ass_color, _ass_timestamp, load_caption_style
 
-__all__ = ["escape_ass_text", "lower_third", "animated_text", "progress_bar", "build_ass_script"]
+__all__ = ["escape_ass_text", "lower_third", "animated_text", "timed_text", "progress_bar", "build_ass_script"]
 
 
 def escape_ass_text(text) -> str:
@@ -119,6 +119,26 @@ def animated_text(text, preset="pop", style=None, width=1080, height=1920):
     return "\n".join(lines) + "\n"
 
 
+def timed_text(text, start, end, style=None, width=1080, height=1920, x=None, y=None):
+    """A complete ASS script with a single TimedText dialogue line shown only
+    over [start, end]. With x/y the text is pinned top-left at that pixel;
+    otherwise it is centred in the upper band (alignment 8)."""
+    if y is None:
+        y = round(height * 0.12)
+    if x is None:
+        x = round(width * 0.05)
+    font_name, fill, outline_color, outline_width, back_colour, margin_v = _style_parts(style, width, height)
+    fontsize = max(32, width // 24)
+    alignment = 7 if y is not None and x is not None else 8
+    lines = _script_header("CutDesk timed text", width, height, _style_line(
+        "TimedText", font_name, fontsize, fill, outline_color, outline_width,
+        back_colour, margin_v, alignment))
+    dialogue = "{\\an" + str(alignment) + "\\pos(" + str(int(x)) + "," + str(int(y)) + ")}" + escape_ass_text(text)
+    lines.append("Dialogue: 0,{},{},TimedText,,0,0,0,,{}".format(
+        _ass_timestamp(start), _ass_timestamp(end), dialogue))
+    return "\n".join(lines) + "\n"
+
+
 def progress_bar(color, height, position="bottom", duration=10.0, frame_width=1080, frame_height=1920):
     """A drawbox fragment whose width grows with t over ``duration`` seconds."""
     if position == "top":
@@ -147,12 +167,25 @@ def build_ass_script(overlays, style=None, width=1080, height=1920):
         if not isinstance(item, dict):
             continue
         kind = item.get("kind")
-        if kind == "lower_third":
+        if kind == "timed_text":
+            x = item.get("x")
+            y = item.get("y")
+            if x is not None and y is not None:
+                dialogue = "{\\an7\\pos(" + str(int(x)) + "," + str(int(y)) + ")}" + escape_ass_text(item.get("text", ""))
+            else:
+                dialogue = "{\\an8\\pos(" + str(int(width * 0.05)) + "," + str(int(height * 0.12)) + ")}" + escape_ass_text(item.get("text", ""))
+            lines.append("Dialogue: 0,{},{},LowerThird,,0,0,0,,{}".format(
+                _ass_timestamp(item.get("in", item.get("start", 0))),
+                _ass_timestamp(item.get("out", item.get("end", 0))), dialogue))
+        elif kind == "lower_third":
             in_time = item.get("in", item.get("in_time", 0))
             out_time = item.get("out", item.get("out_time", 0))
-            text = "{" + _fade_move_tag(height) + "}" + escape_ass_text(item.get("name", "")) + r"\N" + escape_ass_text(item.get("title", ""))
+            if item.get("x") is not None and item.get("y") is not None:
+                dialogue = "{\\an7\\pos(" + str(int(item["x"])) + "," + str(int(item["y"])) + ")}" + escape_ass_text(item.get("name", "")) + r"\N" + escape_ass_text(item.get("title", ""))
+            else:
+                dialogue = "{" + _fade_move_tag(height) + "}" + escape_ass_text(item.get("name", "")) + r"\N" + escape_ass_text(item.get("title", ""))
             lines.append("Dialogue: 0,{},{},LowerThird,,0,0,0,,{}".format(
-                _ass_timestamp(in_time), _ass_timestamp(out_time), text))
+                _ass_timestamp(in_time), _ass_timestamp(out_time), dialogue))
         elif kind == "animated_text":
             dialogue = _animated_dialogue_text(item.get("text", ""), item.get("preset", "pop"), height)
             lines.append("Dialogue: 0,0:00:00.00,0:00:02.00,LowerThird,,0,0,0,,{}".format(dialogue))
