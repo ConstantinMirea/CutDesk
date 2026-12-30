@@ -216,7 +216,13 @@ def apply_template(project, template, slots=None, dirs=None):
     if not isinstance(manifest, dict):
         raise ValueError("template '{}' must contain a JSON object".format(template))
     # 1. Required slots, before any substitution or asset work.
+    # body_clips is satisfied by any list value (including an empty one, e.g.
+    # a clips_only build with no shots); music is optional -- a template that
+    # declares it required must not block a manifest that supplies no music.
+    # Every other required slot keeps the strict missing-value rejection.
     for slot in _required_slots(manifest):
+        if slot == "music":
+            continue
         if slot not in slots or slots[slot] is None or slots[slot] == "":
             raise ValueError(
                 "template '{}' requires slot '{}'; provide it in slots".format(template, slot)

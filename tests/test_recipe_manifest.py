@@ -125,6 +125,116 @@ def test_wrong_schema_is_rejected(tmp_path, work_dir):
     assert "mediabot.other.v2" in str(excinfo.value)
 
 
+def _tips_template(root):
+    # tips-series-9x16 requires body_clips and music, plus a required
+    # unrelated slot that must still be rejected when missing.
+    manifest = {
+        "name": "tips-series-9x16",
+        "assets": {"outro": {"path": "outro-9x16.mp4"}},
+        "clips": [], "overlays": [],
+        "required_slots": ["body_clips", "music", "intro_title"],
+    }
+    (root / "outro-9x16.mp4").write_bytes(b"fake outro")
+    (root / "tips-series-9x16.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return root
+
+
+def _write_tips(tmp_path, work_dir, with_music=True, music_kind="music"):
+    """Fixture copy of the MediaBot clips_only manifest shape (3 ordered clips)."""
+    assets_dir = tmp_path / "assets"
+    assets_dir.mkdir()
+    paths = []
+    for idx in range(1, 4):
+        p = assets_dir / "clip{}.mp4".format(idx)
+        p.write_bytes("fake clip {}".format(idx).encode())
+        paths.append(p)
+    assets = [{"path": str(p), "kind": "clip", "width": 1080, "height": 1920, "duration": 2.0} for p in paths]
+    manifest = {
+        "schema": "mediabot.recipe.clips_only.v1",
+        "output_mode": "clips_only",
+        "recipe": "tips-series",
+        "name": "tips-demo",
+        "canvas": {"width": 1080, "height": 1920, "fps": 30},
+        "assets": assets,
+        "shots": [
+            {"t0": 0.0, "t1": 2.0, "frame": 0},
+            {"t0": 2.0, "t1": 4.0, "frame": 1},
+            {"t0": 4.0, "t1": 6.0, "frame": 2},
+        ],
+        "captions": [{"t": 0.0, "l1": "Tip", "l2": "one"}, {"t": 2.0, "l1": "Tip", "l2": "two"}],
+        "content_s": 6.0,
+        "ending": {"duration_s": 0.5},
+        "specs": {"title": "Tips"}, "specs_status": "ready",
+    }
+    if with_music:
+        music = assets_dir / "music.mp3"
+        music.write_bytes(b"fake music")
+        assets.append({"path": str(music), "kind": music_kind, "duration": 10.0})
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8-sig")
+    return path
+
+
+def test_tips_manifest_maps_clips_to_body_clips_without_manual_slot(tmp_path, work_dir, template_root):
+    from engine.recipe_manifest import build_from_manifest
+
+    _tips_template(template_root)
+    result = build_from_manifest(str(_write_tips(tmp_path, work_dir)), template="tips-series-9x16",
+                                work_dir=str(work_dir), slots={"intro_title": "Tips"})
+    assert result["template"] == "tips-series-9x16"
+    assert len(result["body_clips"]) == 3
+    assert [c["tl_in"] for c in result["body_clips"]] == [0.0, 2.0, 4.0]
+    assert [c["tl_out"] for c in result["body_clips"]] == [2.0, 4.0, 6.0]
+    assert result["slots"]["body_clips"] == result["body_clips"]
+    # Music taken from the manifest music asset (no explicit music_path).
+    assert result["music"].endswith("music.mp3")
+    project = store.open_project(result["project_id"], work_dir)
+    video = next(t for t in project["tracks"] if t["kind"] == "video")
+    assert [c["tl_in"] for c in video["clips"][:3]] == [0.0, 2.0, 4.0]
+    music_tracks = [t for t in project["tracks"] if t["kind"] == "music"]
+    assert len(music_tracks) == 1 and len(music_tracks[0]["clips"]) == 1
+
+
+def test_explicit_music_path_takes_precedence_and_music_is_optional(tmp_path, work_dir, template_root):
+    from engine.recipe_manifest import build_from_manifest
+
+    _tips_template(template_root)
+    explicit = tmp_path / "explicit.mp3"
+    explicit.write_bytes(b"explicit")
+    result = build_from_manifest(str(_write_tips(tmp_path, work_dir)), template="tips-series-9x16",
+                                music_path=str(explicit), work_dir=str(work_dir), slots={"intro_title": "Tips"})
+    assert result["music"] == str(explicit)
+    # No music anywhere: still builds (template's required music is optional).
+    result = build_from_manifest(str(_write_tips(tmp_path, work_dir, with_music=False)), template="tips-series-9x16",
+                                work_dir=str(work_dir), slots={"intro_title": "Tips"})
+    assert result["music"] is None and len(result["body_clips"]) == 3
+
+
+def test_missing_unrelated_required_slot_still_fails(tmp_path, work_dir, template_root):
+    from engine.recipe_manifest import build_from_manifest
+
+    _tips_template(template_root)
+    with pytest.raises(ValueError, match="intro_title"):
+        build_from_manifest(str(_write_tips(tmp_path, work_dir)), template="tips-series-9x16", work_dir=str(work_dir))
+
+
+def test_handler_render_uses_reels_preset(tmp_path, work_dir, template_root, monkeypatch):
+    import engine.render as engine_render
+    from cutdesk_mcp.tools_recipe import _build_recipe_from_manifest
+
+    _tips_template(template_root)
+    calls = []
+    monkeypatch.setattr(engine_render, "render", lambda project, preset: calls.append((project, preset)) or "job-123")
+    response = _build_recipe_from_manifest({
+        "manifest_path": str(_write_tips(tmp_path, work_dir)), "template": "tips-series-9x16",
+        "project_name": "tips-handler", "render": True, "slots": {"intro_title": "Tips"},
+    })
+    assert response["result"]["job_id"] == "job-123"
+    assert len(calls) == 1
+    assert calls[0][1] is __import__("presets.platforms", fromlist=["get_preset"]).get_preset("reels")
+    assert response["result"]["slots"]["body_clips"]
+
+
 def test_tool_registered():
     import cutdesk_mcp.tools
 

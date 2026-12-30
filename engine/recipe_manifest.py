@@ -1,8 +1,17 @@
 """C552: build a CutDesk 9:16 reel project from a MediaBot clips_only manifest.
 
-The manifest contract is ``mediabot.recipe.clips_only.v1``. The source
-manifest and its assets are only ever read; the built project is written
-through ``project.store`` under the configured work dir.
+The manifest contract is ``mediabot.recipe.clips_only.v1`` with
+``output_mode`` ``clips_only``. Expected fields: ``schema``,
+``output_mode``, ``assets`` (entries with ``path``/``kind``), ``shots``
+(indexing ``assets`` by ``frame`` with ``t0``/``t1``), ``captions``
+(``t``/``l1``/``l2``) and optional ``music`` (a path or ``{path}`` entry)
+-- music may instead be an ``assets`` entry of kind ``music``/``audio`` or
+an explicit ``music_path`` argument. Shots are converted in manifest order
+to the template ``slots.body_clips`` (no manual ``body_clips`` needed);
+the music slot comes from ``music_path`` first, otherwise the manifest
+music asset. Music is optional: a manifest without music is still built.
+The source manifest and its assets are only ever read; the built project
+is written through ``project.store`` under the configured work dir.
 """
 
 from __future__ import annotations
@@ -215,7 +224,28 @@ def _ending_duration(manifest: Dict[str, Any]) -> float:
     return 0.0
 
 
-def build_from_manifest(manifest_path, template=None, music_path=None, project_name=None, work_dir=None) -> Dict[str, Any]:
+def _is_music(entry: Any) -> bool:
+    if isinstance(entry, dict):
+        kind = str(entry.get("kind") or entry.get("type") or "").lower()
+        return kind in ("music", "audio", "music_bed")
+    return isinstance(entry, str) and Path(entry).suffix.lower() in (".mp3", ".wav", ".m4a", ".aac", ".flac")
+
+
+def _manifest_music_path(manifest: Dict[str, Any], manifest_path: Path) -> Optional[str]:
+    """Return the manifest music path (absolute), or None when absent."""
+    for key in ("music", "music_path", "music_asset"):
+        raw = _entry_path(manifest.get(key)) if isinstance(manifest.get(key), (str, dict)) else None
+        if raw:
+            return str(_resolve_manifest_path(raw, manifest_path))
+    for entry in manifest.get("assets") or []:
+        if isinstance(entry, dict) and _is_music(entry):
+            raw = _entry_path(entry)
+            if raw:
+                return str(_resolve_manifest_path(raw, manifest_path))
+    return None
+
+
+def build_from_manifest(manifest_path, template=None, music_path=None, project_name=None, work_dir=None, body_clips=None, slots=None) -> Dict[str, Any]:
     from project import model, store
     from visual import templates
 
@@ -240,14 +270,12 @@ def build_from_manifest(manifest_path, template=None, music_path=None, project_n
     project = store.create_project(project_id, "reels", work_dir=work_dir)
     model.add_track(project, "video", "video")
     dirs = templates.template_dirs()
-    slots = {"name": project_id, "recipe": recipe, "project_id": project_id}
-    plan = templates.apply_template(project, template_name, slots, dirs)
     template_manifest: Dict[str, Any] = {}
     try:
         template_manifest = templates.load_template(template_name, dirs)
     except ValueError:
         template_manifest = {}
-    template_path = Path(plan.get("template_path") or "")
+    template_path = Path(template_manifest and templates._find_template_path(template_name, dirs)) if template_manifest else Path("")
 
     assets_list = manifest.get("assets") or []
     if not isinstance(assets_list, list):
@@ -261,23 +289,37 @@ def build_from_manifest(manifest_path, template=None, music_path=None, project_n
         imported.append(copied)
 
     # Shots index into the manifest assets list (frames and clips alike);
-    # only hero cutouts are not body shots.
-    frame_assets = [entry for entry in imported if not _is_hero(entry)]
+    # only hero cutouts and music assets are not body shots.
+    frame_assets = [entry for entry in imported if not _is_hero(entry) and not _is_music(entry)]
     # Shots may also be listed under body_shots for overclockers manifests.
     shots = manifest.get("shots") or manifest.get("body_shots") or []
     if not isinstance(shots, list):
         shots = []
-    body_clips: List[Dict[str, Any]] = []
+    # Map manifest clips to the template body_clips slot in manifest order.
+    # body_clips / slots supplied by the caller win over the generated value.
+    generated_body_clips: List[Dict[str, Any]] = []
     for shot in shots:
         if not isinstance(shot, dict) or "frame" not in shot:
             continue
-        body_clips.append(add_shot_clip(project, shot, frame_assets[int(shot["frame"])]))
-    # Overclockers body_shots entries without a frame index use the shots loop above;
-    # extra crop-only entries are already handled inside add_shot_clip.
-
+        generated_body_clips.append(add_shot_clip(project, shot, frame_assets[int(shot["frame"])]))
+    explicit_slots: Dict[str, Any] = dict(slots) if isinstance(slots, dict) else {}
+    effective_body_clips = body_clips if body_clips is not None else generated_body_clips
+    if "body_clips" in explicit_slots:
+        effective_body_clips = explicit_slots["body_clips"]
+    resolved_music = explicit_slots.get("music") or music_path or _manifest_music_path(manifest, path)
+    if not resolved_music:
+        resolved_music = template_manifest.get("music_bed") or template_manifest.get("default_music") or template_manifest.get("music") or template_manifest.get("music_path")
+    effective_slots: Dict[str, Any] = {"name": project_id, "recipe": recipe, "project_id": project_id}
+    effective_slots.update(explicit_slots)
+    effective_slots["body_clips"] = effective_body_clips
+    if resolved_music:
+        effective_slots["music"] = resolved_music
+    plan = templates.apply_template(project, template_name, effective_slots, dirs)
+    template_path = Path(plan.get("template_path") or "") or template_path
+    body_clips_out = generated_body_clips
     content_end = _num(manifest.get("content_s"), 0.0)
-    if not content_end and body_clips:
-        content_end = max(float(clip["tl_out"]) for clip in body_clips)
+    if not content_end and body_clips_out:
+        content_end = max(float(clip["tl_out"]) for clip in body_clips_out)
 
     # Outro: outro-9x16.mp4 next to the template file.
     outro_count = 0
@@ -298,10 +340,9 @@ def build_from_manifest(manifest_path, template=None, music_path=None, project_n
         outro_count = 1
     duration_s = content_end + (outro_duration if outro_count else 0.0)
 
-    # Music: explicit arg, else the template's default bed, else none.
-    music_file = music_path
-    if not music_file:
-        music_file = template_manifest.get("music_bed") or template_manifest.get("default_music") or template_manifest.get("music") or template_manifest.get("music_path")
+    # Music: explicit arg, else the manifest music asset, else the template's
+    # default bed, else none (music is optional).
+    music_file = resolved_music
     if music_file:
         music_path_obj = Path(str(music_file))
         if not music_path_obj.is_absolute():
@@ -370,7 +411,10 @@ def build_from_manifest(manifest_path, template=None, music_path=None, project_n
         "template": template_name,
         "manifest_path": str(manifest_path),
         "duration_s": float(duration_s),
-        "shots": body_clips,
+        "shots": body_clips_out,
+        "body_clips": effective_body_clips,
+        "slots": plan.get("slots"),
+        "music": str(music_file) if music_file else None,
         "captions": stored_captions,
         "outro": {"count": outro_count, "clip_id": outro_clip.get("clip_id") if outro_clip else None},
         "specs": manifest.get("specs"),
