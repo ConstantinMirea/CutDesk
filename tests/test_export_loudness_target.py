@@ -55,6 +55,24 @@ def _make_quiet_video(tmp_path, silent=False):
     return path
 
 
+def _make_peaking_video(tmp_path):
+    """Video whose embedded audio is -0.1 dB sine (peak near 0 dBTP).
+
+    Its own integrated loudness sits near -14 LUFS, so mixing it with the
+    quiet music keeps the mix within 0.5 LU of -14 while the peak stays
+    above -1.0 dBTP. The brief's dry-run mix measured -14.1 LUFS / -0.1 dBTP.
+    """
+    path = tmp_path / "peaking.mp4"
+    _run_ffmpeg(
+        "-f", "lavfi", "-i", "testsrc2=duration=4:size=320x240:rate=10",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=4:sample_rate=48000",
+        "-filter_complex", "[1:a]volume=-0.1dB[aout]",
+        "-map", "0:v", "-map", "[aout]",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+        "-shortest", str(path))
+    return path
+
+
 def _make_music(tmp_path, silent=False):
     path = tmp_path / "music.mp3"
     if silent:
@@ -198,6 +216,29 @@ def test_export_hits_saved_minus_14_lufs(tmp_path, monkeypatch):
     assert abs(sidecar["loudness"]["output_integrated_lufs"] - (-14.0)) <= 1.0
     assert sidecar["loudness"]["target_integrated_lufs"] == -14.0
     assert sidecar["loudness"]["silent"] is False
+
+
+def test_peaking_mix_capped_at_minus_1_dbtp(tmp_path, monkeypatch):
+    # Neutralise the two-pass substitution so the first pass applies no
+    # loudnorm at all, as in test_export_hits_saved_minus_14_lufs: the raw
+    # mix is already within 0.5 LU of -14 LUFS but its true peak is above
+    # -1.0 dBTP, so only the post-encode correction loop in engine/render.py
+    # work() can cap the peak. Dropping the peak check there turns this red.
+    def _identity(argv, measured, integrated_lufs=None):
+        return list(argv)
+    monkeypatch.setattr(render_module.compose, "substitute_loudnorm", _identity)
+    monkeypatch.setattr(render_module.compose, "loudnorm_filter", lambda *args, **kwargs: "anull")
+    if compose_module is not render_module.compose:
+        monkeypatch.setattr(compose_module, "substitute_loudnorm", _identity)
+    output = _render(tmp_path, _make_peaking_video(tmp_path), _make_music(tmp_path),
+                     "c559-peaking")
+    measured_i, peak = _measure(output)
+    assert abs(measured_i - (-14.0)) <= 1.0, measured_i
+    assert peak <= -1.0, peak
+    sidecar = json.loads(Path(str(output) + ".render.json").read_text(encoding="utf-8"))
+    assert abs(sidecar["loudness"]["output_integrated_lufs"] - (-14.0)) <= 1.0
+    assert sidecar["loudness"]["output_true_peak_dbtp"] is not None
+    assert sidecar["loudness"]["output_true_peak_dbtp"] <= -1.0
 
 
 def test_silent_first_asset_does_not_break_loudness(tmp_path):

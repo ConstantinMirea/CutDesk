@@ -282,9 +282,19 @@ def render(project: dict, preset: Preset) -> str:
                 output_loudness = {"integrated_lufs": None, "true_peak_dbtp": None, "silent": True}
             if not output_loudness.get("silent") and output_loudness.get("integrated_lufs") is not None:
                 for _pass in range(2):
-                    if abs(output_loudness["integrated_lufs"] - target_lufs) <= 0.5:
+                    _peak_over = (
+                        output_loudness.get("true_peak_dbtp") is not None
+                        and output_loudness["true_peak_dbtp"] > target_true_peak
+                    )
+                    if abs(output_loudness["integrated_lufs"] - target_lufs) <= 0.5 and not _peak_over:
                         break
-                    _gain = target_lufs - output_loudness["integrated_lufs"]
+                    # LUFS already in tolerance but the true peak is over
+                    # target: correct with 0 dB gain so only the limiter in
+                    # gain_to_target_filter acts, leaving loudness unchanged.
+                    _gain = (
+                        target_lufs - output_loudness["integrated_lufs"]
+                        if abs(output_loudness["integrated_lufs"] - target_lufs) > 0.5 else 0.0
+                    )
                     _af = _loudness_module.gain_to_target_filter(_gain, target_true_peak)
                     _tmp = output_path.with_name(output_path.stem + f".loudfix{_pass}" + output_path.suffix)
                     try:
