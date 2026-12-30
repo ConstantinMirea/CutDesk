@@ -331,6 +331,29 @@ def create_ui_router(token: str, work_dir=None, session_ttl_seconds: int = 3600,
             return session
         return {"projects": store.list_projects(work_dir)}
 
+    @router.post("/api/projects/{project_id}/overlays")
+    async def add_timed_overlay_route(request: Request, project_id: str, session=Depends(require_session)):
+        if isinstance(session, JSONResponse):
+            return session
+        provided_csrf = request.headers.get("X-CSRF-Token", "")
+        if not provided_csrf or not hmac.compare_digest(provided_csrf, session["csrf"]):
+            return JSONResponse(status_code=403, content={"error": CSRF_ERROR})
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=400, content={"error": "Request body must be a JSON object."})
+        from cutdesk_mcp.tools_visual import add_timed_overlay
+
+        try:
+            overlay = add_timed_overlay(project_id, body, work_dir)
+        except FileNotFoundError:
+            return JSONResponse(status_code=404, content={"error": "Project not found."})
+        except ValueError as error:
+            return JSONResponse(status_code=400, content={"error": str(error)})
+        return {"project_id": project_id, "overlay": overlay}
+
     @router.get("/api/jobs")
     def job_queue(session=Depends(require_session)):
         if isinstance(session, JSONResponse):

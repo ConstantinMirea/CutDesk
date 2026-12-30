@@ -8,6 +8,8 @@ on failure the error message names what to fix.
 
 from __future__ import annotations
 
+import math
+from pathlib import Path
 from typing import Any, Callable, Dict
 
 from cutdesk_mcp.tools_core import _dry, _dry_run_result, _require, _schema
@@ -318,6 +320,177 @@ def _picture_in_picture(args: Job) -> Job:
     return {"result": {"project_id": project_id, "layout": settings}, "note": "Picture-in-picture layout saved for project '{}' at {} with scale {}.".format(project_id, position, float(scale))}
 
 
+def _timed_overlay_number(args, key, tool):
+    try:
+        value = float(_require(args, key, tool))
+    except (TypeError, ValueError):
+        raise ValueError("{} requires '{}' to be a number".format(tool, key)) from None
+    if isinstance(_require(args, key, tool), bool) or not math.isfinite(value):
+        raise ValueError("{} requires '{}' to be a finite number".format(tool, key))
+    return value
+
+
+def _resolve_png_asset(asset_ref, work_dir):
+    """Resolve a PNG asset reference, or raise ValueError naming it.
+
+    A 64-hex reference is an imported asset id (C554 registry resolution); a
+    plain path must exist, live under the work dir and end in .png.
+    """
+    from engine import config as engine_config
+    from project import assets as asset_registry
+
+    ref = str(asset_ref)
+    if len(ref) == 64 and all(char in "0123456789abcdefABCDEF" for char in ref):
+        try:
+            path = asset_registry.resolve_asset_path(ref, work_dir)
+        except Exception as error:
+            raise ValueError(
+                "add_timed_overlay: unknown PNG asset '{}': {}".format(ref, error)) from None
+        if Path(path).suffix.lower() != ".png":
+            raise ValueError(
+                "add_timed_overlay: asset '{}' resolves to '{}' which is not a PNG".format(ref, path))
+        return path
+    candidate = Path(ref)
+    if not candidate.is_file():
+        raise ValueError("add_timed_overlay: unknown PNG asset '{}': file not found".format(ref))
+    if candidate.suffix.lower() != ".png":
+        raise ValueError("add_timed_overlay: asset '{}' is not a PNG".format(ref))
+    root = Path(str(engine_config.work_dir() if work_dir is None else work_dir)).resolve()
+    try:
+        if not candidate.resolve().is_relative_to(root):
+            raise ValueError(
+                "add_timed_overlay: PNG asset '{}' is outside the work dir '{}'".format(ref, root))
+    except ValueError:
+        raise
+    except Exception:
+        pass
+    return str(candidate)
+
+
+def _timed_text_asset_ref(project, args, start, end, x, y, width, height, text, work_dir):
+    """Write the timed text as a project-managed ASS asset; return its ref."""
+    from visual import text as text_mod
+    from engine import config as engine_config
+    from presets import platforms
+
+    name = project.get("name", "") or "project"
+    project_dir = Path(str(work_dir if work_dir is not None else engine_config.work_dir())) / "projects" / name
+    text_dir = project_dir / "text"
+    text_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        preset = platforms.get_preset(project.get("preset", ""))
+        frame_width, frame_height = preset.width, preset.height
+    except Exception:
+        frame_width, frame_height = 1080, 1920
+    import hashlib
+    digest = hashlib.sha256(str(text).encode("utf-8")).hexdigest()[:8]
+    path = text_dir / "overlay-{:.3f}-{:.3f}-{}.ass".format(start, end, digest)
+    path.write_text(text_mod.timed_text(text, start, end, width=frame_width, height=frame_height,
+                                         x=x, y=y, fontsize=round(max(width, 1) * 0.18)),
+                    encoding="utf-8")
+    return "text/" + path.name
+
+
+def _text_render_item(text, start, end, x, y, width, height, asset_ref):
+    # _stage_text only forwards lower_third/animated_text into build_ass_script
+    # (compose is outside this job's files), so a text overlay rides that
+    # existing path while the ASS asset above holds the positioned interval.
+    return {"kind": "lower_third", "name": str(text), "title": "", "in": start,
+            "out": end, "x": x, "y": y, "width": width, "height": height,
+            "asset_ref": asset_ref}
+
+
+def _validate_timed_overlay(payload):
+    """Validate the shared contract; return the normalised field values."""
+    if not isinstance(payload, dict):
+        raise ValueError("add_timed_overlay requires a JSON object body")
+    kind = str(payload.get("kind", "") or "")
+    if kind not in ("png", "text"):
+        raise ValueError("add_timed_overlay: 'kind' must be 'png' or 'text'")
+    start = _timed_overlay_number(payload, "start", "add_timed_overlay")
+    end = _timed_overlay_number(payload, "end", "add_timed_overlay")
+    if start < 0 or not start < end:
+        raise ValueError(
+            "add_timed_overlay: require 0 <= start < end, got start={} end={}".format(start, end))
+    x = _timed_overlay_number(payload, "x", "add_timed_overlay")
+    y = _timed_overlay_number(payload, "y", "add_timed_overlay")
+    width = _timed_overlay_number(payload, "width", "add_timed_overlay")
+    height = _timed_overlay_number(payload, "height", "add_timed_overlay")
+    if width <= 0 or height <= 0:
+        raise ValueError(
+            "add_timed_overlay: width and height must be positive, got width={} height={}".format(
+                width, height))
+    if kind == "png":
+        if not payload.get("asset_ref") or payload.get("text"):
+            raise ValueError("add_timed_overlay: PNG overlays require 'asset_ref' and no 'text'")
+    elif not payload.get("text") or payload.get("asset_ref"):
+        raise ValueError("add_timed_overlay: text overlays require 'text' and no 'asset_ref'")
+    return {"kind": kind, "start": start, "end": end, "x": x, "y": y,
+            "width": width, "height": height,
+            "asset_ref": payload.get("asset_ref"), "text": payload.get("text")}
+
+
+def add_timed_overlay(project_id, payload, work_dir=None):
+    """Validate and persist one timed PNG/text overlay; return the saved dict.
+
+    Shared by the MCP tool and the REST route so both enforce the same
+    contract: finite ``0 <= start < end``, positive dimensions, and exactly
+    one payload field matching ``kind`` (``asset_ref`` for png, ``text`` for
+    text). PNG assets resolve through the imported-overlay registry (C554).
+    """
+    from project import model, store
+
+    fields = _validate_timed_overlay(payload)
+    kind, start, end = fields["kind"], fields["start"], fields["end"]
+    x, y = fields["x"], fields["y"]
+    width, height = fields["width"], fields["height"]
+    if kind == "png":
+        asset_ref = str(fields["asset_ref"])
+        _resolve_png_asset(asset_ref, work_dir)
+    else:
+        text = str(fields["text"])
+        asset_ref = None  # written below, once the project is loaded
+    project = store.open_project(str(project_id), work_dir)
+    if asset_ref is None:
+        asset_ref = _timed_text_asset_ref(project, payload, start, end, int(x), int(y),
+                                           width, height, text, work_dir)
+    overlay = {
+        "overlay_id": "overlay-{:.3f}-{:.3f}".format(start, end),
+        "asset_ref": asset_ref,
+        "in": start,
+        "out": end,
+        "transform": {"x": int(x), "y": int(y), "width": int(width), "height": int(height)},
+    }
+    model.add_overlay(project, overlay)
+    if kind == "text":
+        render_settings = project.setdefault("render_settings", {})
+        items = render_settings.get("text")
+        if not isinstance(items, list):
+            items = []
+            render_settings["text"] = items
+        items.append(_text_render_item(text, start, end, int(x), int(y), width, height, asset_ref))
+    store.save_project(project, work_dir)
+    return overlay
+
+
+def _add_timed_overlay(args: Job) -> Job:
+    project_id = str(_require(args, "project_id", "add_timed_overlay"))
+    payload = dict(args)
+    payload.pop("project_id", None)
+    payload.pop("dry_run", None)
+    if _dry(args):
+        fields = _validate_timed_overlay(payload)
+        if fields["kind"] == "png":
+            _resolve_png_asset(str(fields["asset_ref"]), None)
+        return _dry_run_result("add_timed_overlay",
+                               {"project_id": project_id, "overlay": fields},
+                               "timed overlay would be added to project '{}'".format(project_id))
+    overlay = add_timed_overlay(project_id, payload)
+    return {"result": {"project_id": project_id, "overlay": overlay},
+            "note": "Added timed overlay '{}' to project '{}' from {} to {}.".format(
+                overlay["overlay_id"], project_id, overlay["in"], overlay["out"])}
+
+
 def register(registry) -> None:
     """Register the visual tools on *registry*."""
     registry.add(
@@ -469,6 +642,27 @@ def register(registry) -> None:
             ["project_id"],
         ),
         _waveform_overlay,
+        write=True,
+    )
+    registry.add(
+        "add_timed_overlay",
+        "Add a timed PNG or text overlay to a project (0 <= start < end, positive dimensions; asset_ref for png, text for text).",
+        _schema(
+            {
+                "project_id": {"type": "string"},
+                "kind": {"type": "string", "enum": ["png", "text"]},
+                "start": {"type": "number"},
+                "end": {"type": "number"},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "width": {"type": "number"},
+                "height": {"type": "number"},
+                "asset_ref": {"type": "string", "description": "PNG asset id or path (kind png only)."},
+                "text": {"type": "string", "description": "Overlay text (kind text only)."},
+            },
+            ["project_id", "kind", "start", "end", "x", "y", "width", "height"],
+        ),
+        _add_timed_overlay,
         write=True,
     )
     registry.add(

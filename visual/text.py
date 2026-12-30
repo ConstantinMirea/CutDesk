@@ -7,7 +7,7 @@ from typing import Any
 
 from captions.burn import PUBLIC_PLACEHOLDER_STYLE, _ass_color, _ass_timestamp, load_caption_style
 
-__all__ = ["escape_ass_text", "lower_third", "animated_text", "progress_bar", "build_ass_script"]
+__all__ = ["escape_ass_text", "lower_third", "animated_text", "progress_bar", "build_ass_script", "timed_text"]
 
 
 def escape_ass_text(text) -> str:
@@ -119,6 +119,26 @@ def animated_text(text, preset="pop", style=None, width=1080, height=1920):
     return "\n".join(lines) + "\n"
 
 
+def timed_text(text, start, end, style=None, width=1080, height=1920, x=0, y=0, fontsize=None):
+    """A complete ASS script with a single TimedText dialogue line.
+
+    The event runs only over ``[start, end]`` and is positioned with the
+    ``{\\pos(x,y)}`` override tag; ``fontsize`` defaults to the same base
+    size the other builders use for the frame width.
+    """
+    font_name, fill, outline_color, outline_width, back_colour, margin_v = _style_parts(style, width, height)
+    if fontsize is None:
+        longest = max(len(str(text)), 1)
+        fontsize = _shrink_fontsize(max(32, width // 24), longest, width)
+    lines = _script_header("CutDesk text", width, height, _style_line(
+        "TimedText", font_name, int(fontsize), fill, outline_color, outline_width,
+        back_colour, margin_v, 7))
+    dialogue = "{{\\pos({},{})}}".format(int(x), int(y)) + escape_ass_text(text)
+    lines.append("Dialogue: 0,{},{},TimedText,,0,0,0,,{}".format(
+        _ass_timestamp(start), _ass_timestamp(end), dialogue))
+    return "\n".join(lines) + "\n"
+
+
 def progress_bar(color, height, position="bottom", duration=10.0, frame_width=1080, frame_height=1920):
     """A drawbox fragment whose width grows with t over ``duration`` seconds."""
     if position == "top":
@@ -143,6 +163,11 @@ def build_ass_script(overlays, style=None, width=1080, height=1920):
     lines = _script_header("CutDesk text", width, height, _style_line(
         "LowerThird", font_name, fontsize, fill, outline_color, outline_width,
         back_colour, margin_v, 1))
+    # TimedText carries its own position in the dialogue text (\pos), so its
+    # style uses top-left alignment and zero margins.
+    lines.append(_style_line(
+        "TimedText", font_name, fontsize, fill, outline_color, outline_width,
+        back_colour, 0, 7))
     for item in overlays or []:
         if not isinstance(item, dict):
             continue
@@ -156,4 +181,10 @@ def build_ass_script(overlays, style=None, width=1080, height=1920):
         elif kind == "animated_text":
             dialogue = _animated_dialogue_text(item.get("text", ""), item.get("preset", "pop"), height)
             lines.append("Dialogue: 0,0:00:00.00,0:00:02.00,LowerThird,,0,0,0,,{}".format(dialogue))
+        elif kind == "timed_text":
+            dialogue = "{{\\pos({},{})}}".format(
+                int(item.get("x", 0) or 0), int(item.get("y", 0) or 0)) + escape_ass_text(item.get("text", ""))
+            lines.append("Dialogue: 0,{},{},TimedText,,0,0,0,,{}".format(
+                _ass_timestamp(item.get("in", item.get("start", 0))),
+                _ass_timestamp(item.get("out", item.get("end", 0))), dialogue))
     return "\n".join(lines) + "\n"
