@@ -177,7 +177,34 @@ def create_app() -> FastAPI:
     return app
 
 
-app = create_app()
+class _LazyApp:
+    """Build the module-level app on first attribute access, not at import.
+
+    Building eagerly crashed every import of this module when no token was
+    configured yet (e.g. a test importing ``create_app`` before setting
+    ``CUTDESK_MCP_TOKEN``). Lazily delegating preserves ``server.app`` for
+    callers that use it after setting a token, while ``main()`` and
+    ``create_app()`` behaviour is unchanged."""
+
+    def __getattr__(self, name):
+        return getattr(_build_app(), name)
+
+    def __call__(self, *args, **kwargs):
+        return _build_app()(*args, **kwargs)
+
+    def __repr__(self):  # pragma: no cover - debugging aid only
+        return "<cutdesk_mcp.server._LazyApp (unbuilt)>"
+
+
+def _build_app():
+    global _app
+    if _app is None:
+        _app = create_app()
+    return _app
+
+
+_app = None
+app = _LazyApp()
 
 
 def main() -> None:
@@ -185,7 +212,7 @@ def main() -> None:
     import uvicorn
 
     host, port = _read_server_config()
-    uvicorn.run(app, host=host, port=port)
+    uvicorn.run(_build_app(), host=host, port=port)
 
 
 if __name__ == "__main__":
