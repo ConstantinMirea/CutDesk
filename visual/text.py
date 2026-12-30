@@ -7,7 +7,7 @@ from typing import Any
 
 from captions.burn import PUBLIC_PLACEHOLDER_STYLE, _ass_color, _ass_timestamp, load_caption_style
 
-__all__ = ["escape_ass_text", "lower_third", "animated_text", "progress_bar", "build_ass_script"]
+__all__ = ["escape_ass_text", "lower_third", "animated_text", "timed_text_overlay", "progress_bar", "build_ass_script"]
 
 
 def escape_ass_text(text) -> str:
@@ -119,6 +119,31 @@ def animated_text(text, preset="pop", style=None, width=1080, height=1920):
     return "\n".join(lines) + "\n"
 
 
+def timed_text_overlay(text, start, end, width=1080, height=1920, x=0, y=0,
+                       style=None, output_width=None, output_height=None):
+    """A complete ASS script with one TimedText dialogue over [start, end).
+
+    ``output_width`` / ``output_height`` describe the rendered frame; when
+    omitted, ``width`` / ``height`` are the frame size. The requested ``x`` / ``y``
+    and box ``width`` / ``height`` position the text with ``\\pos`` and size the
+    font to the box, so the text is visible only over the requested interval.
+    """
+    frame_w = int(output_width if output_width is not None else width)
+    frame_h = int(output_height if output_height is not None else height)
+    font_name, fill, outline_color, outline_width, back_colour, margin_v = _style_parts(style, frame_w, frame_h)
+    longest = max(len(str(text)), 1)
+    box_w = max(1, int(width))
+    base_fontsize = max(18, int(box_w * 0.18))
+    fontsize = _shrink_fontsize(base_fontsize, longest, box_w)
+    lines = _script_header("CutDesk timed text", frame_w, frame_h, _style_line(
+        "TimedText", font_name, fontsize, fill, outline_color, outline_width,
+        back_colour, margin_v, 7))
+    dialogue = "{{\\pos({},{})\\fs{}}}".format(int(x), int(y), fontsize) + escape_ass_text(text)
+    lines.append("Dialogue: 0,{},{},TimedText,,0,0,0,,{}".format(
+        _ass_timestamp(start), _ass_timestamp(end), dialogue))
+    return "\n".join(lines) + "\n"
+
+
 def progress_bar(color, height, position="bottom", duration=10.0, frame_width=1080, frame_height=1920):
     """A drawbox fragment whose width grows with t over ``duration`` seconds."""
     if position == "top":
@@ -153,7 +178,17 @@ def build_ass_script(overlays, style=None, width=1080, height=1920):
             text = "{" + _fade_move_tag(height) + "}" + escape_ass_text(item.get("name", "")) + r"\N" + escape_ass_text(item.get("title", ""))
             lines.append("Dialogue: 0,{},{},LowerThird,,0,0,0,,{}".format(
                 _ass_timestamp(in_time), _ass_timestamp(out_time), text))
-        elif kind == "animated_text":
-            dialogue = _animated_dialogue_text(item.get("text", ""), item.get("preset", "pop"), height)
-            lines.append("Dialogue: 0,0:00:00.00,0:00:02.00,LowerThird,,0,0,0,,{}".format(dialogue))
+        elif kind in ("animated_text", "timed_text"):
+            in_time = item.get("in", item.get("in_time", 0))
+            out_time = item.get("out", item.get("out_time", 2.0))
+            if "x" in item or "y" in item:
+                # Timed overlay with explicit geometry: static, positioned text.
+                fontsize = max(18, _shrink_fontsize(max(18, int(float(item.get("width", 400)) * 0.18)), max(len(str(item.get("text", ""))), 1), int(float(item.get("width", 400)))))
+                dialogue = "{{\\pos({},{})\\fs{}}}".format(int(item.get("x", 0)), int(item.get("y", 0)), fontsize) + escape_ass_text(item.get("text", ""))
+                lines.append("Dialogue: 0,{},{},LowerThird,,0,0,0,,{}".format(
+                    _ass_timestamp(in_time), _ass_timestamp(out_time), dialogue))
+            else:
+                dialogue = _animated_dialogue_text(item.get("text", ""), item.get("preset", "pop"), height)
+                lines.append("Dialogue: 0,{},{},LowerThird,,0,0,0,,{}".format(
+                    _ass_timestamp(in_time), _ass_timestamp(out_time), dialogue))
     return "\n".join(lines) + "\n"

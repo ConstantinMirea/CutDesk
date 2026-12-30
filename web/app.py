@@ -325,6 +325,38 @@ def create_ui_router(token: str, work_dir=None, session_ttl_seconds: int = 3600,
         )
         return response
 
+    @router.post("/api/projects/{project_id}/overlays")
+    async def add_timed_overlay(request: Request, project_id: str, session=Depends(require_session)):
+        if isinstance(session, JSONResponse):
+            return session
+        try:
+            body = await request.json()
+        except Exception:
+            body = None
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=400, content={"error": "Request body must be a JSON object."})
+        try:
+            store.open_project(project_id, work_dir)
+        except FileNotFoundError:
+            return JSONResponse(status_code=404, content={"error": "Project not found."})
+        except Exception as error:
+            return JSONResponse(status_code=400, content={"error": str(error)})
+        from cutdesk_mcp.tools_visual import _add_timed_overlay_impl
+
+        args = dict(body)
+        args["project_id"] = project_id
+        args.pop("dry_run", None)
+        try:
+            outcome = _add_timed_overlay_impl(args, tool="add_timed_overlay", work_dir=work_dir)
+        except FileNotFoundError:
+            return JSONResponse(status_code=404, content={"error": "Project not found."})
+        except ValueError as error:
+            message = str(error)
+            status = 404 if message.startswith("unknown project") else 400
+            return JSONResponse(status_code=status, content={"error": message})
+        result = outcome.get("result", {})
+        return JSONResponse(status_code=201, content=result)
+
     @router.get("/api/projects")
     def projects(session=Depends(require_session)):
         if isinstance(session, JSONResponse):
