@@ -228,7 +228,7 @@ def _entry_or_raise(asset_id: str, index: Dict[str, dict]) -> dict:
 
 def resolve_asset_path(asset_id: str, work_dir=None) -> str:
     """Return the recorded file path; re-hash it and refuse when it changed."""
-    index = _load_index(_index_path(work_dir))
+    index = _load_index(registry_path(work_dir))
     entry = _entry_or_raise(asset_id, index)
     recorded = entry["path"]
     if not os.path.isfile(recorded):

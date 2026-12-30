@@ -734,17 +734,34 @@ def _stage_png_overlays(ctx: dict[str, Any]) -> None:
             continue
         overlay_id = overlay.get("overlay_id", "?")
         asset_ref = str(overlay.get("asset_ref") or "")
-        try:
-            path = _clip_path(overlay, assets, project)
-        except ValueError:
-            # A clearly non-image reference (video/audio extension) is
-            # ignored by this stage; anything else is a missing asset.
-            if Path(asset_ref).suffix.lower() not in (".png", ".webp") and Path(asset_ref).suffix:
-                continue
+        entry = _asset_entry(overlay, assets)
+        if entry is not None and entry.get("path"):
+            path = Path(str(entry["path"]))
+        elif entry is not None:
             raise ValueError(
                 f"overlay '{overlay_id}' references asset_ref '{asset_ref}' which is "
                 "not registered in the assets mapping; import the asset first"
-            ) from None
+            )
+        else:
+            # A registered entry is the only way a 64-hex asset id resolves;
+            # never treat an unregistered id as a work_dir-relative path.
+            if len(asset_ref) == 64 and all(
+                    char in "0123456789abcdefABCDEF" for char in asset_ref):
+                raise ValueError(
+                    f"overlay '{overlay_id}' references asset_ref '{asset_ref}' which is "
+                    "not registered in the assets mapping; import the asset first"
+                )
+            try:
+                path = _clip_path(overlay, assets, project)
+            except ValueError:
+                # A clearly non-image reference (video/audio extension) is
+                # ignored by this stage; anything else is a missing asset.
+                if Path(asset_ref).suffix.lower() not in (".png", ".webp") and Path(asset_ref).suffix:
+                    continue
+                raise ValueError(
+                    f"overlay '{overlay_id}' references asset_ref '{asset_ref}' which is "
+                    "not registered in the assets mapping; import the asset first"
+                ) from None
         if path.suffix.lower() not in (".png", ".webp"):
             continue
         if not path.is_file():
