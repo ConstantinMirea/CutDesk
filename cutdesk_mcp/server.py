@@ -189,8 +189,8 @@ class _LazyApp:
     def __getattr__(self, name):
         return getattr(_build_app(), name)
 
-    def __call__(self, *args, **kwargs):
-        return _build_app()(*args, **kwargs)
+    async def __call__(self, scope, receive, send):
+        await _build_app()(scope, receive, send)
 
     def __repr__(self):  # pragma: no cover - debugging aid only
         return "<cutdesk_mcp.server._LazyApp (unbuilt)>"
