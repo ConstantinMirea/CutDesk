@@ -720,10 +720,28 @@ def _stage_captions(ctx: dict[str, Any]) -> None:
 
 
 def _stage_text(ctx: dict[str, Any]) -> None:
-    """A1943: generate overlays.ass from lower_third / animated_text items and
-    collect progress_bar drawbox fragments for the filtergraph."""
+    """A1943: generate overlays.ass from lower_third / animated_text /
+    timed_text items and collect progress_bar drawbox fragments for the
+    filtergraph. Timed-text overlays persisted under project["overlays"] by
+    add_timed_overlay are folded in here (read-only) so they render via the
+    same ASS path as render_settings text items."""
     project: dict = ctx["project"]
-    settings = (project.get("render_settings") or {}).get("text") or []
+    settings = list((project.get("render_settings") or {}).get("text") or [])
+    for overlay in project.get("overlays") or []:
+        if not isinstance(overlay, dict) or not str(overlay.get("asset_ref") or "").endswith(".txt"):
+            continue
+        # Read-only: never write back to the caller's project dict.
+        try:
+            content = Path(str(overlay["asset_ref"])).read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            continue
+        settings.append({
+            "kind": "timed_text",
+            "text": content.rstrip("\n"),
+            "in": overlay.get("in", 0),
+            "out": overlay.get("out", 0),
+            "transform": overlay.get("transform") if isinstance(overlay.get("transform"), dict) else {},
+        })
     ass_items: list = []
     progress_filters: list[str] = []
     preset: Preset = ctx["preset"]
@@ -733,7 +751,7 @@ def _stage_text(ctx: dict[str, Any]) -> None:
         if not isinstance(item, dict):
             continue
         kind = item.get("kind")
-        if kind in ("lower_third", "animated_text"):
+        if kind in ("lower_third", "animated_text", "timed_text"):
             ass_items.append(item)
         elif kind == "progress_bar":
             progress_filters.append(text_mod.progress_bar(

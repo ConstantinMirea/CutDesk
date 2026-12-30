@@ -7,7 +7,7 @@ from typing import Any
 
 from captions.burn import PUBLIC_PLACEHOLDER_STYLE, _ass_color, _ass_timestamp, load_caption_style
 
-__all__ = ["escape_ass_text", "lower_third", "animated_text", "progress_bar", "build_ass_script"]
+__all__ = ["escape_ass_text", "lower_third", "animated_text", "timed_text", "progress_bar", "build_ass_script"]
 
 
 def escape_ass_text(text) -> str:
@@ -119,6 +119,23 @@ def animated_text(text, preset="pop", style=None, width=1080, height=1920):
     return "\n".join(lines) + "\n"
 
 
+def timed_text(text, start, end, width=1080, height=1920, x=0, y=0, style=None):
+    """A complete ASS script with one timed_text dialogue over [start, end).
+
+    The line is positioned at (x, y) with the top-left anchor and its text is
+    escaped with ``escape_ass_text``; no other dialogue is emitted.
+    """
+    font_name, fill, outline_color, outline_width, back_colour, margin_v = _style_parts(style, width, height)
+    fontsize = max(32, width // 24)
+    lines = _script_header("CutDesk timed text", width, height, _style_line(
+        "TimedText", font_name, fontsize, fill, outline_color, outline_width,
+        back_colour, margin_v, 7))
+    dialogue = r"{\an7\pos({}, {})\bord2}" .format(int(x), int(y)) + escape_ass_text(text)
+    lines.append("Dialogue: 0,{},{},TimedText,,0,0,0,,{}".format(
+        _ass_timestamp(start), _ass_timestamp(end), dialogue))
+    return "\n".join(lines) + "\n"
+
+
 def progress_bar(color, height, position="bottom", duration=10.0, frame_width=1080, frame_height=1920):
     """A drawbox fragment whose width grows with t over ``duration`` seconds."""
     if position == "top":
@@ -156,4 +173,11 @@ def build_ass_script(overlays, style=None, width=1080, height=1920):
         elif kind == "animated_text":
             dialogue = _animated_dialogue_text(item.get("text", ""), item.get("preset", "pop"), height)
             lines.append("Dialogue: 0,0:00:00.00,0:00:02.00,LowerThird,,0,0,0,,{}".format(dialogue))
+        elif kind == "timed_text":
+            transform = item.get("transform") if isinstance(item.get("transform"), dict) else {}
+            in_time = item.get("in", item.get("in_time", 0))
+            out_time = item.get("out", item.get("out_time", 0))
+            text = r"{\an7\pos({}, {})\bord2}" .format(int(transform.get("x", 0) or 0), int(transform.get("y", 0) or 0)) + escape_ass_text(item.get("text", ""))
+            lines.append("Dialogue: 0,{},{},TimedText,,0,0,0,,{}".format(
+                _ass_timestamp(in_time), _ass_timestamp(out_time), text))
     return "\n".join(lines) + "\n"
