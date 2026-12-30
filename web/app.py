@@ -362,6 +362,47 @@ def create_ui_router(token: str, work_dir=None, session_ttl_seconds: int = 3600,
         response.delete_cookie(COOKIE_NAME, path="/ui", httponly=True, samesite="strict")
         return response
 
+    @router.post("/api/projects/{project_id}/overlays")
+    async def create_overlay(request: Request, project_id: str, session=Depends(require_session)):
+        if isinstance(session, JSONResponse):
+            return session
+        provided_csrf = request.headers.get("X-CSRF-Token", "")
+        if not provided_csrf or not hmac.compare_digest(provided_csrf, session["csrf"]):
+            return JSONResponse(status_code=403, content={"error": CSRF_ERROR})
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": "Request body is not valid JSON."})
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=400, content={"error": "Overlay payload must be a JSON object."})
+        from cutdesk_mcp.tools_visual import _persist_timed_overlay, _resolve_png_asset, _validate_timed_overlay
+
+        payload = dict(body)
+        payload["project_id"] = project_id
+        try:
+            spec = _validate_timed_overlay(payload)
+        except ValueError as error:
+            return JSONResponse(status_code=400, content={"error": str(error)})
+        if spec["kind"] == "png":
+            try:
+                _resolve_png_asset(spec["asset_ref"], work_dir)
+            except ValueError as error:
+                return JSONResponse(status_code=400, content={"error": str(error)})
+        try:
+            project = store.open_project(project_id, work_dir)
+        except Exception:
+            return JSONResponse(status_code=404, content={"error": "Project not found."})
+        try:
+            overlay = _persist_timed_overlay(project, spec, work_dir)
+        except ValueError as error:
+            return JSONResponse(status_code=400, content={"error": str(error)})
+        store.save_project(project, work_dir)
+        result = dict(overlay)
+        result.update({"project_id": project_id, "kind": spec["kind"], "start": spec["start"], "end": spec["end"]})
+        if spec["kind"] == "text":
+            result["text"] = spec["text"]
+        return JSONResponse(status_code=201, content=result)
+
     @router.get("/api/approvals")
     def approvals_list(session=Depends(require_session)):
         if isinstance(session, JSONResponse):
