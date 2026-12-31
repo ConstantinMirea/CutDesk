@@ -77,6 +77,23 @@ def _install_real_envelope() -> None:
     sys.modules["audio"].envelope = module
 
 
+def _install_real_waveform() -> None:
+    """Load the real visual.waveform by file path and rebind both
+    sys.modules and the parent package attribute, so tools_visual.py's
+    ``from visual import waveform`` resolves to the real module instead
+    of a MagicMock child of the mocked ``visual`` package. Its DEFAULTS
+    and POSITIONS/MODES/SCALES tuples must be plain JSON-serializable
+    values for the waveform_overlay input schema."""
+    import importlib.util
+
+    waveform_path = REPO_ROOT / "visual" / "waveform.py"
+    spec = importlib.util.spec_from_file_location("visual.waveform", waveform_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    sys.modules["visual.waveform"] = module
+    sys.modules["visual"].waveform = module
+
+
 _mock_patches: dict = {}
 _sys_modules_before: dict | None = None
 _TOKEN_MISSING = object()
@@ -89,6 +106,7 @@ def setup_module() -> None:
     _token_before = os.environ.get("CUTDESK_MCP_TOKEN", _TOKEN_MISSING)
     _mock_patches.update(_install_mocks())
     _install_real_envelope()
+    _install_real_waveform()
     store = sys.modules["project.store"]
     store.create_project.return_value = {"name": "demo", "preset": "shorts", "version": 1}
     store.open_project.return_value = {"name": "demo", "preset": "shorts", "version": 1}
@@ -159,6 +177,10 @@ def teardown_module() -> None:
             "sys.modules['{}'] was not restored to its pre-setup object".format(name)
         assert not isinstance(sys.modules.get(name), mock.MagicMock), \
             "sys.modules still holds a MagicMock for '{}' after teardown".format(name)
+    assert sys.modules.get("visual.waveform") is _sys_modules_before.get("visual.waveform"), \
+        "sys.modules['visual.waveform'] was not restored to its pre-setup object"
+    assert not isinstance(sys.modules.get("visual.waveform"), mock.MagicMock), \
+        "sys.modules still holds a MagicMock for 'visual.waveform' after teardown"
     if _token_before is _TOKEN_MISSING:
         assert "CUTDESK_MCP_TOKEN" not in os.environ, \
             "CUTDESK_MCP_TOKEN should be absent after teardown"
@@ -225,6 +247,17 @@ def test_tools_list_includes_input_schema():
         assert schema.get("type") == "object", \
             "tool '{}' inputSchema must be a JSON Schema object".format(entry["name"])
         assert isinstance(schema.get("properties"), dict)
+    # waveform_overlay must carry the real visual.waveform defaults/enums as
+    # plain JSON-serializable values, not MagicMock children of mocked visual.
+    waveform_entry = next(e for e in tools if e["name"] == "waveform_overlay")
+    waveform_props = waveform_entry["inputSchema"]["properties"]
+    assert waveform_props["source"]["default"] == "mix"
+    assert waveform_props["width"]["default"] == 820
+    assert waveform_props["height"]["default"] == 110
+    assert waveform_props["opacity"]["default"] == 0.92
+    assert waveform_props["position"]["enum"] == ["bottom-right", "bottom-center", "bottom-left", "center", "top-right", "top-center", "top-left"]
+    assert waveform_props["mode"]["enum"] == ["cline", "line", "point", "p2p"]
+    assert waveform_props["scale"]["enum"] == ["sqrt", "lin", "cbrt", "log"]
 
 
 def test_tools_call_returns_handler_result():
