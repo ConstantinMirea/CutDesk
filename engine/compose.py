@@ -1748,9 +1748,9 @@ def _resolve_logo_path(project: dict) -> str | None:
                 return primary
         return None
     # Explicit enable with no explicit path: the canonical brand manifest
-    # logos.primary (or watermark) supplies the logo.
-    if isinstance(render_settings.get("waveform"), dict):
-        return None  # a video with a waveform gets a logo only when overlay_logo asked for one
+    # logos.primary (or watermark) supplies the logo. Waveform suppression
+    # applies only to the implicit default above; an explicit enable opts
+    # back in (see _logo_enabled), and an explicit path already won above.
     manifest = _brand_manifest_for(project)
     primary = _manifest_primary_logo(manifest)
     if primary:

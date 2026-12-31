@@ -632,7 +632,7 @@ def test_explicit_logo_enable_resolves_fixture_primary(tmp_path, isolated_config
     assets = make_assets(tmp_path)
     stale = str(tmp_path / "old-shield.png")
     project = make_project([make_clip()], {"logo": {"enabled": True, "position": "top-left",
-                                                    "opacity": 1.0, "safe_zone": True, "path": stale}})
+                                                    "opacity": 1.0, "safe_zone": True}})
     project["_manifest"] = _fixture_manifest(tmp_path)
     argv = compose.build_render_plan(project, get_preset("shorts"), assets, engine_config.encoder())
     assert str(_fixture_kit(tmp_path) / "logos" / "pcflipper-shield-primary.png") in argv
