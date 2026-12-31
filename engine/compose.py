@@ -1659,6 +1659,12 @@ def _manifest_primary_logo(manifest: dict | None) -> str | None:
     if isinstance(primary, dict):
         path = primary.get("path")
         if path:
+            candidate = Path(str(path))
+            if candidate.is_absolute() or (len(str(path)) > 1 and str(path)[1] == ":"):
+                return str(candidate)
+            kit_path = manifest.get("kit_path")
+            if kit_path:
+                return str(Path(str(kit_path)) / str(path))
             return str(path)
     return None
 
@@ -1668,14 +1674,25 @@ def _resolve_logo_path(project: dict) -> str | None:
 
     ``render_settings["logo"]`` is read as a dict: an explicit ``enabled``
     (or a legacy supplied ``path``) opts in; otherwise the corner logo is
-    off by default for reels and this returns None. When enabled, the
-    canonical brand manifest ``logos.primary`` (or ``logos.watermark``) is
-    used - never a stored old-shield project path or a placeholder. A dict
-    is never stringified into an -i path.
+    off by default for reels and this returns None. An explicit ``path``
+    is returned as-is, even when enabled; only when no explicit path exists
+    does an enabled logo fall back to the canonical brand manifest
+    ``logos.primary`` (or ``logos.watermark``). A dict is never stringified
+    into an -i path.
     """
     render_settings = project.get("render_settings") or {}
     if not _logo_enabled(project):
         return None
+    # An explicit path always wins, even when the logo is also enabled:
+    # enabled only selects the manifest fallback when no path was supplied.
+    for key in ("logo", "overlay"):
+        entry = render_settings.get(key)
+        if isinstance(entry, dict) and entry.get("path"):
+            return str(entry["path"])
+        if isinstance(entry, str) and entry:
+            return entry
+    if isinstance(render_settings.get("logo_path"), str) and render_settings.get("logo_path"):
+        return render_settings["logo_path"]
     explicit_enable = any(
         isinstance(render_settings.get(key), dict) and render_settings[key].get("enabled") is True
         for key in ("logo", "overlay")
@@ -1692,9 +1709,8 @@ def _resolve_logo_path(project: dict) -> str | None:
         if isinstance(render_settings.get("logo_path"), str) and render_settings.get("logo_path"):
             return render_settings["logo_path"]
         return None
-    # Explicit enable: the canonical brand manifest logos.primary (or
-    # watermark) supplies the logo; a stored project path (stale shield
-    # logo, MCP-saved path, etc.) is never reused.
+    # Explicit enable with no explicit path: the canonical brand manifest
+    # logos.primary (or watermark) supplies the logo.
     if isinstance(render_settings.get("waveform"), dict):
         return None  # a video with a waveform gets a logo only when overlay_logo asked for one
     manifest = project.get("_manifest")

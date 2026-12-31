@@ -120,19 +120,77 @@ def test_overlay_geometry_all_positions():
 
 _compose = _real_module("engine.compose")
 _resolve_logo_path = _compose._resolve_logo_path
+_get_preset = _real_module("presets.platforms").get_preset
 
 
 def test_compose_logo_dict_explicit_path_and_manifest_primary():
     project = {"render_settings": {"logo": {"position": "bottom-left", "opacity": 0.5,
                                             "safe_zone": True, "path": "C:/brand/logo.png"}}}
     assert _resolve_logo_path(project) == "C:/brand/logo.png"
-    manifest_project = {"render_settings": {"logo": {"position": "top-left", "opacity": 1.0,
-                                                     "safe_zone": True}},
+    # Explicit path wins over a conflicting manifest primary even when enabled.
+    explicit_enabled = {
+        "render_settings": {"logo": {"enabled": True, "position": "bottom-left",
+                                     "opacity": 0.5, "safe_zone": True,
+                                     "path": "C:/brand/logo.png"}},
+        "_manifest": {"kit_path": "C:/kit", "logos": {"primary": "conflicting.png"}},
+    }
+    assert _resolve_logo_path(explicit_enabled) == "C:/brand/logo.png"
+    manifest_project = {"render_settings": {"logo": {"enabled": True, "position": "top-left",
+                                                     "opacity": 1.0, "safe_zone": True}},
                         "_manifest": {"kit_path": "C:/kit", "logos": {"primary": "logo.png"}}}
     assert _resolve_logo_path(manifest_project) == str(Path("C:/kit") / "logo.png")
-    bare = {"render_settings": {"logo": {"position": "top-right", "opacity": 0.5, "safe_zone": True}},
+    bare = {"render_settings": {"logo": {"enabled": True, "position": "top-right", "opacity": 0.5, "safe_zone": True}},
             "_manifest": None}
     assert _resolve_logo_path(bare) is None  # no dict-string fallback, no crash
+
+
+def test_build_render_plan_timed_png_overlay_alongside_logo(tmp_path):
+    """A timed PNG overlay keeps its -i input and time-bounded filter while
+    the enabled explicit logo path resolves alongside it (C550/C557)."""
+    import hashlib
+
+    clip_path = tmp_path / "clip.mp4"
+    clip_path.write_bytes(b"fake video bytes")
+    overlay_path = tmp_path / "badge.png"
+    overlay_path.write_bytes(b"fake png bytes")
+    clip_ref = "clip-1"
+    overlay_ref = "badge-1"
+    assets = {
+        clip_ref: {"path": str(clip_path),
+                   "sha256": hashlib.sha256(clip_path.read_bytes()).hexdigest(),
+                   "probe": {"duration": 5.0, "width": 1080, "height": 1920,
+                             "audio_codec": None, "audio_channels": None}},
+        overlay_ref: {"path": str(overlay_path),
+                      "sha256": hashlib.sha256(overlay_path.read_bytes()).hexdigest(),
+                      "probe": {"width": 300, "height": 200}},
+    }
+    project = {
+        "name": "timed-overlay-logo", "preset": "shorts", "version": 1,
+        "work_dir": str(tmp_path),
+        "tracks": [{"track_id": "v0", "kind": "video", "clips": [{
+            "clip_id": "c1", "asset_ref": clip_ref,
+            "src_in": 0.0, "src_out": 5.0, "tl_in": 0.0, "tl_out": 5.0}]}],
+        "overlays": [{"overlay_id": "ov1", "asset_ref": overlay_ref,
+                      "in": 1.0, "out": 2.0,
+                      "transform": {"x": 100, "y": 200}}],
+        "asset_refs": [], "schema_version": 1,
+        "render_settings": {"logo": {"enabled": True, "position": "top-right",
+                                     "opacity": 1.0, "safe_zone": True,
+                                     "path": "C:/brand/logo.png"}},
+        "_manifest": {"kit_path": "C:/kit", "logos": {"primary": "conflicting.png"}},
+    }
+    argv = _compose.build_render_plan(project, _get_preset("shorts"), assets,
+                                      config={"prefer": "libx264"})
+    # Timed PNG overlay: looped -i input with its file, then the bounded filter.
+    assert "-loop" in argv
+    assert str(overlay_path) in argv
+    graph = argv[argv.index("-filter_complex") + 1]
+    assert "overlay=x=100:y=200:enable='between(t,1,2)':eof_action=repeat" in graph
+    # Logo precedence holds in the real plan: explicit path, not manifest primary.
+    assert "C:/brand/logo.png" in argv
+    assert "C:/kit/conflicting.png" not in argv
+    assert "C:\\kit\\conflicting.png" not in argv
+
 
 def test_movie_paths_are_single_quoted_in_both_builders():
     """CutDesk P1 FAT regression: both overlay builders embed the logo as
