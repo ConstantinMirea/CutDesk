@@ -10,7 +10,6 @@ from audio.loudness import loudnorm_filter
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CANONICAL_BRAND_MANIFEST = Path(r"\\CMSTORAGE\HotData\CodingAgents\brand-kits\pc-flipper\brand.json")
 WIDTH_FRACTION = 0.278
 SIDE_MARGIN_FRACTION = 0.026
 TOP_MARGIN_FRACTION = 0.125
@@ -48,13 +47,13 @@ def quote_filter_path(path: str) -> str:
 
 
 def load_brand_manifest(manifest_path=None) -> dict | None:
-    """Load the canonical brand manifest by default, else the configured one.
+    """Load the configured brand manifest, or the one at *manifest_path*.
 
-    With no explicit path the current brand kit is
-    ``\\\\CMSTORAGE\\HotData\\CodingAgents\\brand-kits\\pc-flipper\\brand.json``;
-    a configured ``brand_manifest`` in ``config.local.toml`` still wins when
-    the caller wants an operator-selected kit. Returns None when the manifest
-    cannot be read (never a placeholder manifest).
+    With no explicit path, the ``brand_manifest`` value from
+    ``config.local.toml`` is the operator-supplied manifest source. With no
+    configured manifest, return None rather than falling back to a
+    machine-specific location. Returns None when the manifest cannot be read
+    (never a placeholder manifest).
     """
     if manifest_path is None:
         config_path = REPO_ROOT / "config.local.toml"
@@ -66,26 +65,28 @@ def load_brand_manifest(manifest_path=None) -> dict | None:
                 configured = None
             if configured:
                 manifest_path = configured
-        if manifest_path is None:
-            manifest_path = CANONICAL_BRAND_MANIFEST
     if not manifest_path:
         return None
     try:
         with Path(manifest_path).open("r", encoding="utf-8") as manifest_file:
-            return json.load(manifest_file)
+            manifest = json.load(manifest_file)
     except Exception:
         return None
+    if isinstance(manifest, dict):
+        # Remember where the manifest came from so resolve_logo_path can
+        # resolve relative logo entries against the manifest's own folder.
+        manifest.setdefault("_path", str(Path(manifest_path)))
+    return manifest
 
 
 def resolve_logo_path(manifest: dict | None, key: str) -> str:
     """Resolve a permitted logo entry relative to the manifest's own folder.
 
-    ``logos.primary`` is ``logos/pcflipper-shield-primary.png`` and the
-    watermark entry is ``logos/pcflipper-shield-watermark-256w.png`` in the
-    canonical kit. The base is ``manifest["kit_path"]`` when present, else the
-    manifest file's directory (``manifest["manifest_path"]`` / ``_path``), so
-    a stored project logo path can never leak in. There is no placeholder
-    fallback: a missing manifest or key raises instead of inventing one.
+    The base is ``manifest["kit_path"]`` when present, else the manifest
+    file's directory (``manifest["manifest_path"]`` / ``_path``), so a stored
+    project logo path can never leak in. There is no placeholder fallback:
+    a missing manifest or key raises instead of inventing one, and with no
+    base available the manifest-relative path is returned as-is.
     """
     if not isinstance(manifest, dict):
         raise ValueError("resolve_logo_path: no brand manifest")
@@ -110,7 +111,7 @@ def resolve_logo_path(manifest: dict | None, key: str) -> str:
         if str(base).endswith((".json", ".toml")) or base_path.suffix:
             base_path = base_path.parent
         return str(base_path / candidate)
-    return str(CANONICAL_BRAND_MANIFEST.parent / candidate)
+    return str(candidate)
 
 
 def _rect(x, y, width, height):
