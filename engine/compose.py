@@ -1713,16 +1713,6 @@ def _resolve_logo_path(project: dict) -> str | None:
     render_settings = project.get("render_settings") or {}
     if not _logo_enabled(project):
         return None
-    # An explicit path always wins, even when the logo is also enabled:
-    # enabled only selects the manifest fallback when no path was supplied.
-    for key in ("logo", "overlay"):
-        entry = render_settings.get(key)
-        if isinstance(entry, dict) and entry.get("path"):
-            return str(entry["path"])
-        if isinstance(entry, str) and entry:
-            return entry
-    if isinstance(render_settings.get("logo_path"), str) and render_settings.get("logo_path"):
-        return render_settings["logo_path"]
     explicit_enable = any(
         isinstance(render_settings.get(key), dict) and render_settings[key].get("enabled") is True
         for key in ("logo", "overlay")

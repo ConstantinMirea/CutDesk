@@ -127,14 +127,14 @@ def test_compose_logo_dict_explicit_path_and_manifest_primary():
     project = {"render_settings": {"logo": {"position": "bottom-left", "opacity": 0.5,
                                             "safe_zone": True, "path": "C:/brand/logo.png"}}}
     assert _resolve_logo_path(project) == "C:/brand/logo.png"
-    # Explicit path wins over a conflicting manifest primary even when enabled.
+    # Manifest primary wins over a stored path when explicitly enabled.
     explicit_enabled = {
         "render_settings": {"logo": {"enabled": True, "position": "bottom-left",
                                      "opacity": 0.5, "safe_zone": True,
                                      "path": "C:/brand/logo.png"}},
         "_manifest": {"kit_path": "C:/kit", "logos": {"primary": "conflicting.png"}},
     }
-    assert _resolve_logo_path(explicit_enabled) == "C:/brand/logo.png"
+    assert _resolve_logo_path(explicit_enabled) == str(Path("C:/kit") / "conflicting.png")
     manifest_project = {"render_settings": {"logo": {"enabled": True, "position": "top-left",
                                                      "opacity": 1.0, "safe_zone": True}},
                         "_manifest": {"kit_path": "C:/kit", "logos": {"primary": "logo.png"}}}
@@ -186,10 +186,9 @@ def test_build_render_plan_timed_png_overlay_alongside_logo(tmp_path):
     assert str(overlay_path) in argv
     graph = argv[argv.index("-filter_complex") + 1]
     assert "overlay=x=100:y=200:enable='between(t,1,2)':eof_action=repeat" in graph
-    # Logo precedence holds in the real plan: explicit path, not manifest primary.
-    assert "C:/brand/logo.png" in argv
-    assert "C:/kit/conflicting.png" not in argv
-    assert "C:\\kit\\conflicting.png" not in argv
+    # Logo precedence holds in the real plan: manifest primary, not stored path.
+    assert str(Path("C:/kit") / "conflicting.png") in argv
+    assert "C:/brand/logo.png" not in argv
 
 
 def test_movie_paths_are_single_quoted_in_both_builders():
