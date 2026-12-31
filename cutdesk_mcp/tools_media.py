@@ -57,8 +57,8 @@ def _overlay_logo(args: Job) -> Job:
                                "logo would be overlaid at '{}'".format(position))
     timeline = _get_timeline(project_id)
     manifest = overlay_module.load_brand_manifest()
-    # C558: explicit opt-in only. The current canonical brand kit
-    # (\\CMSTORAGE\HotData\CodingAgents\brand-kits\pc-flipper\brand.json)
+    # C558: explicit opt-in only. The brand manifest configured via
+    # config.local.toml (loaded through overlay_module.load_brand_manifest())
     # supplies logos.primary (or logos.watermark); a stored project logo
     # path is never consulted here.
     if not isinstance(manifest, dict):

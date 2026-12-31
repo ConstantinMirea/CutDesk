@@ -77,7 +77,6 @@ get_preset = _presets_platforms.get_preset
 _overlay = _real_module("visual.overlay")
 build_overlay_filter = _overlay.build_overlay_filter
 overlay_geometry = _overlay.overlay_geometry
-CANONICAL_KIT = r"\\CMSTORAGE\HotData\CodingAgents\brand-kits\pc-flipper"
 sys.modules.clear()
 sys.modules.update(_PRE_IMPORT_MODULES)
 
@@ -590,8 +589,13 @@ def _no_logo_plan(argv):
     assert "overlay=x=" not in _graph_of(argv)
     return argv
 
-def _canonical_manifest():
-    return {"kit_path": CANONICAL_KIT,
+def _fixture_kit(tmp_path):
+    """Repo-local temporary brand-kit directory for logo-resolution tests."""
+    return tmp_path / "brand-kit"
+
+
+def _fixture_manifest(tmp_path):
+    return {"kit_path": str(_fixture_kit(tmp_path)),
             "logos": {"primary": "logos/pcflipper-shield-primary.png",
                       "watermark": "logos/pcflipper-shield-watermark-256w.png"}}
 
@@ -623,15 +627,15 @@ def test_default_template_9x16_reel_has_no_corner_logo_but_keeps_outro(tmp_path,
     assert "concat=n=2" in _graph_of(argv)
 
 
-def test_explicit_logo_enable_resolves_canonical_primary(tmp_path, isolated_config):
-    """Explicit enable uses the canonical brand kit, never a stored old shield."""
+def test_explicit_logo_enable_resolves_fixture_primary(tmp_path, isolated_config):
+    """Explicit enable uses the repo-local fixture manifest, never a stored old shield."""
     assets = make_assets(tmp_path)
     stale = str(tmp_path / "old-shield.png")
     project = make_project([make_clip()], {"logo": {"enabled": True, "position": "top-left",
                                                     "opacity": 1.0, "safe_zone": True, "path": stale}})
-    project["_manifest"] = _canonical_manifest()
+    project["_manifest"] = _fixture_manifest(tmp_path)
     argv = compose.build_render_plan(project, get_preset("shorts"), assets, engine_config.encoder())
-    assert str(Path(CANONICAL_KIT) / "logos" / "pcflipper-shield-primary.png") in argv
+    assert str(_fixture_kit(tmp_path) / "logos" / "pcflipper-shield-primary.png") in argv
     assert stale not in argv
     assert "overlay=x=28:y=240" in _graph_of(argv)
 
@@ -661,9 +665,9 @@ def test_enabled_logo_in_render_plan_clears_hook_headline(tmp_path, isolated_con
     project = make_project([make_clip()], {"logo": {"enabled": True, "position": "top-right",
                                                     "opacity": 1.0, "safe_zone": True}})
     project["hook"] = "Stop scrolling"
-    project["_manifest"] = _canonical_manifest()
+    project["_manifest"] = _fixture_manifest(tmp_path)
     argv = compose.build_render_plan(project, get_preset("shorts"), assets, engine_config.encoder())
-    assert str(Path(CANONICAL_KIT) / "logos" / "pcflipper-shield-primary.png") in argv
+    assert str(_fixture_kit(tmp_path) / "logos" / "pcflipper-shield-primary.png") in argv
     graph = _graph_of(argv)
     assert "overlay=x=752:y=240" not in graph
     assert "overlay=x=" in graph
