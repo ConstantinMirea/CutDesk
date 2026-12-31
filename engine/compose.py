@@ -458,13 +458,34 @@ def _stage_inputs(ctx: dict[str, Any]) -> None:
 
 
 
-def _logo_enabled(project: dict) -> bool:
-    """True only when the project explicitly enables the corner logo.
+def _brand_manifest_for(project: dict) -> dict | None:
+    """The project's brand manifest, or the live one when it carries none.
 
-    Default is OFF for reels: no render_settings logo / overlay / logo_path
-    entry means no logo, and a logo dict without an explicit enabled: True
-    (or a supplied path) is also off. Legacy projects that explicitly
-    supply a logo path keep working.
+    An explicit ``_manifest`` of None means "no manifest" and is honoured;
+    only a project with no ``_manifest`` key at all falls back to the live
+    brand manifest (mirrors the previous _resolve_logo_path behaviour).
+    """
+    if "_manifest" in project:
+        manifest = project.get("_manifest")
+        return manifest if isinstance(manifest, dict) else None
+    try:
+        manifest = load_brand_manifest()
+    except Exception:
+        return None
+    return manifest if isinstance(manifest, dict) else None
+
+
+def _logo_enabled(project: dict) -> bool:
+    """True when the corner logo rides: explicit, or the manifest default.
+
+    An explicit render_settings logo / overlay entry with ``enabled: True``
+    or a supplied path opts in; a supplied ``logo_path`` also opts in.
+    With no logo / overlay / logo_path entry and no waveform setting, the
+    brand manifest's ``logos.primary`` supplies the logo implicitly. A
+    waveform setting suppresses that implicit manifest logo (waveform-only
+    renders stay logo-free) until an explicit logo is supplied. A logo
+    dict without an explicit enabled: True (or a supplied path) is off.
+    Legacy projects that explicitly supply a logo path keep working.
     """
     render_settings = project.get("render_settings") or {}
     if project.get("_no_logo"):
@@ -483,7 +504,15 @@ def _logo_enabled(project: dict) -> bool:
     if saw_dict:
         # A logo dict present but neither enabled nor carrying a path is off.
         return False
-    return isinstance(render_settings.get("logo_path"), str) and bool(render_settings.get("logo_path"))
+    if isinstance(render_settings.get("logo_path"), str) and render_settings.get("logo_path"):
+        return True
+    # Implicit default: with no logo / overlay / logo_path entry and no
+    # waveform setting, the brand manifest's logos.primary supplies the
+    # logo. A waveform setting suppresses this implicit logo; an explicit
+    # logo entry (handled above) opts back in.
+    if isinstance(render_settings.get("waveform"), dict):
+        return False
+    return _manifest_primary_logo(_brand_manifest_for(project)) is not None
 
 
 def _project_text_rects(ctx: dict[str, Any]) -> list[dict]:
@@ -1673,12 +1702,13 @@ def _resolve_logo_path(project: dict) -> str | None:
     """A1823: resolve the brand logo from the render_settings logo dict.
 
     ``render_settings["logo"]`` is read as a dict: an explicit ``enabled``
-    (or a legacy supplied ``path``) opts in; otherwise the corner logo is
-    off by default for reels and this returns None. An explicit ``path``
-    is returned as-is, even when enabled; only when no explicit path exists
-    does an enabled logo fall back to the canonical brand manifest
-    ``logos.primary`` (or ``logos.watermark``). A dict is never stringified
-    into an -i path.
+    (or a legacy supplied ``path``) opts in, and with no logo / waveform
+    setting the brand manifest's ``logos.primary`` supplies the logo by
+    default (a waveform setting suppresses that implicit default). An
+    explicit ``path`` is returned as-is, even when enabled; only when no
+    explicit path exists does an enabled logo fall back to the canonical
+    brand manifest ``logos.primary`` (or ``logos.watermark``). A dict is
+    never stringified into an -i path.
     """
     render_settings = project.get("render_settings") or {}
     if not _logo_enabled(project):
@@ -1708,19 +1738,20 @@ def _resolve_logo_path(project: dict) -> str | None:
                 return entry
         if isinstance(render_settings.get("logo_path"), str) and render_settings.get("logo_path"):
             return render_settings["logo_path"]
+        # Implicit manifest default (no logo / overlay / logo_path entry,
+        # no waveform setting): _logo_enabled gated this on a resolvable
+        # _manifest['logos']['primary']. Only that primary, not watermark,
+        # supplies the implicit logo.
+        if not isinstance(render_settings.get("waveform"), dict):
+            primary = _manifest_primary_logo(_brand_manifest_for(project))
+            if primary:
+                return primary
         return None
     # Explicit enable with no explicit path: the canonical brand manifest
     # logos.primary (or watermark) supplies the logo.
     if isinstance(render_settings.get("waveform"), dict):
         return None  # a video with a waveform gets a logo only when overlay_logo asked for one
-    manifest = project.get("_manifest")
-    if "_manifest" not in project:
-        # Only fall back to the live brand manifest when the project carries no
-        # manifest key at all; an explicit _manifest of None means "no logo".
-        try:
-            manifest = load_brand_manifest()
-        except Exception:
-            manifest = None
+    manifest = _brand_manifest_for(project)
     primary = _manifest_primary_logo(manifest)
     if primary:
         return primary
